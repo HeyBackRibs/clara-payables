@@ -16,6 +16,7 @@
   const timing = find('timing');
   const date = find('settlement-date');
   const quote = find('quote');
+  const proceed = find('continue-payment');
   const cancel = find('cancel-draft');
   const close = find('close-editor');
   const check = find('check-code');
@@ -83,7 +84,8 @@
   }
 
   function clearQuote() {
-    error.hidden = quote.hidden = true;
+    error.hidden = quote.hidden = proceed.hidden = true;
+    review.className = 'primary';
     find('bill-details').hidden = false;
     review.textContent = saved ? 'Review' : 'Save & review';
     find('total-label').textContent = 'Principal';
@@ -118,7 +120,9 @@
     find('total-label').textContent = 'Total Requested';
     find('draft-total').textContent = brl(result.quote_centavos);
     find('bill-details').hidden = true;
-    quote.hidden = false;
+    proceed.onclick = () => window.openConfirmation(result.payment_id, 'submit', result.quote_id);
+    review.className = 'control';
+    quote.hidden = proceed.hidden = false;
     quote.focus({ preventScroll: true });
     dialog.querySelector('.editor-body').scrollTop = 0;
   }

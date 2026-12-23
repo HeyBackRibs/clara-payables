@@ -39,7 +39,8 @@
 #payment-editor button:disabled { cursor: not-allowed; opacity: 0.55; }
 #capture-form[aria-busy="true"] button { cursor: progress; }
 #payment-editor #capture-error { background: var(--color-red-wash); color: var(--color-error); padding: 0.75rem var(--space-lg); }
-.editor-actions { border-top: 1px solid var(--color-rule); border-bottom: none; flex-wrap: wrap; }
+.editor-actions { border-top: 1px solid var(--color-rule); border-bottom: none; flex-wrap: wrap; justify-content: flex-end; }
+.editor-actions:has(#continue-payment:not([hidden])) div { flex-basis: 100%; display: flex; justify-content: space-between; }
 #draft-total { margin-left: var(--space-sm); }
 #payment-editor [hidden], #payment-editor.saved .file-pane { display: none; }
 #payment-editor.saved { width: min(36rem, 94vw); }

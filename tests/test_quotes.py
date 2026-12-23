@@ -180,9 +180,9 @@ def test_mock_rolls_settlement_not_printed_due_date(
     db.execute(
         """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
                canonical_payment_code, due_date, amount_centavos, fine_centavos,
-               daily_interest_centavos, payee_name, payee_document)
+               daily_interest_centavos, payee_name, payee_document, late_terms_verified)
            VALUES ('clara-demo', 'closed-due', 'boleto', 'typed', %s, %s, %s,
-                   10001, 200, 3, 'Loja Demo', '00000000000004')""",
+                   10001, 200, 3, 'Loja Demo', '00000000000004', true)""",
         (code, code, f"2026-12-{due}"),
     )
     db.commit()
@@ -497,7 +497,7 @@ def test_only_owner_can_review_and_link_legacy_payment_draft(
     _assert_review_only(db)
 
 
-def test_newly_captured_bill_has_no_late_charges_on_or_after_due_date(
+def test_manual_bill_requires_explicit_charges_when_overdue(
     client: FlaskClient, db: Connection
 ) -> None:
     code = "00190000330000000000000000000000116700000001999"
@@ -518,6 +518,16 @@ def test_newly_captured_bill_has_no_late_charges_on_or_after_due_date(
     for day, late in ((24, 0), (28, 4)):
         instant = datetime(2026, 12, day, 16, tzinfo=UTC)
         client.application.config["QUOTE_CLOCK"] = lambda instant=instant: instant
+        if late:
+            _reject(client, review, 409, "LATE_TERMS_UNKNOWN")
+            assert db.execute("SELECT review_quote_id FROM payments").fetchone() == (
+                None,
+            )
+            db.execute(
+                "UPDATE bills SET late_terms_verified = true WHERE bill_id = %s",
+                (saved.json["bill_id"],),
+            )
+            db.commit()
         response = client.post(QUOTE, data=review)
         assert response.status_code == 200
         quote = response.json

@@ -1,0 +1,33 @@
+tr[data-payment] { cursor: pointer; }
+.open-approval { text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--color-action); font-weight: 600; }
+tr:hover .open-approval { text-decoration: underline; text-underline-offset: 3px; }
+.authorized { color: var(--color-action); background: var(--color-blue-wash); }
+.approval { width: min(34rem, 94vw); overscroll-behavior: contain; }
+#approval-drawer { margin: 0 0 0 auto; height: 100dvh; max-height: none; max-width: 100%; border-radius: 0; }
+.approval fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.approval [hidden] { display: none; }
+.approval header { border-bottom: 1px solid var(--color-rule); padding-bottom: var(--space-md); }
+.approval h3 { font-size: 1rem; margin-block: var(--space-md) var(--space-sm); }
+.approval form:not([hidden]) { text-align: left; display: grid; gap: var(--space-md); }
+.approval form p { margin: 0; color: var(--color-muted); }
+.approval dl { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: var(--space-sm); }
+.approval dt { min-height: 0; align-self: start; }
+.approval dd { text-align: right; font: inherit; font-weight: 600; letter-spacing: normal; white-space: pre-wrap; }
+.approval dl > :nth-last-child(-n+2) { font-size: 1rem; color: var(--color-ink); font-weight: 650; }
+.approval :is(.notice, [role="alert"], #lock-note) { padding: 0.75rem; border-radius: var(--radius-control); background: var(--color-blue-wash); }
+.approval :is([role="alert"], #lock-note) { background: var(--color-red-wash); color: var(--color-error); }
+.approval [role]:empty { display: none; }
+.approval button:disabled { opacity: 0.55; cursor: not-allowed; }
+.approval [aria-busy="true"] button { cursor: progress; }
+.approval :is(ol, ul) { padding-left: var(--space-lg); }
+.approval li { margin-bottom: var(--space-sm); }
+#mock-code { font: 600 1.125rem var(--font-code); letter-spacing: 0.12em; color: var(--color-ink); }
+#decision-status { font-weight: 600; }
+#approve-payment { width: 100%; }
+#reject-payment { border-top: 1px solid var(--color-rule); padding-top: var(--space-md); margin-top: var(--space-md); }
+#reject-payment button, #cancel-payment { color: var(--color-error); }
+@media (max-width: 32rem) {
+  .approval { padding: var(--space-md); }
+  #approval-drawer { width: 100%; }
+  .approval header { gap: var(--space-sm); }
+}

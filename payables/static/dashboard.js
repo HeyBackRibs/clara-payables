@@ -14,9 +14,6 @@ window.addEventListener('pagehide', () => showAmounts(false));
 
 const form = document.getElementById('search-form');
 if (form) {
-  document.getElementById('policy').addEventListener('click', () => {
-    document.getElementById('approval-settings').showModal();
-  });
   const toggle = document.getElementById('filter-toggle');
   const filters = document.getElementById('filters');
   const { due_from: start, due_to: end } = form.elements;

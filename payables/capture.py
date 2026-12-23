@@ -22,6 +22,7 @@ _MESSAGES = {
     "INVALID_PAYEE_DATA": "The registry could not verify the payee. Check the boleto with your supplier.",
     "AMOUNT_CHANGED": "The registry reports a different amount. Check the boleto before reviewing again.",
     "QUOTE_OUT_OF_RANGE": "The updated amount exceeds the supported range. Check the boleto.",
+    "LATE_TERMS_UNKNOWN": "Late charges are unverified. Confirm them with the supplier before authorizing this overdue boleto.",
     "REGISTRY_TIMEOUT": "The registry did not respond. Retry Review to get a new quote.",
     "PROVIDER_INTERNAL_ERROR": "The registry is unavailable. Retry Review later.",
     "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
@@ -105,21 +106,26 @@ def _audit(
     effective=None,
     version=None,
 ):
-    boundary = "validation" if action in ("lookup", "upload", "quote") else "capture"
+    if action in ("lookup", "upload", "quote"):
+        boundary = "validation"
+    elif action in ("start", "save", "cancel", "discard"):
+        boundary = "capture"
+    else:
+        boundary = "authorization"
     conn.execute(
         """INSERT INTO public.boundary_audit_logs
                (audit_id, company_id, payment_id, draft_id, boundary, decided_at_sp, rail_classification,
                 accepted, rejection_code, action, ap_payment_execution_enabled,
                 ap_pix_rail_enabled, ap_scheduled_payments_enabled,
-                requested_date, effective_settlement_date, calendar_version)
+                requested_date, effective_settlement_date, calendar_version, actor_user_id)
            SELECT %s, c.company_id, %s, d.draft_id, %s, coalesce(%s, CURRENT_TIMESTAMP), %s, %s, %s, %s,
                   coalesce(g.ap_payment_execution_enabled, false) AND c.ap_payment_execution_enabled,
                   c.ap_pix_rail_enabled,
                   coalesce(g.ap_scheduled_payments_enabled, false) AND c.ap_scheduled_payments_enabled,
-                  %s, %s, %s
+                  %s, %s, %s, %s
            FROM public.companies c LEFT JOIN public.global_flags g ON true
            LEFT JOIN public.payment_drafts d ON d.company_id = c.company_id
-               AND d.requester_user_id = %s AND d.draft_id = %s
+               AND (d.requester_user_id = %s OR d.payment_id = %s) AND d.draft_id = %s
            WHERE c.company_id = %s""",
         (
             quote_id or str(uuid4()),
@@ -134,6 +140,8 @@ def _audit(
             effective,
             version,
             user,
+            user,
+            payment_id,
             draft_id,
             company,
         ),
@@ -316,6 +324,13 @@ def capture(
         error = str(exc)
 
     if action != "load":
+        if action == "quote" and result.get("payment_id"):
+            conn.execute(
+                """UPDATE payments SET review_quote_id = %s
+                   WHERE company_id = %s AND payment_id = %s AND status = 'DRAFT'
+                     AND submitted_at_sp IS NULL""",
+                (None if error else result["quote_id"], company, result["payment_id"]),
+            )
         boundary = _audit(
             conn,
             company,
@@ -368,6 +383,7 @@ def capture(
             "INVALID_PAYEE_DATA": 409,
             "AMOUNT_CHANGED": 409,
             "QUOTE_OUT_OF_RANGE": 409,
+            "LATE_TERMS_UNKNOWN": 409,
             "REGISTRY_TIMEOUT": 504,
             "PROVIDER_INTERNAL_ERROR": 502,
         }.get(error, 400)
