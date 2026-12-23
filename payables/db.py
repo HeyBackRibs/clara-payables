@@ -19,7 +19,7 @@ def connect(dsn: str | None = None) -> psycopg.Connection:
     if "service" in params or os.getenv("PGSERVICE") or os.getenv("PGHOSTADDR"):
         raise ValueError("Use a direct local PostgreSQL connection")
     host = params.get("host") or os.getenv("PGHOST", "")
-    if "," in host:
+    if "," in host or "," in params.get("hostaddr", ""):
         raise ValueError("Use one local PostgreSQL host")
     if host == "localhost":
         params["host"] = "127.0.0.1"
@@ -29,7 +29,8 @@ def connect(dsn: str | None = None) -> psycopg.Connection:
         raise ValueError("Only local PostgreSQL connections are allowed")
 
     params["options"] = (
-        "-c timezone=America/Sao_Paulo -c default_transaction_isolation=read\\ committed"
+        "-c search_path=public -c timezone=America/Sao_Paulo "
+        "-c default_transaction_isolation=read\\ committed"
     )
     return psycopg.connect(**params)
 
