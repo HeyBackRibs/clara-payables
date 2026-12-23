@@ -1,9 +1,12 @@
 import secrets
+from datetime import date
 
-from flask import Flask, Response, abort, g, redirect, render_template, request, session
+from flask import Flask, Response, abort, redirect, render_template, request, session
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from .balances import balance, entries
+from .dashboard import STATUSES, payments, record_view
 from .db import connect
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
@@ -19,8 +22,66 @@ def _csrf_token() -> str:
     return session["csrf_token"]
 
 
+def _brl(centavos: int) -> str:
+    reais, cents = divmod(abs(centavos), 100)
+    whole = f"{reais:,}".replace(",", ".")
+    return f"{'-' if centavos < 0 else ''}R$ {whole},{cents:02d}"
+
+
+def _document(value: str) -> str:
+    if value.isascii() and value.isdigit():
+        if len(value) == 14:
+            return f"{value[:2]}.{value[2:5]}.{value[5:8]}/{value[8:12]}-{value[12:]}"
+        if len(value) == 11:
+            return f"{value[:3]}.{value[3:6]}.{value[6:9]}-{value[9:]}"
+    return value
+
+
+def _payment_filters() -> dict:
+    # Payee names and documents stay out of browser history and server access URLs.
+    args = request.form
+    tab = request.args.get("tab", "overview")
+    q = args.get("q", "").strip()
+    status = args.get("status", "")
+    rail = args.get("rail", "")
+    if (
+        tab not in ("overview", "pending", "drafts")
+        or len(q) > 150
+        or "\x00" in q
+        or (status and status not in STATUSES)
+        or rail not in ("", "boleto")
+    ):
+        abort(400, "Invalid payment search or filter.")
+
+    def parse_date(key: str) -> date | None:
+        value = args.get(key)
+        if not value:
+            return None
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            abort(400, "Use a valid due date.")
+        if value != parsed.isoformat():
+            abort(400, "Use YYYY-MM-DD for the due date.")
+        return parsed
+
+    start, end = parse_date("due_from"), parse_date("due_to")
+    if start and end and start > end:
+        abort(400, "The first due date must be on or before the last.")
+    return {
+        "tab": tab,
+        "q": q,
+        "status": status,
+        "rail": rail,
+        "due_from": start,
+        "due_to": end,
+    }
+
+
 def create_app(dsn: str | None = None) -> Flask:
     app = Flask(__name__)
+    app.add_template_filter(_brl, "brl")
+    app.add_template_filter(_document, "document")
     app.config.update(
         DEBUG=False,
         SECRET_KEY=_SECRET,
@@ -55,29 +116,6 @@ def create_app(dsn: str | None = None) -> Flask:
             or "user_id" not in session
             or "email" not in session
         ):
-            session.clear()
-            return
-        with connect(dsn) as conn:
-            g.member = conn.execute(
-                """
-                SELECT c.name, u.email, u.role,
-                       CASE WHEN %s THEN (
-                           SELECT count(*) FROM public.bills b
-                           WHERE b.company_id = c.company_id AND NOT b.is_historical_import
-                       ) END
-                FROM public.users u JOIN public.companies c USING (company_id)
-                WHERE u.company_id = %s AND u.user_id = %s AND u.role = %s
-                  AND u.email = %s AND u.active
-                """,
-                (
-                    request.endpoint == "workspace",
-                    _COMPANY,
-                    session["user_id"],
-                    session["role"],
-                    session["email"],
-                ),
-            ).fetchone()
-        if not g.member:
             session.clear()
 
     @app.route("/login", methods=["GET", "POST"])
@@ -120,19 +158,55 @@ def create_app(dsn: str | None = None) -> Flask:
             demo_password=DEMO_PASSWORD,
         ), 401 if error else 200
 
-    @app.get("/")
+    @app.route("/", methods=["GET", "POST"])
+    @app.get("/account", endpoint="account")
     def workspace() -> ResponseReturnValue:
-        if not g.get("member"):
+        if "company_id" not in session:
             return redirect("/login")
-        name, email, role, count = g.member
-        return render_template(
-            "workspace.html",
-            csrf_token=_csrf_token(),
-            company_name=name,
-            email=email,
-            role=role,
-            bill_count=count,
-        )
+        account = request.endpoint == "account"
+        with connect(dsn) as conn:
+            # Membership, KPIs, rows and the view event must describe the same snapshot.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            member = conn.execute(
+                """
+                SELECT c.name, u.email, u.role, c.approval_rule
+                FROM public.users u JOIN public.companies c USING (company_id)
+                WHERE u.company_id = %s AND u.user_id = %s AND u.role = %s
+                  AND u.email = %s AND u.active
+                """,
+                (_COMPANY, session["user_id"], session["role"], session["email"]),
+            ).fetchone()
+            if not member:
+                session.clear()
+                return redirect("/login")
+            name, email, role, rule = member
+            values = balance(conn, _COMPANY)
+            if account:
+                values["entries"] = entries(conn, _COMPANY)
+            else:
+                filters = _payment_filters()
+                values.update(payments(conn, _COMPANY, **filters))
+                tab = filters.pop("tab")
+                applied = {k: v for k, v in filters.items() if v}
+                values.update(
+                    tab=tab,
+                    filters=filters,
+                    statuses=STATUSES,
+                    applied=applied,
+                    filter_count=len(applied) - ("q" in applied),
+                )
+                if request.method != "HEAD":
+                    record_view(conn, _COMPANY, role, tab, values["pending_count"])
+            return render_template(
+                "workspace.html",
+                csrf_token=_csrf_token(),
+                company_name=name,
+                email=email,
+                role=role,
+                approval_rule=rule,
+                account=account,
+                **values,
+            )
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:

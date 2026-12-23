@@ -1,15 +1,166 @@
-{% extends 'login.html' %}
-{% block title %}Company workspace{% endblock %}
-{% block content %}
-  <h1>{{ company_name }}</h1>
-  <p>Accounts payable workspace</p>
-  <dl>
-    <dt>Email</dt><dd>{{ email }}</dd>
-    <dt>Role</dt><dd>{{ role }}</dd>
-    <dt>Bills</dt><dd>{{ bill_count }}</dd>
-  </dl>
-  <form method="post" action="/logout">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit">Sign out</button>
-  </form>
-{% endblock %}
+{% macro icon(name) -%}
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#{{ name }}"/></svg>
+{%- endmacro %}
+{% macro metric(label, amount, toggle=false) %}
+  <div>
+    <dt>{{ label }}{% if toggle %}
+      <button type="button" id="visibility" class="icon-button" aria-label="Show amounts" title="Show amounts" aria-pressed="false">{{ icon('eye') }}</button>
+    {% endif %}</dt>
+    <dd><span class="mask"><span class="sr-only">Hidden</span><span aria-hidden="true">••••••••</span></span><span class="value" hidden>{{ amount|brl }}</span></dd>
+  </div>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ 'Digital Account' if account else 'Payments' }} · Clara Conta</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+  <script defer src="/static/dashboard.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="wallet" viewBox="0 0 24 24"><path d="M20 8V6a2 2 0 0 0-2-2H5a2 2 0 0 0 0 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6m18 6h-5a2 2 0 0 0 0 4h5"/></symbol>
+    <symbol id="money" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="12" cy="12" r="3"/><path d="M6 12h.1m11.8 0h.1"/></symbol>
+    <symbol id="logout" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-3 5-5-5-5m5 5H9"/></symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="hide" viewBox="0 0 24 24"><path d="m3 3 18 18M9.5 5.3A10 10 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-3 4M6 7C3.5 9 2 12 2 12s3.5 7 10 7c1.6 0 3-.4 4.3-1M10 10a3 3 0 0 0 4 4"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="filter" viewBox="0 0 24 24"><path d="M3 4h18v2l-7 8v5l-4 2v-7L3 6Z"/></symbol>
+    <symbol id="settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m10 2-.6 2.3-2 .9L5 4.5 2.8 8l1.6 1.8v4.4L2.8 16 5 19.5l2.4-.7 2 .9L10 22h4l.6-2.3 2-.9 2.4.7 2.2-3.5-1.6-1.8V9.8L21.2 8 19 4.5l-2.4.7-2-.9L14 2Z"/></symbol>
+    <symbol id="barcode" viewBox="0 0 24 24"><path d="M3 5v14M6 5v14M10 5v14M12 5v14M16 5v14M21 5v14"/></symbol>
+  </svg>
+  <a class="skip" href="#content">Skip to content</a>
+  <aside>
+    <div class="identity">
+      <strong class="wordmark">Clara</strong>
+      <span class="company">{{ company_name }}</span>
+    </div>
+    <nav aria-label="Workspace">
+      <div class="section">{{ icon('wallet') }} Digital Account</div>
+      <a href="/account" {% if account %}aria-current="page"{% endif %}>{{ icon('wallet') }}<span class="desktop">Overview</span><span class="mobile">Digital Account</span></a>
+      <div class="section">{{ icon('money') }} Accounts Payable</div>
+      <a href="/" {% if not account %}aria-current="page"{% endif %}>{{ icon('money') }}Payments</a>
+    </nav>
+    <div class="profile">
+      <div><strong>{{ role|capitalize }}</strong><span>{{ email }}</span></div>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="icon-button" title="Sign out" aria-label="Sign out">{{ icon('logout') }}</button>
+      </form>
+    </div>
+  </aside>
+  <main id="content">
+    <header>
+      <h1>{{ 'Digital Account' if account else 'Payments' }}</h1>
+      <div class="actions">
+        {% if account %}
+          <a class="primary" href="/">{{ icon('barcode') }}Pay</a>
+        {% else %}
+          <button class="control" type="button" id="policy" aria-label="Approval settings" title="Approval settings" aria-haspopup="dialog">{{ icon('settings') }}</button>
+          <a class="primary" href="/account">{{ icon('wallet') }}View account</a>
+        {% endif %}
+      </div>
+    </header>
+    <dl class="metrics">
+      {{ metric('Available Balance' if account else 'Balance', available_balance_centavos, true) }}
+      {% if account %}
+        {{ metric('Posted Balance', posted_balance_centavos) }}
+        {{ metric('Active Holds', active_holds_centavos) }}
+      {% else %}
+        {{ metric('Sent for Payment', sent) }}
+        {{ metric('Pending Approval', pending) }}
+      {% endif %}
+    </dl>
+    {% if account %}
+      <div class="ledger-heading"><h2>Transaction history</h2><span>São Paulo time</span></div>
+      <table aria-label="Transaction history">
+        <thead><tr><th>Date and time</th><th>Type</th><th>Entry ID</th><th>Payment ID</th><th class="numeric">Amount</th></tr></thead>
+        <tbody>
+          {% for row in entries %}
+            <tr>
+              <td data-label="Date and time"><time datetime="{{ row.created_at_sp.isoformat() }}">{{ row.created_at_sp.strftime('%d/%m/%Y · %H:%M:%S') }}</time></td>
+              <td data-label="Type"><strong>{{ row.entry_type }}</strong></td>
+              <td data-label="Entry ID"><code>{{ row.entry_id }}</code></td>
+              <td data-label="Payment ID"><code>{{ row.payment_id if row.payment_id is not none else '—' }}</code></td>
+              <td data-label="Amount" class="numeric"><strong>{{ row.amount_centavos|brl }}</strong></td>
+            </tr>
+          {% else %}
+            <tr><td class="empty" colspan="5">No account transactions yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <form class="tabs" aria-label="Payment views" method="{{ 'post' if applied else 'get' }}" action="/">
+        {% if applied %}
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          {% for name, value in applied.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        {% endif %}
+        {% for key, label in [('overview', 'Overview'), ('pending', 'Pending Approval'), ('drafts', 'Drafts')] %}
+          <button {% if applied %}formaction="{{ url_for('workspace', tab=key) }}"{% else %}name="tab" value="{{ key }}"{% endif %} {% if tab == key %}aria-current="page"{% endif %}>{{ label }} <span>{{ counts[key] }}</span></button>
+        {% endfor %}
+      </form>
+      <form id="search-form" method="post" action="{{ url_for('workspace', tab=tab) }}" role="search" aria-label="Payments">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="toolbar">
+          <div class="search">
+            <input type="search" name="q" value="{{ filters.q }}" aria-label="Search by payee, CNPJ or CPF" placeholder="Payee, CNPJ or CPF" maxlength="150" autocomplete="off">
+            <button class="icon-button" aria-label="Search" title="Search">{{ icon('search') }}</button>
+          </div>
+          <button type="button" id="filter-toggle" class="control" aria-expanded="false" aria-controls="filters">{{ icon('filter') }}Filters{% if filter_count %} ({{ filter_count }}){% endif %}</button>
+          {% if applied %}<a class="clear" href="{{ url_for('workspace', tab=tab) }}">Clear all</a>{% endif %}
+        </div>
+        <div id="filters" hidden>
+          <label>Status
+            <select name="status">
+              <option value="">All statuses</option>
+              {% for status in statuses %}<option value="{{ status }}" {% if status == filters.status %}selected{% endif %}>{{ status|replace('_',' ')|capitalize }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>Payment rail
+            <select name="rail">
+              <option value="">All rails</option>
+              <option value="boleto" {% if filters.rail == 'boleto' %}selected{% endif %}>Boleto</option>
+            </select>
+          </label>
+          <label>Due from<input type="date" name="due_from" value="{{ filters.due_from or '' }}"></label>
+          <label>Due through<input type="date" name="due_to" value="{{ filters.due_to or '' }}"></label>
+          <button class="primary">Apply filters</button>
+        </div>
+        {% if applied %}
+          <p class="results">{{ counts[tab] }} {{ 'result' if counts[tab] == 1 else 'results' }}{% if filters.q %} for “{{ filters.q }}”{% endif %}{% if filters.status %} · {{ filters.status|replace('_', ' ')|capitalize }}{% endif %}{% if filters.rail %} · Boleto{% endif %}{% if filters.due_from %} · From {{ filters.due_from.strftime('%d/%m/%Y') }}{% endif %}{% if filters.due_to %} · Through {{ filters.due_to.strftime('%d/%m/%Y') }}{% endif %}</p>
+        {% endif %}
+      </form>
+      <table aria-label="Payments">
+        <thead><tr><th>Payee</th><th class="numeric">Amount</th><th>Rail</th><th>Source</th><th>Due date</th><th>Status</th></tr></thead>
+        <tbody>
+          {% for row in payments %}
+            <tr>
+              <td class="payee"><strong>{{ row.payee_name or 'Payee not listed' }}</strong><span>{{ row.payee_document|document }}</span></td>
+              <td class="numeric" data-label="Amount"><strong>{{ row.amount_centavos|brl }}</strong></td>
+              <td data-label="Rail">{{ row.rail|capitalize }}</td>
+              <td data-label="Source">{{ row.source|capitalize }}</td>
+              <td data-label="Due date"><time datetime="{{ row.due_date }}">{{ row.due_date.strftime('%d/%m/%Y') }}</time></td>
+              <td data-label="Status"><span class="status {{ row.status|lower }}">{{ row.status|replace('_', ' ')|capitalize }}</span></td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6" class="empty">
+              {% if applied %}<strong>No matching payments</strong>Try another payee or clear the filters.
+              {% elif tab == 'pending' %}No payments are waiting for approval.
+              {% elif tab == 'drafts' %}No saved drafts.
+              {% else %}No payments yet.{% endif %}
+            </td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <dialog id="approval-settings" aria-labelledby="settings-title">
+        <h2 id="settings-title">Approval settings</h2>
+        <p>{% if approval_rule == 'one_approver' %}One designated approver must approve payments for {{ company_name }}. Requesters cannot approve their own payments.{% else %}{{ company_name }} does not require a separate payment approver.{% endif %}</p>
+        <form method="dialog"><button class="primary" autofocus>Close</button></form>
+      </dialog>
+    {% endif %}
+    <footer>Local demo only. No real payments.</footer>
+  </main>
+</body>
+</html>

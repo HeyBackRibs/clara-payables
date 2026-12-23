@@ -28,6 +28,34 @@ fields before submitting the form to sign in.
 | approver | `approver@clara.test` |
 | admin | `admin@clara.test` |
 
+## Explore payments and the account
+
+Sign in to open **Accounts Payable → Payments**. The eye reveals the summary
+amounts. Search by payee or document, or use **Filters** for status, rail and
+an inclusive due-date range. Counts follow the filters; the amounts at the top
+always cover the full workspace. **Digital Account → Overview** shows the
+posted balance, outstanding holds and transaction history. **Pay** returns to
+Payments. These screens cannot send money or change approvals.
+
+A normal `init` creates no payments. For an optional, populated example, use
+a fresh, disposable demo database initialized as above and run:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d "$DATABASE_URL" -f fixtures/dashboard.sql
+```
+
+This adds seven synthetic payments, including one unsent reservation for
+R$ 102,10 against R$ 200,00 of funding. Both views show R$ 97,90 available.
+Execution stays disabled. Do not load this example into a working database.
+
+Payments views record `ap_dashboard_viewed` locally. For daily balance
+snapshots, schedule `uv run python -m payables snapshot` from this directory
+with `DATABASE_URL` set, once per minute or at 23:59 in `America/Sao_Paulo`.
+It records at most one `ap_account_balance_snapshot` per local day using
+entries and hold resolutions through the captured timestamp. Outside that
+minute or on a repeat run it reports `Snapshot skipped.` The web server
+installs no timer.
+
 ## Recover an older workspace
 
 If `init` reports missing objects in `public`, stop the service and back up the

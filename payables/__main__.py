@@ -1,10 +1,13 @@
 import argparse
 import json
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import psycopg
 
 from .app import create_app
+from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
 from .seed import seed
@@ -14,6 +17,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m payables")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    commands.add_parser("snapshot", help="Record the 23:59 São Paulo balance if due")
     commands.add_parser("import-history").add_argument("directory", type=Path)
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
@@ -25,6 +29,10 @@ def main() -> None:
                 seed(conn)
             elif args.command == "import-history":
                 counts = import_history(conn, args.directory)
+            elif args.command == "snapshot":
+                recorded = snapshot(
+                    conn, "clara-demo", datetime.now(ZoneInfo("America/Sao_Paulo"))
+                )
     except LegacyWorkspaceError as exc:
         parser.error(str(exc))
     except psycopg.Error:
@@ -36,6 +44,8 @@ def main() -> None:
 
     if args.command == "import-history":
         print(json.dumps(counts, sort_keys=True))
+    elif args.command == "snapshot":
+        print("Snapshot recorded." if recorded else "Snapshot skipped.")
     elif args.command == "serve":
         create_app().run(
             host="127.0.0.1", port=args.port, debug=False, use_reloader=False
