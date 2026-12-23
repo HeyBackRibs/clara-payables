@@ -24,7 +24,7 @@ _MESSAGES = {
     "EXTRACTION_FAILED": "We could not read a single boleto code. Try the sample file or type the code.",
     "DRAFT_NOT_FOUND": "Draft not found.",
     "DRAFT_CLOSED": "This draft is no longer open. Refresh Payments to see its status.",
-    "DUPLICATE_DRAFT": "A draft already exists for this boleto. Find it in Drafts.",
+    "DUPLICATE_DRAFT": "Only the original operator can manage this boleto’s existing draft. Check Drafts or contact your administrator.",
     "DRAFT_CONFLICT": "This draft was already saved with different details. Refresh Payments.",
     "BILL_CONFLICT": "The details differ from the existing boleto. Check the identifier again.",
     "LOOKUP_REQUIRED": "Check the current identifier before saving.",
@@ -53,6 +53,7 @@ class Upload(NamedTuple):
     size: int
     code: str | None
     error: str | None
+    size_is_lower_bound: bool = False
 
 
 def read_upload() -> Upload:
@@ -65,7 +66,12 @@ def read_upload() -> Upload:
     try:
         data = request.get_data(cache=False)
     except RequestEntityTooLarge:
-        return Upload(ext, boletos.MAX_BYTES + 1, None, "FILE_TOO_LARGE")
+        return Upload(
+            ext, boletos.MAX_BYTES + 1, None, "FILE_TOO_LARGE", size_is_lower_bound=True
+        )
+    if len(data) > boletos.MAX_BYTES:
+        # The bounded read stops at the sentinel; the stream may contain more.
+        return Upload(ext, len(data), None, "FILE_TOO_LARGE", size_is_lower_bound=True)
     try:
         return Upload(ext, len(data), boletos.extract(data, ext), None)
     except ValueError as exc:
@@ -141,6 +147,7 @@ def capture(
                         "cost_event_id": charge,
                         "file_ext": upload.extension,
                         "file_size_bytes": upload.size,
+                        "file_size_is_lower_bound": upload.size_is_lower_bound,
                         "extraction_status": "failed" if upload.error else "success",
                         "ocr_cogs_centavos": None,
                     },

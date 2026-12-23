@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from threading import Barrier
 
 import pytest
@@ -311,6 +312,29 @@ def test_failed_uploads_commit_cost_and_boundary_evidence(
     assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
     assert not db.execute("SELECT 1 FROM payments").fetchone()
     _assert_private(db, "private-file-content", ".private")
+
+
+@pytest.mark.parametrize("known_size", [False, True])
+def test_oversized_upload_bounds_reads_and_reports_size(
+    client: FlaskClient, db: Connection, draft: str, known_size: bool
+) -> None:
+    size = 10_000_002
+    stream = BytesIO(XML.ljust(size))
+    environ = {"wsgi.input": stream, "wsgi.input_terminated": True}
+    if known_size:
+        environ["CONTENT_LENGTH"] = str(size)
+    response = client.post(
+        f"/drafts/{draft}/upload", headers=HEADERS, environ_overrides=environ
+    )
+    assert response.status_code == 413
+    assert response.json["error"] == "FILE_TOO_LARGE"
+    assert stream.tell() <= 10_000_001
+    [(payload,)] = db.execute("""
+        SELECT payload FROM outbox_events WHERE event_name = 'ap_bill_uploaded'
+    """).fetchall()
+    assert payload["file_size_bytes"] == (size if known_size else 10_000_001)
+    assert payload["file_size_is_lower_bound"] is (not known_size)
+    assert payload["extraction_status"] == "failed"
 
 
 def test_unsaved_draft_requires_discard(

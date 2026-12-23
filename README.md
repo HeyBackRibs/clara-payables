@@ -58,8 +58,10 @@ even if you cancel the draft. You can change the expense details on a new
 draft, but you cannot correct an existing bill by recapturing its code.
 Open a saved draft from its payee name in **Drafts** to inspect or cancel
 it. Canceling a saved draft leaves a canceled record in Overview. Only its
-operator can manage it. Closing the editor never cancels a saved draft,
-even if a connection error hid the save confirmation. The same boleto
+operator can manage it. Cancel unsent drafts before removing operator
+access. Deactivation does not transfer ownership or free the boleto for
+a second draft. Closing the editor never cancels a saved draft, even if a
+connection error hid the save confirmation. The same boleto
 cannot have two open drafts or be recaptured while awaiting approval,
 scheduled, in progress or settled. An upgrade with duplicate live drafts must be
 reconciled before applying the unique draft constraint.
@@ -71,7 +73,9 @@ disposable database for the corrected dashboard sample.
 
 Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor
 reads one explicit test field, not OCR, arbitrary document text or a live
-registry. Use synthetic files only. The file is not retained.
+registry. Use synthetic files only. The file is not retained. For oversized
+uploads without a declared size, `file_size_is_lower_bound` marks the
+recorded `file_size_bytes` as a minimum, not an exact file size.
 
 | Format | Test metadata |
 | --- | --- |
