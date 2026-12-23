@@ -152,51 +152,92 @@ def cohort(tmp_path: Path) -> Path:
 def test_snapshot_reconciles_without_operational_access(
     db: Connection, cohort: Path
 ) -> None:
-    report = import_history(db, cohort)
-    db.commit()
-    assert import_history(db, cohort) == report
-    assert report["companies"]["accepted_rows"] == 40
-    assert report["bills"] == {
-        "source_rows": 5,
-        "accepted_rows": 2,
-        "quarantined_rows": 3,
-        "source_centavos": 10578,
-        "accepted_centavos": 10501,
-        "quarantined_centavos": 77,
+    # Rows (source, accepted, quarantined), then centavos in the same order.
+    expected = {
+        "companies": (40, 40, 0, 0, 0, 0),
+        "invoices": (2, 2, 0, 20002, 20002, 0),
+        "installments": (2, 1, 1, 10092, 10001, 91),
+        "bills": (5, 2, 3, 10578, 10501, 77),
+        "payments": (5, 1, 4, 10657, 10001, 656),
+        "provider_calendar": (1, 1, 0, 0, 0, 0),
+        "requests": (1, 1, 0, 0, 0, 0),
     }
-    assert report["payments"]["quarantined_centavos"] == 156
-    assert report["installments"]["quarantined_centavos"] == 91
-    for stats in report.values():
-        for unit in ("rows", "centavos"):
-            assert (
-                stats[f"source_{unit}"]
-                == stats[f"accepted_{unit}"] + stats[f"quarantined_{unit}"]
-            )
-    assert db.execute(
-        "SELECT count(*), sum(amount_centavos) FROM history.quarantine"
-    ).fetchone() == (7, 324)
-    assert db.execute(
-        """SELECT company_id, type, source, payment_code, paid_from, entry_channel, is_scheduled,
-                  rejection_code, settled_at_sp IS NULL
-           FROM history.bills JOIN history.payments USING (company_id, bill_id) ORDER BY company_id"""
-    ).fetchall() == [
-        (
-            "0",
-            "utility_bill",
-            "dda",
-            "0" * 48,
-            "other_bank",
-            "mobile",
-            True,
-            None,
-            False,
-        ),
-        ("1", "pix", "typed", None, None, "web", False, "INVALID_PAYEE_DATA", True),
-    ]
-    assert db.execute("SELECT note_pt_br FROM history.requests").fetchone() == (NOTE,)
-    assert db.execute(
-        "SELECT business_open_time FROM history.provider_calendar"
-    ).fetchone() == (None,)
+    fields = (
+        "source_rows",
+        "accepted_rows",
+        "quarantined_rows",
+        "source_centavos",
+        "accepted_centavos",
+        "quarantined_centavos",
+    )
+    for _ in range(2):
+        report = import_history(db, cohort)
+        db.commit()
+        assert report == {
+            source: dict(zip(fields, totals, strict=True))
+            for source, totals in expected.items()
+        }
+        stored = db.execute(
+            """SELECT 'companies', count(*), 0 FROM history.companies
+               UNION ALL SELECT 'invoices', count(*), sum(total_centavos) FROM history.invoices
+               UNION ALL SELECT 'installments', count(*), sum(amount_centavos) FROM history.installments
+               UNION ALL SELECT 'bills', count(*), sum(amount_centavos) FROM history.bills
+               UNION ALL SELECT 'payments', count(*), sum(amount_centavos) FROM history.payments
+               UNION ALL SELECT 'provider_calendar', count(*), 0 FROM history.provider_calendar
+               UNION ALL SELECT 'requests', count(*), 0 FROM history.requests"""
+        ).fetchall()
+        assert {source: (rows, cents) for source, rows, cents in stored} == {
+            source: (totals[1], totals[4]) for source, totals in expected.items()
+        }
+        quarantined = db.execute(
+            """SELECT source, count(*), sum(amount_centavos)
+               FROM history.quarantine GROUP BY source"""
+        ).fetchall()
+        assert {source: (rows, cents) for source, rows, cents in quarantined} == {
+            source: (totals[2], totals[5])
+            for source, totals in expected.items()
+            if totals[2]
+        }
+        assert db.execute(
+            "SELECT company_id, document_cnpj FROM history.companies ORDER BY company_id::int"
+        ).fetchall() == [(str(i), f"{i:014d}") for i in range(40)]
+        assert db.execute(
+            """SELECT company_id, invoice_id, payee_name, invoice_number, total_centavos
+               FROM history.invoices ORDER BY company_id"""
+        ).fetchall() == [
+            ("0", "i", "São José", "01", 10001),
+            ("1", "i", "São José", "01", 10001),
+        ]
+        assert db.execute(
+            "SELECT company_id, installment_id, invoice_id FROM history.installments"
+        ).fetchall() == [("0", "s", "i")]
+        assert db.execute(
+            """SELECT company_id, bill_id, installment_id, type, source, payment_code,
+                      amount_centavos, fine_centavos, daily_interest_centavos
+               FROM history.bills ORDER BY company_id"""
+        ).fetchall() == [
+            ("0", "b", "s", "utility_bill", "dda", "0" * 48, 10001, 200, 3),
+            ("1", "b", None, "pix", "typed", None, 500, 0, 0),
+        ]
+        assert db.execute(
+            """SELECT company_id, payment_id, bill_id, paid_from, entry_channel, is_scheduled,
+                      rejection_code, settled_at_sp IS NOT NULL FROM history.payments"""
+        ).fetchall() == [("0", "p", "b", "other_bank", "mobile", True, None, True)]
+        assert db.execute(
+            """SELECT payload->>'company_id', payload->>'payment_id', reason, amount_centavos
+               FROM history.quarantine WHERE source = 'payments' AND payload->>'payment_id' = 'p'
+               ORDER BY row_number"""
+        ).fetchall() == [
+            ("1", "p", "parent_not_accepted", 500),
+            ("2", "p", "parent_not_accepted", 75),
+        ]
+        assert db.execute(
+            "SELECT company_id, request_id, note_pt_br FROM history.requests"
+        ).fetchall() == [("0", "r", NOTE)]
+        assert db.execute(
+            """SELECT business_date::text, timezone, business_open_time
+               FROM history.provider_calendar"""
+        ).fetchall() == [(DAY, "America/Sao_Paulo", None)]
     assert db.execute(
         """SELECT (SELECT count(*) FROM public.companies), (SELECT count(*) FROM public.users),
                   (SELECT count(*) FROM public.bills), (SELECT count(*) FROM public.payments)"""
@@ -275,6 +316,173 @@ def test_clara_settlement_and_unknown_origin(
         """SELECT payload->>'paid_from', amount_centavos FROM history.quarantine
            WHERE source = 'payments'"""
     ).fetchall() == [("unknown", 10001)]
+
+
+def test_children_require_unambiguous_parents_in_this_import(
+    db: Connection, cohort: Path
+) -> None:
+    def replace_rows(source: str, rows: list[tuple]) -> None:
+        with (cohort / f"{source}.csv").open(encoding="utf-8-sig", newline="") as file:
+            header = next(csv.reader(file))
+        _csv(cohort, source, " ".join(header), rows)
+
+    def bill(
+        company: int, key: str = "b", installment: str | None = "s", amount: int = 103
+    ) -> tuple:
+        return (
+            company,
+            key,
+            installment,
+            "pix",
+            "typed",
+            None,
+            DAY,
+            amount,
+            0,
+            0,
+            "0001",
+        )
+
+    tenants = range(7)
+    companies = [
+        ("small", i, f"{i:014d}", "retail", 3, "two_approvers", True) for i in tenants
+    ]
+    invoices = [("i", i, "0001", "São José", "01", DAY, 101) for i in tenants]
+    installments = [(i, "s", "i", 1, DAY, 102) for i in tenants]
+    replace_rows("companies", companies)
+    replace_rows("invoices", invoices)
+    replace_rows("installments", installments)
+    replace_rows("bills", [bill(i) for i in tenants])
+    replace_rows("payments", [])
+    replace_rows("requests", [])
+    import_history(db, cohort)
+    db.commit()
+
+    # Same keys across tenants: changed company, missing company, then one conflict per level.
+    replace_rows("companies", [("large", *companies[0][1:]), *companies[2:]])
+    replace_rows(
+        "invoices",
+        [
+            ("new", 0, *invoices[0][2:]),
+            invoices[1],
+            (*invoices[2][:-1], 201),
+            *invoices[3:],
+        ],
+    )
+    replace_rows(
+        "installments",
+        [
+            (0, "new", "new", 1, DAY, 102),
+            installments[1],
+            (2, "new", "i", 1, DAY, 102),
+            (*installments[3][:-1], 202),
+            *installments[4:],
+        ],
+    )
+    # An exact duplicate (5) is harmless; a conflict before a matching replay (6) is not.
+    replace_rows(
+        "bills",
+        [
+            bill(0, "new", "new"),
+            bill(1),
+            bill(2, "new", "new"),
+            bill(3, "new"),
+            bill(4, amount=203),
+            bill(5),
+            bill(5),
+            bill(6, amount=203),
+            bill(6),
+            *(bill(i, "standalone", None) for i in (0, 1, 5)),
+        ],
+    )
+    replace_rows(
+        "payments",
+        [
+            (
+                i,
+                "p",
+                "new" if i in (0, 2, 3) else "b",
+                STAMP,
+                104,
+                "pix",
+                None,
+                "web",
+                False,
+                "FAILED",
+                "INVALID_PAYEE_DATA",
+                None,
+            )
+            for i in tenants
+        ],
+    )
+    replace_rows("requests", [("r", i, "sales", STAMP, NOTE) for i in (0, 1, 5)])
+    report = import_history(db, cohort)
+    db.commit()
+
+    assert report["bills"] == {
+        "source_rows": 12,
+        "accepted_rows": 3,
+        "quarantined_rows": 9,
+        "source_centavos": 1436,
+        "accepted_centavos": 309,
+        "quarantined_centavos": 1127,
+    }
+    assert db.execute(
+        """SELECT source, array_agg(payload->>'company_id' ORDER BY row_number), sum(amount_centavos)
+           FROM history.quarantine WHERE reason = 'parent_not_accepted'
+           GROUP BY source ORDER BY source"""
+    ).fetchall() == [
+        ("bills", ["0", "1", "2", "3", "0", "1"], 618),
+        ("installments", ["0", "1", "2"], 306),
+        ("invoices", ["0", "1"], 202),
+        ("payments", ["0", "1", "2", "3", "4", "6"], 624),
+        ("requests", ["0", "1"], 0),
+    ]
+    assert db.execute(
+        """SELECT source, payload->>'company_id', amount_centavos FROM history.quarantine
+           WHERE reason = 'conflicting_snapshot' ORDER BY source, row_number"""
+    ).fetchall() == [
+        ("bills", "4", 203),
+        ("bills", "6", 203),
+        ("companies", "0", 0),
+        ("installments", "3", 202),
+        ("invoices", "2", 201),
+    ]
+    assert db.execute(
+        """SELECT source, payload->>'company_id', amount_centavos FROM history.quarantine
+           WHERE reason = 'duplicate_key'"""
+    ).fetchall() == [("bills", "5", 103)]
+    assert db.execute(
+        """SELECT company_id, size, invoice_id, total_centavos, installment_id,
+                  s.amount_centavos, bill_id, b.amount_centavos
+           FROM history.companies JOIN history.invoices USING (company_id)
+           JOIN history.installments s USING (company_id, invoice_id)
+           JOIN history.bills b USING (company_id, installment_id) ORDER BY company_id"""
+    ).fetchall() == [(str(i), "small", "i", 101, "s", 102, "b", 103) for i in tenants]
+    assert db.execute(
+        "SELECT company_id, bill_id, amount_centavos FROM history.bills WHERE installment_id IS NULL"
+    ).fetchall() == [("5", "standalone", 103)]
+    assert db.execute(
+        """SELECT company_id, payment_id, bill_id, amount_centavos, rail, paid_from, entry_channel,
+                  is_scheduled, status, rejection_code, settled_at_sp FROM history.payments"""
+    ).fetchall() == [
+        (
+            "5",
+            "p",
+            "b",
+            104,
+            "pix",
+            None,
+            "web",
+            False,
+            "FAILED",
+            "INVALID_PAYEE_DATA",
+            None,
+        )
+    ]
+    assert db.execute(
+        "SELECT company_id, request_id FROM history.requests"
+    ).fetchall() == [("5", "r")]
 
 
 def test_conflict_does_not_mask_matching_replay(db: Connection, cohort: Path) -> None:

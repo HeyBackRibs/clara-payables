@@ -67,7 +67,30 @@ def _parse(column: str, value: str | None) -> object:
     return value
 
 
-def _load(conn: Connection, source: str, reader: csv.DictReader) -> dict[str, int]:
+_Parents = dict[str, set[tuple[object, ...]]]
+
+
+def _parents_accepted(
+    source: str, values: tuple[object, ...], parents: _Parents
+) -> bool:
+    if (
+        source in {"invoices", "bills", "requests"}
+        and values[:1] not in parents["companies"]
+    ):
+        return False
+    # Composite references use the third column for the parent ID within the company.
+    if source == "installments":
+        return (values[0], values[2]) in parents["invoices"]
+    if source == "bills" and values[2] is not None:
+        return (values[0], values[2]) in parents["installments"]
+    if source == "payments":
+        return (values[0], values[2]) in parents["bills"]
+    return True
+
+
+def _load(
+    conn: Connection, source: str, reader: csv.DictReader, parents: _Parents
+) -> dict[str, int]:
     columns = _COLUMNS[source].split()
     headers = reader.fieldnames or []
     missing = set(columns) - _OPTIONAL_HEADERS - set(headers)
@@ -94,6 +117,7 @@ def _load(conn: Connection, source: str, reader: csv.DictReader) -> dict[str, in
         for unit in ("rows", "centavos")
     }
     seen = set()
+    ambiguous = set()
     for number, row in enumerate(reader, start=2):
         amounts = {name: _centavos(row[name], source, number, name) for name in money}
         amount = amounts.get("amount_centavos", amounts.get("total_centavos", 0))
@@ -108,6 +132,11 @@ def _load(conn: Connection, source: str, reader: csv.DictReader) -> dict[str, in
             key = values[:key_size]
             if key in seen:
                 reason = "duplicate_key"
+                check_parent = source in parents and key not in ambiguous
+                if check_parent and conn.execute(lookup, key).fetchone() != values:
+                    ambiguous.add(key)
+            elif not _parents_accepted(source, values, parents):
+                reason = "parent_not_accepted"
             else:
                 # Isolate foreign key, enum and required-field failures to this source row.
                 with conn.transaction():
@@ -116,6 +145,7 @@ def _load(conn: Connection, source: str, reader: csv.DictReader) -> dict[str, in
                         and conn.execute(lookup, key).fetchone() != values
                     ):
                         reason = "conflicting_snapshot"
+                        ambiguous.add(key)
                 if reason is None:
                     seen.add(key)
         except ValueError:
@@ -133,6 +163,10 @@ def _load(conn: Connection, source: str, reader: csv.DictReader) -> dict[str, in
         for group in ("source", "quarantined" if reason else "accepted"):
             counts[f"{group}_rows"] += 1
             counts[f"{group}_centavos"] += amount
+    if source in parents:
+        # A later matching replay still counts, but cannot resolve a conflicting input.
+        seen.difference_update(ambiguous)
+        parents[source] = seen
     return counts
 
 
@@ -140,6 +174,9 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
     # Serialize offline snapshots and start the caller's transaction before any savepoint.
     conn.execute("LOCK TABLE history.companies IN SHARE ROW EXCLUSIVE MODE")
     report = {}
+    parents: _Parents = {
+        name: set() for name in ("companies", "invoices", "installments", "bills")
+    }
     with conn.transaction():
         conn.execute("SET LOCAL history.importing = 'on'")
         for source in _COLUMNS:
@@ -148,7 +185,7 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
                     encoding="utf-8-sig", newline=""
                 ) as file:
                     report[source] = _load(
-                        conn, source, csv.DictReader(file, strict=True)
+                        conn, source, csv.DictReader(file, strict=True), parents
                     )
             except (OSError, UnicodeError, csv.Error) as error:
                 raise ValueError(f"Cannot read {source}.csv") from error
