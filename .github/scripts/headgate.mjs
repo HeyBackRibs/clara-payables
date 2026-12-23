@@ -105,6 +105,7 @@ async function review(changes, risk) {
   }
   if (plan.proceed !== 'true') throw Error('Missing HeadGate review plan');
   status('pending', `HeadGate ${risk} ${complexity} review in progress`);
+  exec('bash', ['scripts/mac-runner/setup-ai-clis.sh', '--check', complexity], { stdio: 'inherit' });
   const result = await cli.run({ env, submitReview(_repo, _pr, payload) {
     if (!eligible(pr())) throw Error('PR changed before review submission');
     exec('headgatectl', ['submit-review', '--event', payload.event, '--body-stdin'], {

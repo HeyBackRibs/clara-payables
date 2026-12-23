@@ -6,6 +6,36 @@ umask 077
 fail() { echo "$*" >&2; exit 1; }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] || fail 'Run as the signed-in user on Apple Silicon macOS.'
 
+user=$(id -un)
+run_cli() {
+  /usr/bin/env -i HOME="$runner_home" PATH="$runner_path" USER="$user" LOGNAME="$user" LANG=en_US.UTF-8 \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true CLAUDE_CONFIG_DIR="$runner_home/.claude" "$@" </dev/null
+}
+check_codex() {
+  run_cli codex login status 2>&1 | grep -F 'Logged in using ChatGPT' >/dev/null || fail 'Codex requires a ChatGPT subscription login.'
+}
+check_claude() {
+  # Let Claude Code use the signed-in user's Keychain, not their CLI configuration.
+  [[ ! -L .claude && ! -L .claude.json ]] || fail 'Refusing symlinked Claude Code configuration.'
+  run_cli claude auth status --json 2>/dev/null | /usr/bin/jq -e '
+    .loggedIn == true and .authMethod == "claude.ai" and .apiProvider == "firstParty"
+    and (.apiKeySource == null or .apiKeySource == "none")
+  ' >/dev/null 2>&1 || fail 'Claude Code requires a Claude.ai subscription. Sign in to the private home as documented in scripts/mac-runner/README.md.'
+}
+if [[ $# == 2 && $1 == --check ]]; then
+  runner_home="$HOME"
+  runner_path="$PATH"
+  cd "$runner_home"
+  case "$2" in
+    trivial|fast-standard) check_claude ;;
+    standard) check_codex ;;
+    complex) check_codex; check_claude ;;
+    *) fail 'Unknown review complexity.' ;;
+  esac
+  exit 0
+fi
+[[ $# == 0 ]] || fail 'Usage: setup-ai-clis.sh [--check COMPLEXITY]'
+
 base="$HOME/.local/share/clara-payables-runner"
 runner_home="$base/home"
 private_bin="$base/bin"
@@ -21,6 +51,19 @@ link_once() {
   [[ ! -e $2 && ! -L $2 ]] || fail "Refusing to replace $2"
   ln -s "$1" "$2"
 }
+# Pin a version that supports Sonnet and Opus 5.6 without modifying other runners.
+version=2.1.357
+checksum=c48f67bce7a56f3ee13922cb03cc0e5eaf5ced60bd23b4b367d9c77e6dc9d091
+claude="$base/claude-$version"
+if [[ ! -e "$claude" ]]; then
+  download=$(mktemp "$base/claude.XXXXXX")
+  trap 'rm -f "$download"' EXIT
+  curl -fsSL "https://downloads.claude.ai/claude-code-releases/$version/darwin-arm64/claude" -o "$download"
+  printf '%s  %s\n' "$checksum" "$download" | shasum -a 256 --check --status
+  chmod 700 "$download"
+  mv "$download" "$claude"
+fi
+link_once "$claude" "$private_bin/claude"
 for tool in codex agy; do
   binary="$HOME/.local/bin/$tool"
   [[ -f $binary && -x $binary ]] || fail "Standalone CLI required: $binary"
@@ -34,16 +77,8 @@ oauth=.gemini/antigravity-cli/antigravity-oauth-token
 if [[ -f "$HOME/$oauth" && ! -e "$runner_home/$oauth" ]]; then
   link_once "$HOME/$oauth" "$runner_home/$oauth"
 fi
-user=$(id -un)
 cd "$runner_home"
-run_cli() {
-  /usr/bin/env -i HOME="$runner_home" PATH="$runner_path" USER="$user" LOGNAME="$user" LANG=en_US.UTF-8 \
-    AGY_CLI_DISABLE_AUTO_UPDATE=true "$@" </dev/null
-}
-run_cli codex login status 2>&1 | grep -F 'Logged in using ChatGPT' >/dev/null || fail 'Codex requires a ChatGPT subscription login.'
+check_codex
 run_cli agy login --status >/dev/null 2>&1 || fail "Antigravity is not signed in. Run HOME=\"$runner_home\" AGY_CLI_DISABLE_AUTO_UPDATE=true \"$private_bin/agy\" login and retry."
-models=$(run_cli agy models 2>/dev/null) || fail 'Cannot list Antigravity subscription models.'
-for model in claude-sonnet-5-5-low claude-sonnet-5-5-medium gemini-4-neon-xhigh; do
-  grep -Eq "^${model}([[:space:]]|$)" <<<"$models" || fail "Antigravity subscription model unavailable: $model"
-done
-echo 'Codex ChatGPT login, Antigravity login and required Antigravity models verified.'
+check_claude
+echo 'Codex ChatGPT, Claude Code subscription and Antigravity logins verified.'

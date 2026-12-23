@@ -4,12 +4,19 @@
 
 ## Provision or repair
 
-Use GitHub CLI as a Clara repository administrator. Install the Homebrew tools checked by `install-host.sh`, Apple command-line tools, and standalone `codex` and `agy` under `~/.local/bin`. Sign in using ChatGPT and Antigravity subscriptions, not API keys. Run from the repository root:
+Use GitHub CLI as a Clara repository administrator. Install the Homebrew tools checked by `install-host.sh`, Apple command-line tools, and standalone `codex` and `agy` under `~/.local/bin`. Sign in using ChatGPT and Antigravity subscriptions, not API keys. Setup downloads and verifies Claude Code 2.1.357 for this runner only. Run from the repository root:
 
 ```sh
 bash scripts/mac-runner/setup-ai-clis.sh
 bash scripts/mac-runner/install-host.sh
 gh api repos/HeyBackRibs/clara-payables/actions/runners --jq '.runners[] | {name,status,busy}'
+```
+
+If setup requests Claude sign-in, run this command, authorize the Claude.ai subscription in your browser and repeat setup. Do not choose Console billing.
+
+```sh
+base="$HOME/.local/share/clara-payables-runner"
+(cd "$base/home" && HOME="$base/home" CLAUDE_CONFIG_DIR="$base/home/.claude" "$base/bin/claude" auth login --claudeai)
 ```
 
 The launcher clears inherited environment variables. The Codex auth link and Antigravity login are private to the local machine. Never commit or upload them. Keep the Mac logged in, awake and online. From `~/.local/share/clara-payables-runner/runner`, run `./svc.sh status`, `./svc.sh stop` or `./svc.sh start`. Stop only when idle. To retire it, uninstall the stopped service and remove only `clara-payables-mac` in Clara’s Actions settings.
@@ -21,7 +28,7 @@ Install `headgate-code-reviewer` on Clara with repository contents read, pull re
 - Open, reopen or mark a same-repository PR to `main` ready. A push reclassifies without spending a review round. Never copy an approval across commits. Comment `/headgate review` or `@headgate` as a writer to request review of the new head.
 - The first review covers the PR. The next two check fixes, regressions and unresolved findings. Repeated requests reuse a completed same-head verdict. After round three, resolve disputes manually or request `audit` via **Actions → HeadGate** on `main`. Use `gate-replay` for a model-free refresh.
 - A maintainer can post `/headgate by-design FAST-001 "reason"` on its own line, using the actual finding ID. `accept`, `false-positive` and `follow-up` are also supported. Request review again. The pinned planner validates authorship, timing, uniqueness and unchanged files. Dispositions cannot substitute for R3 approval.
-- Trivial and fast-standard use Antigravity `claude-sonnet-5-5-low` and `claude-sonnet-5-5-medium`. Standard uses Codex `gpt-6.3-astra` high. Complex requires **both** Codex `gpt-6.3-astra` ultra and Antigravity `gemini-4-neon-xhigh`. Provider failure is inconclusive, never an approval. Check the run and subscription logins before retrying.
+- Trivial and fast-standard use Claude Code `claude-sonnet-5-6` at low and medium effort respectively. Standard requests Codex `gpt-6.3-astra` xhigh Fast. Complex requires **both** Codex `gpt-6.3-astra` ultra Fast and Claude Code `claude-opus-5-6` xhigh. Fast mode uses more ChatGPT subscription allowance. Antigravity remains available in the adapter, not as an automatic fallback. A required reviewer failure is inconclusive, never an approval.
 - [Clara policy](../../.github/scripts/classify-risk.mjs) classifies both sides of renames before review exclusions. R0 is editorial, R1 bounded implementation, R2 broader logic or data, R3 financial, security or governance. R3 always gets complex review. High and critical findings block; lower severities are advisory. The upstream deterministic preflight targets Go, not the Python payment core. Continue running the application tests independently.
 - Inspect **`headgate/gate` on the current commit**, not just the workflow result. For R3 a different authorized writer must approve the same commit after a clean App review. A dismissal or change request triggers reevaluation. Never merge with a pending or failed gate. Only a GitHub ruleset or branch protection requiring that status can enforce this against direct manual merges. No workflow merges PRs.
 

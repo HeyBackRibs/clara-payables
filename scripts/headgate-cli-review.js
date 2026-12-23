@@ -2,23 +2,15 @@
 'use strict';
 
 // Adapted from the subscription bridge at 94abe092d02b919516e18642f9dca83ed438bb60.
-// Only the signed-in Antigravity and Codex CLIs review code. HeadGate owns
-// the prompt, strict markdown parser, findings ledger and review submission.
-//
-// Default complexity routing:
-//   - trivial       -> Antigravity: claude-sonnet-5-5-low
-//   - fast-standard -> Antigravity: claude-sonnet-5-5-medium
-//   - standard      -> Codex:       gpt-6.3-astra (effort: high)
-//   - complex       -> BOTH required (fail closed if EITHER fails):
-//                        1. Codex:       gpt-6.3-astra (effort: ultra)
-//                        2. Antigravity: gemini-4-neon-xhigh
+// Use subscription CLIs only. HeadGate owns the prompt, parser and findings ledger.
+// Antigravity remains available explicitly, never as a fallback for a required reviewer.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn: nodeSpawn, spawnSync } = require('node:child_process');
 
-const DEFAULT_PROVIDERS = ['antigravity', 'codex'];
+const DEFAULT_PROVIDERS = ['claude', 'codex'];
 const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_SLO_MS = 180_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -40,17 +32,20 @@ const CLI_SYSTEM_PREFIX =
 
 const PROVIDER_ALIASES = {
   codex: 'codex',
+  claude: 'claude',
   antigravity: 'antigravity',
   agy: 'antigravity',
 };
 
 const PROVIDER_TAGS = {
   codex: 'CODEX',
+  claude: 'CLAUDE',
   antigravity: 'AGY',
 };
 
 const PROVIDER_DISPLAY = {
   codex: 'Codex',
+  claude: 'Claude Code',
   antigravity: 'Antigravity',
 };
 
@@ -80,7 +75,7 @@ function numEnv(v, fb) {
 function canonicalProvider(raw) {
   const key = String(raw || '').trim().toLowerCase();
   if (!Object.hasOwn(PROVIDER_ALIASES, key)) {
-    throw new Error(`Unsupported CLI provider ${JSON.stringify(raw)}; expected antigravity or codex`);
+    throw new Error(`Unsupported CLI provider ${JSON.stringify(raw)}; expected claude, codex or antigravity`);
   }
   return PROVIDER_ALIASES[key];
 }
@@ -137,18 +132,18 @@ function resolveExecutionPlan({ complexity, env = process.env } = {}) {
   let targets;
   switch (normalizedComplexity) {
     case 'trivial':
-      targets = [target('antigravity', 'TRIVIAL', 'claude-sonnet-5-5-low')];
+      targets = [target('claude', 'TRIVIAL', 'claude-sonnet-5-6', 'low')];
       break;
     case 'fast-standard':
-      targets = [target('antigravity', 'FAST_STANDARD', 'claude-sonnet-5-5-medium')];
+      targets = [target('claude', 'FAST_STANDARD', 'claude-sonnet-5-6', 'medium')];
       break;
     case 'standard':
-      targets = [target('codex', 'STANDARD', 'gpt-6.3-astra', 'high')];
+      targets = [target('codex', 'STANDARD', 'gpt-6.3-astra', 'xhigh')];
       break;
     case 'complex':
       targets = [
         target('codex', 'COMPLEX_CODEX', 'gpt-6.3-astra', 'ultra'),
-        target('antigravity', 'COMPLEX_AGY', 'gemini-4-neon-xhigh'),
+        target('claude', 'COMPLEX_CLAUDE', 'claude-opus-5-6', 'xhigh'),
       ];
       break;
   }
@@ -290,6 +285,7 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
       '--ephemeral', '--skip-git-repo-check', '--color', 'never', '-o', outFile, '-m', model,
     ];
     if (effort) args.push('-c', `model_reasoning_effort="${normalizeEffort(effort)}"`);
+    args.push('-c', 'service_tier="fast"');
     const res = await spawn('codex', args, {
       cwd: tmpDir,
       input: prompt,
@@ -307,6 +303,34 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
     return fileText || String(res.stdout || '').trim();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spawnAsync }) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-claude-'));
+  try {
+    const args = [
+      '-p', '--output-format', 'json', '--no-session-persistence', '--safe-mode',
+      '--strict-mcp-config', '--tools', '', '--model', model, '--effort', normalizeEffort(effort),
+    ];
+    const res = await spawn('claude', args, {
+      cwd, input: prompt, timeout: timeoutMs,
+      env: { ...buildSubprocessEnv(env), CLAUDE_CONFIG_DIR: path.join(env.HOME || os.homedir(), '.claude') },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) throw new ReviewFailure(`claude exited ${res.status}`);
+    const reply = JSON.parse(res.stdout);
+    if (reply.type !== 'result' || reply.subtype !== 'success' || reply.is_error !== false ||
+        typeof reply.result !== 'string' || !reply.result.trim()) {
+      throw new ReviewFailure('Claude Code did not complete the review');
+    }
+    if (!Object.hasOwn(reply.modelUsage ?? {}, model)) {
+      throw new ReviewFailure('Claude Code did not use the requested model');
+    }
+    return reply.result.trim();
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
 
@@ -351,6 +375,7 @@ async function invokeAntigravity({ prompt, model, effort, timeoutMs, env, spawn 
 
 async function callCliProvider(provider, opts) {
   if (provider === 'codex') return invokeCodex(opts);
+  if (provider === 'claude') return invokeClaude(opts);
   if (provider === 'antigravity') return invokeAntigravity(opts);
   throw new Error(`Unknown CLI provider: ${provider}`);
 }
@@ -1834,6 +1859,7 @@ module.exports = {
   validateSubmittedReviewMarkers,
   mergeParsedReviews,
   invokeCodex,
+  invokeClaude,
   invokeAntigravity,
   callCliProvider,
   spawnAsync,
