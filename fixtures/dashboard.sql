@@ -54,13 +54,13 @@ BEGIN
     END IF;
 
     FOR item IN SELECT * FROM (VALUES
-        (3, 'São Bento Logística',   'upload', DATE '2026-12-23', 10210, 'PROCESSING',       '00090000010000000000000000000034116690000010210'),
-        (4, 'Gráfica Ipê',           'typed',  DATE '2026-12-24',  6250, 'SCHEDULED',        '00090000010000000000000000000042316700000006250'),
-        (5, 'Café do Vale',          'upload', DATE '2026-12-28',  2990, 'SCHEDULED',        '00090000010000000000000000000059916740000002990'),
-        (6, 'Açu Embalagens',        'typed',  DATE '2026-12-24',  4875, 'PENDING_APPROVAL', '00090000010000000000000000000067216700000004875'),
-        (7, 'Elétrica Horizonte',    'upload', DATE '2026-12-29',  9600, 'PENDING_APPROVAL', '00090000010000000000000000000075916750000009600'),
-        (8, 'Oficina Vila Mariana',  'upload', DATE '2026-12-30', 15990, 'DRAFT',            '00090000010000000000000000000083116760000015990'),
-        (9, 'Papelaria Estação Sul', 'typed',  DATE '2027-01-04',  7320, 'DRAFT',            '00090000010000000000000000000091516810000007320')
+        (3, 'São Bento Logística',   'upload', DATE '2026-12-23', 10210, 'PROCESSING',       '00090000010000000000000000000034316690000010210'),
+        (4, 'Gráfica Ipê',           'typed',  DATE '2026-12-24',  6250, 'SCHEDULED',        '00090000010000000000000000000042616700000006250'),
+        (5, 'Café do Vale',          'upload', DATE '2026-12-28',  2990, 'SCHEDULED',        '00090000010000000000000000000059116740000002990'),
+        (6, 'Açu Embalagens',        'typed',  DATE '2026-12-24',  4875, 'PENDING_APPROVAL', '00090000010000000000000000000067516700000004875'),
+        (7, 'Elétrica Horizonte',    'upload', DATE '2026-12-29',  9600, 'PENDING_APPROVAL', '00090000010000000000000000000075116750000009600'),
+        (8, 'Oficina Vila Mariana',  'upload', DATE '2026-12-30', 15990, 'DRAFT',            '00090000010000000000000000000083416760000015990'),
+        (9, 'Papelaria Estação Sul', 'typed',  DATE '2027-01-04',  7320, 'DRAFT',            '00090000010000000000000000000091816810000007320')
     ) AS sample(n, payee, source, due, amount, status, code) LOOP
         ref := 'dashboard-' || item.n;
         document := lpad((item.n + 1)::text, 14, '0');

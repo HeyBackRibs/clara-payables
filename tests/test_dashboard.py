@@ -13,6 +13,7 @@ from werkzeug.test import TestResponse
 
 from payables.app import create_app
 from payables.balances import balance
+from payables.boletos import canonical, encoded_terms
 from payables.seed import DEMO_USERS, seed
 
 
@@ -33,6 +34,10 @@ def test_dashboard_sample_loads_once_without_dispatch(db: Connection) -> None:
         FROM payments
     """).fetchone() == (7, 2, 2, 19450, 14475)
     assert balance(db, "clara-demo")["available_balance_centavos"] == 9790
+    for code, amount, due in db.execute(
+        "SELECT payment_code, amount_centavos, due_date FROM bills"
+    ):
+        assert encoded_terms(canonical(code)) == (amount, due)
     assert db.execute("""
         SELECT p.dispatch_state, log.status, le.amount_centavos
         FROM payments p JOIN reconciliation_logs log USING (company_id, payment_id, attempt_id, idempotency_key)

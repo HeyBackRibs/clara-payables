@@ -1,17 +1,41 @@
+from datetime import date
 from struct import pack
 from zlib import compress, crc32
 
 import pytest
 
-from payables.boletos import MAX_BYTES, canonical, extract
+from payables.boletos import MAX_BYTES, canonical, encoded_terms, extract
 
-DIGITS = "001" + "1234567890" * 4 + "9876"
+DIGITS = "00190000330000000000000000000000116700000001999"
 FORMATTED = f"{DIGITS[:5]}.{DIGITS[5:10]} {DIGITS[10:40]}-{DIGITS[40:]}"
 CODE = FORMATTED.encode()
 
 
 def test_canonical_preserves_leading_zeros() -> None:
     assert canonical(FORMATTED) == canonical(DIGITS) == DIGITS
+
+
+@pytest.mark.parametrize(
+    ("code", "amount", "due"),
+    [
+        (DIGITS, 1999, date(2026, 12, 24)),
+        ("00190000330000000000000000000000900000000000000", None, None),
+        (
+            "0019000033 12345678903 09876543217 6 10000000000000",
+            None,
+            date(2025, 2, 22),
+        ),
+    ],
+)
+def test_encoded_terms(code: str, amount: int | None, due: date | None) -> None:
+    assert encoded_terms(canonical(code)) == (amount, due)
+
+
+@pytest.mark.parametrize("position", [9, 20, 31, 32])
+def test_rejects_wrong_check_digit(position: int) -> None:
+    wrong = str((int(DIGITS[position]) + 1) % 10)
+    with pytest.raises(ValueError, match="^INVALID_PAYMENT_CODE$"):
+        canonical(DIGITS[:position] + wrong + DIGITS[position + 1 :])
 
 
 @pytest.mark.parametrize(
@@ -29,6 +53,8 @@ def test_canonical_preserves_leading_zeros() -> None:
         "²" + DIGITS[1:],
         DIGITS[:10] + "/" + DIGITS[10:],
         DIGITS + "1x",
+        "0018000034 00000000000 00000000000 7 00000000000000",  # Not BRL
+        "0019000033 00000000000 00000000000 1 09990000000000",  # Reserved factor
     ],
 )
 def test_invalid_code(raw: str) -> None:
@@ -40,6 +66,11 @@ def test_invalid_code(raw: str) -> None:
     ("rail", "raw", "error"),
     [
         ("boleto", FORMATTED + " 0", "UNSUPPORTED_UTILITY_BILL"),
+        (
+            "boleto",
+            "8019000036 00000000000 00000000000 1 00000000000000",
+            "UNSUPPORTED_UTILITY_BILL",
+        ),
         ("utility_bill", DIGITS, "UNSUPPORTED_UTILITY_BILL"),
         ("pix", "key", "PIX_RAIL_DISABLED"),
         ("other", DIGITS, "INVALID_PAYMENT_CODE"),

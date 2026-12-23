@@ -1,10 +1,29 @@
 """Boleto identifiers and deterministic test metadata, never OCR or rendering."""
 
 import re
+from datetime import date, timedelta
 from zlib import crc32
 
 MAX_BYTES = 10_000_000
 _FORMATTING = str.maketrans("", "", " .-")
+
+
+def _field_digit(field: str) -> int:
+    total = 0
+    for index, digit in enumerate(reversed(field)):
+        product = int(digit) * (2 - index % 2)
+        total += product - 9 if product > 9 else product
+    return -total % 10
+
+
+def _general_digit(code: str) -> int:
+    # Barcode order, omitting the general digit and all three field digits.
+    body = code[:4] + code[33:] + code[4:9] + code[10:20] + code[21:31]
+    total = sum(
+        int(digit) * (2 + index % 8) for index, digit in enumerate(reversed(body))
+    )
+    check = 11 - total % 11
+    return 1 if check >= 10 else check
 
 
 def canonical(raw: str, rail: str = "boleto") -> str:
@@ -17,11 +36,26 @@ def canonical(raw: str, rail: str = "boleto") -> str:
     digits = raw.translate(_FORMATTING)
     if not digits.isascii() or not digits.isdigit():
         raise ValueError("INVALID_PAYMENT_CODE")
-    if len(digits) == 48:
+    if len(digits) == 48 or (len(digits) == 47 and digits.startswith("8")):
         raise ValueError("UNSUPPORTED_UTILITY_BILL")
-    if len(digits) != 47:
+    if (
+        len(digits) != 47
+        or digits[3] != "9"
+        or 0 < int(digits[33:37]) < 1000
+        or _field_digit(digits[:9]) != int(digits[9])
+        or _field_digit(digits[10:20]) != int(digits[20])
+        or _field_digit(digits[21:31]) != int(digits[31])
+        or _general_digit(digits) != int(digits[32])
+    ):
         raise ValueError("INVALID_PAYMENT_CODE")
     return digits
+
+
+def encoded_terms(code: str) -> tuple[int | None, date | None]:
+    """Decode a canonical cobrança line using the cycle restarted on 2025-02-22."""
+    factor = int(code[33:37])
+    due = date(2025, 2, 22) + timedelta(days=factor - 1000) if factor else None
+    return int(code[37:]) or None, due
 
 
 def _xml(data: bytes) -> bytes:
