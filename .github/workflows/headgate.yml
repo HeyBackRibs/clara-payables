@@ -1,0 +1,119 @@
+name: HeadGate
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled]
+  # Review events use PR-controlled workflow code. Poll from the default branch instead.
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      review_mode:
+        type: choice
+        options: [gate, audit, gate-replay]
+        default: gate
+        description: Review, full audit or model-free gate replay
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: read
+
+env:
+  HEADGATE_TRIVIAL_MODEL: ${{ vars.HEADGATE_TRIVIAL_MODEL }}
+  HEADGATE_FAST_STANDARD_MODEL: ${{ vars.HEADGATE_FAST_STANDARD_MODEL }}
+  HEADGATE_STANDARD_MODEL: ${{ vars.HEADGATE_STANDARD_MODEL }}
+  HEADGATE_COMPLEX_CODEX_MODEL: ${{ vars.HEADGATE_COMPLEX_CODEX_MODEL }}
+  HEADGATE_COMPLEX_CLAUDE_MODEL: ${{ vars.HEADGATE_COMPLEX_CLAUDE_MODEL }}
+
+jobs:
+  scan:
+    if: github.repository == 'HeyBackRibs/clara-payables' && github.event_name == 'schedule'
+    concurrency:
+      group: headgate-scan
+      cancel-in-progress: false
+    runs-on: [self-hosted, macOS, ARM64, clara-payables-mac]
+    timeout-minutes: 5
+    outputs:
+      prs: ${{ steps.targets.outputs.prs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prs=$(node .github/scripts/replay-targets.mjs)
+          echo "prs=$prs" >> "$GITHUB_OUTPUT"
+
+  review:
+    name: HeadGate
+    needs: scan
+    if: >-
+      !cancelled() && github.repository == 'HeyBackRibs/clara-payables' && (
+        (github.event_name == 'schedule' && needs.scan.result == 'success' && needs.scan.outputs.prs != '[]') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+          github.event.issue.state == 'open' && github.event.comment.user.type == 'User' &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          contains(fromJSON('["/headgate review","@headgate","/headgate replay"]'), github.event.comment.body)) ||
+        (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft &&
+          (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || startsWith(github.event.label.name, 'risk-override:'))))
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.scan.outputs.prs || '[""]') }}
+    # The dedicated runner serializes jobs without replacing pending review requests.
+    runs-on: [self-hosted, macOS, ARM64, clara-payables-mac]
+    timeout-minutes: 35
+    steps:
+      - name: Load trusted Clara policy and adapter
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build pinned HeadGate runtime
+        id: runtime
+        uses: HeyBackRibs/HeadGate/.github/actions/headgate-runtime@438901e618979c86f2cb0377a73d785dbaca16eb
+        env:
+          HEADGATE_FORCE_BUILD: '1'
+      - name: Authenticate the HeadGate GitHub App
+        id: app
+        uses: HeyBackRibs/HeadGate/.github/actions/headgate-auth@438901e618979c86f2cb0377a73d785dbaca16eb
+        with:
+          app_id: ${{ secrets.HEADGATE_APP_ID }}
+          app_private_key: ${{ secrets.HEADGATE_APP_PRIVATE_KEY }}
+      - name: Review and reconcile current head
+        id: review
+        run: node .github/scripts/headgate.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          HEADGATE_RUNTIME: ${{ steps.runtime.outputs.path }}
+          PR_NUMBER: ${{ matrix.pr || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          REVIEW_MODE: ${{ (github.event_name == 'schedule' || github.event.comment.body == '/headgate replay' || contains(fromJSON('["synchronize","labeled","unlabeled"]'), github.event.action)) && 'gate-replay' || inputs.review_mode || 'gate' }}
+      - name: Retain validated findings
+        if: steps.review.outputs.ledger_ok == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headgate-findings-ledger-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/headgate-findings-ledger.json
+          if-no-files-found: error
+          retention-days: 14

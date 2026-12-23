@@ -1,0 +1,32 @@
+# HeadGate v2 prepares context. Only the local subscription adapter invokes models.
+security_patterns: "payables/|sql/|provider_calendar|approv|registry|reconcil|idempoten|ledger|auth|secret|headgate|mac-runner"
+review_focus: |
+  Clara Conta payables: local Python, Flask and PostgreSQL. Review for financial correctness, access control, data integrity and safe rollback. Treat historical CSVs as read-only evidence, never payment instructions.
+additional_rules: |
+  - Require exact integer centavos or Decimal, including fines, daily interest and totals. Use the provider calendar and America/Sao_Paulo, never local time or inferred cutoffs.
+  - Admit only boleto de cobrança to a payment run. Reject Pix and utility bills at both ingestion and execution. Revalidate the registry quote and authorized terms at dispatch.
+  - Check tenant boundaries, distinct approver identity, no self-approval, default-off execution flags and durable per-attempt evidence. A timeout is not proof of non-payment. Block duplicate debits across batches, concurrent retries and restarts.
+  - Require deterministic behavioral tests for money movement. Never suggest live credentials, real transfers or automatic merges. R3 requires independent human review.
+features:
+  security: required
+  correctness: on
+  concurrency: on
+  missing_tests: on
+  style_quality: warn
+  repo_context: on
+  suggestions: safe_only
+  exhaustive_ledger: on
+auto-approval:
+  enabled: true
+  loop-controls:
+    synchronize-review:
+      enabled: false
+    feedback-rereview:
+      enabled: false
+  auto-merge:
+    enabled: false
+    tiers: []
+  auto-approve:
+    tiers: [R0, R1, R2]
+  human-review:
+    tiers: [R3]

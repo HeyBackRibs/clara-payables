@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import test from 'node:test';
+import { decideGate } from './human-gate.mjs';
+import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
+
+const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40), risk: 'R3', complexity: 'complex' };
+const { head, repo, number, risk } = context;
+const proof = receipt(context);
+const blocker = { id: 'CODEX-001', severity: 'high' };
+const closed = {
+  prior_finding_ref: blocker.id, status: 'RETRACTED', maintainer_comment_id: 42,
+  thread_id: null, automation_eligible: false, blocks_automation: false,
+};
+
+function body(entries = [], findings = []) {
+  const ledger = { schema_version: 1, repository: repo, pr_number: number, head_sha: head, findings };
+  const reconciliation = { pr: number, head_sha: head, reconciliation_failed: false, entries };
+  return `\`\`\`json-reconciliation\n${JSON.stringify(reconciliation)}\n\`\`\`\n\n<!-- headgate-findings-ledger:base64:${Buffer.from(JSON.stringify(ledger)).toString('base64')} -->`;
+}
+
+const request = {
+  id: 1, user: { login: 'headgate-code-reviewer[bot]', type: 'Bot' }, commit_id: head,
+  submitted_at: '2026-01-01T00:00:01Z', state: 'CHANGES_REQUESTED', body: stampReview(body([], [blocker]), proof),
+};
+const comment = {
+  ...request, id: 2, submitted_at: '2026-01-01T00:00:02Z', state: 'COMMENTED', body: stampReview(body([closed]), proof),
+};
+const approval = {
+  id: 3, user: { login: 'Reviewer', type: 'User' }, author_association: 'MEMBER', commit_id: head,
+  submitted_at: '2026-01-01T00:00:03Z', state: 'APPROVED',
+};
+
+test('an unchanged R1 head needs a new audit after escalation even with independent approval', () => {
+  const low = { ...context, risk: 'R1', complexity: 'trivial' };
+  const app = { ...request, state: 'APPROVED', body: stampReview(body(), receipt(low)) };
+  assert.deepEqual(gateEvidence([app], low).rows, [app]);
+  assert.ok(gateEvidence([app, approval], context).pending);
+  assert.ok(gateEvidence([{ ...app, state: 'DISMISSED' }], low).pending);
+});
+
+test('missing, weaker, stale-policy or incomplete reviewer evidence cannot authorize replay', () => {
+  for (const candidate of [
+    body(),
+    stampReview(body(), { ...proof, risk: 'R2' }),
+    stampReview(body(), receipt({ ...context, complexity: 'standard' })),
+    stampReview(body(), { ...proof, policy: 'c'.repeat(40) }),
+    stampReview(body(), { ...proof, reviewers: proof.reviewers.slice(1) }),
+  ]) assert.ok(gateEvidence([{ ...comment, body: candidate }, approval], context).pending);
+});
+
+test('only a substantive rereview closing the same high blocker can supersede the App veto', () => {
+  assert.ok(gateEvidence([request, { ...comment, body: 'Looks good' }, approval], context).pending);
+  for (const entries of [[], [{ ...closed, prior_finding_ref: 'other' }], [{ ...closed, status: 'STILL OPEN' }]]) {
+    const review = { ...comment, body: stampReview(body(entries), proof) };
+    assert.deepEqual(gateEvidence([request, review, approval], context).rows, [request, review]);
+  }
+  assert.deepEqual(gateEvidence([request, comment, approval], context).rows, [comment]);
+});
+
+const critical = { id: 'CODEX-002', severity: 'critical', location: { path: 'src/pay.js', start_line: 12 } };
+const resolved = {
+  prior_finding_ref: critical.id, status: 'RESOLVED', thread_id: 'PRRT_002',
+  automation_eligible: true, blocks_automation: false,
+};
+const prior = {
+  prior_finding_ref: 'CODEX-003 (src/pay.js:41, r1)', status: 'STILL OPEN', thread_id: 'PRRT_003',
+  automation_eligible: false, blocks_automation: true,
+};
+const second = { ...comment, state: 'CHANGES_REQUESTED', body: stampReview(body([], [critical]), proof) };
+const rereview = entries => ({
+  ...comment, id: 4, submitted_at: '2026-01-01T00:00:04Z', body: stampReview(body(entries), proof),
+});
+
+test('a clean comment must account for both same-head requests before independent approval can release R3', () => {
+  const human = { ...approval, id: 5, submitted_at: '2026-01-01T00:00:05Z' };
+  const partial = rereview([resolved]);
+  assert.deepEqual(gateEvidence([second, request, partial, human], context), { rows: [request, second, partial] });
+  const complete = rereview([resolved, closed]);
+  assert.deepEqual(gateEvidence([request, second, complete, human], context),
+    { rows: [complete], reconciledReviewId: complete.id });
+});
+
+test('verified intermediate dispositions survive later rounds but plain comments do not clear a veto', () => {
+  const final = rereview([resolved]);
+  const intermediate = { ...second, body: stampReview(body([closed], [critical]), proof) };
+  const released = { rows: [final], reconciledReviewId: final.id };
+  assert.deepEqual(gateEvidence([request, intermediate, final], context), released);
+  const later = { ...second, id: 3, submitted_at: approval.submitted_at };
+  assert.deepEqual(gateEvidence([request, comment, later, final], context), released);
+  for (const unverified of ['Looks good', body([closed]), stampReview(body([closed]), { ...proof, risk: 'R2' })]) {
+    const rows = [request, { ...comment, body: unverified }, later, final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+});
+
+test('blocking prior entries require explicit terminal coverage even without new ledger findings', () => {
+  const earlier = { ...request, body: stampReview(body([prior]), proof) };
+  const disposition = { ...prior, status: 'SUPERSEDED', blocks_automation: false };
+  for (const entries of [[resolved], [resolved, { ...prior, blocks_automation: false }]]) {
+    const rows = [earlier, second, rereview(entries)];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+  const final = rereview([resolved, disposition]);
+  assert.deepEqual(gateEvidence([earlier, second, final], context), { rows: [final], reconciledReviewId: final.id });
+});
+
+test('a reused finding ID cannot share a bare disposition or inherit an earlier closure', () => {
+  const reused = { ...critical, id: blocker.id };
+  for (const entries of [[], [closed]]) {
+    const repeated = { ...second, body: stampReview(body(entries, [reused]), proof) };
+    for (const final of [rereview([]), rereview([closed])]) {
+      const rows = [request, repeated, final];
+      assert.deepEqual(gateEvidence(rows, context), { rows });
+    }
+  }
+});
+
+test('malformed and conflicting earlier evidence cannot be discarded by a later clean review', () => {
+  const final = rereview([resolved, closed]);
+  for (const invalid of [
+    body([], []), body([], [blocker, blocker]), body([], [blocker, { id: 'other' }]),
+    body([{ ...resolved, blocks_automation: true }], [blocker]),
+    body([{ ...resolved, automation_eligible: 'false' }], [blocker]),
+    body([resolved, { ...resolved, status: 'STILL OPEN', automation_eligible: false }], [blocker]),
+    body([], [blocker]).replace(/base64:[^ ]+/, 'base64:AAAA'),
+  ]) {
+    const rows = [{ ...request, body: stampReview(invalid, proof) }, final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+});
+
+test('evaluate-gate and independent review release only a validated same-head R3 closure', t => {
+  const { HEADGATECTL_BIN, HEADGATE_RUNTIME, HEADGATE_REQUIRE_GATE_BINARY, PATH } = process.env;
+  const bin = [HEADGATECTL_BIN, HEADGATE_RUNTIME && `${HEADGATE_RUNTIME}/tools/headgatectl/target/release/headgatectl`]
+    .find(path => path && existsSync(path)) || 'headgatectl';
+  try {
+    execFileSync(bin, ['--help'], { stdio: 'ignore' });
+  } catch (error) {
+    if (error.code !== 'ENOENT' || HEADGATE_REQUIRE_GATE_BINARY === '1') throw error;
+    return t.skip('Set HEADGATECTL_BIN or HEADGATE_RUNTIME to run the gate contract');
+  }
+
+  function evaluate(entry, human) {
+    const reviews = [request, { ...comment, body: stampReview(body([entry]), proof) }];
+    if (human) reviews.push(human);
+    const { rows, reconciledReviewId } = gateEvidence(reviews, context);
+    assert.ok(rows);
+    const output = execFileSync(bin, ['evaluate-gate'], { encoding: 'utf8', env: {
+      PATH, GITHUB_REPOSITORY: repo, PR_NUMBER: String(number), HEAD_SHA: head, RISK_TIER: risk,
+      HUMAN_REVIEW_TIERS: '["R3"]', HAS_PRIOR_FINDINGS: 'true', REVIEWS_JSON: JSON.stringify(rows),
+    } });
+    const bot = Object.fromEntries([...output.matchAll(/^(state|reason)=(.+)$/gm)].map(([, key, value]) => [key, value]));
+    return decideGate({ risk, bot, reviews, head, reconciledReviewId, author: 'Writer',
+      contributors: new Set(['writer']), canApprove: login => login === 'Reviewer' }).state;
+  }
+
+  assert.equal(evaluate(closed), 'failure');
+  assert.equal(evaluate(closed, approval), 'success');
+  assert.equal(evaluate(closed, { ...approval, state: 'DISMISSED' }), 'failure');
+  assert.equal(evaluate({ ...closed, status: 'STILL OPEN', blocks_automation: true }, approval), 'failure');
+  assert.equal(evaluate({ ...closed, automation_eligible: 'false' }, approval), 'failure');
+});

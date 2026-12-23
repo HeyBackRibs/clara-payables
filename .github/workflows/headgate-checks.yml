@@ -1,0 +1,28 @@
+name: HeadGate checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: HeadGate tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build pinned HeadGate runtime
+        id: runtime
+        uses: HeyBackRibs/HeadGate/.github/actions/headgate-runtime@438901e618979c86f2cb0377a73d785dbaca16eb
+        env:
+          HEADGATE_FORCE_BUILD: '1'
+      - name: Test HeadGate policy, orchestrator and adapter
+        env:
+          HEADGATE_RUNTIME: ${{ steps.runtime.outputs.path }}
+          HEADGATE_REQUIRE_GATE_BINARY: '1'
+        run: node --test .github/scripts/*.test.mjs scripts/headgate-cli-review.test.js
