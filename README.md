@@ -1,7 +1,8 @@
 # clara-payables
 
 Local demo of one Clara Conta workspace and a separate historical CSV importer.
-There is no payment execution or access to live funds. The seeded calendar,
+Pay Now uses a private mock registry and simulated funds only. Execution is off
+by default. The seeded calendar,
 business hours and cutoffs are synthetic examples in `America/Sao_Paulo`, not
 provider figures.
 
@@ -147,12 +148,12 @@ browser profiles.
    cannot self-approve, and an admin cannot approve on someone else's behalf.
    To reject instead, select a **Rejection reason** and choose **Reject**.
    Rejection needs no code and ends that request.
-3. Check **Overview**. Final confirmation leaves **Pay Now** payments
+3. Check **Overview**. With default flags, final confirmation leaves **Pay Now** payments
    **Authorized · paused** and scheduled payments **Scheduled**. Neither
    reserves funds, creates a payment attempt or dispatches money.
 
-Both `ap_payment_execution_enabled` flags default to off. Leave them off:
-authorization works without execution, and this demo has no dispatch step.
+Both `ap_payment_execution_enabled` flags default to off. Enabling them does
+not send a previously paused payment. Cancel and submit a fresh request instead.
 To rehearse scheduling, enable both scheduling flags in the disposable
 database before review and keep them on through final confirmation:
 
@@ -160,6 +161,50 @@ database before review and keep them on through final confirmation:
 UPDATE global_flags SET ap_scheduled_payments_enabled = true;
 UPDATE companies SET ap_scheduled_payments_enabled = true WHERE company_id = 'clara-demo';
 ```
+
+### Simulate Pay Now
+
+On a **disposable** demo database only, enable both flags before requesting
+a confirmation code. This does not enable scheduling, batches or Pix.
+
+```sql
+UPDATE global_flags SET ap_payment_execution_enabled = true;
+UPDATE companies SET ap_payment_execution_enabled = true WHERE company_id = 'clara-demo';
+```
+
+Follow the approval steps above. The last confirmation reserves the exact
+reviewed total. Open the payee in **Overview** for the result and check
+**Digital Account** for the hold and matching debit or release. A second
+confirmation of the same request never sends again. A changed price or
+settlement date requires a fresh review and authorization.
+
+To simulate a lost response, set a fault **before** paying the sample XML:
+
+```sql
+INSERT INTO mock_payment_outcomes VALUES ('clara-demo', 'bill-1', 'REGISTRY_TIMEOUT');
+```
+
+The hold stays in place while **Processing**. Turn off the master switch to
+stop new payments. A late confirmation still resolves the original attempt:
+
+```sql
+UPDATE global_flags SET ap_payment_execution_enabled = false;
+INSERT INTO mock_payment_updates (idempotency_key, outcome)
+SELECT idempotency_key, 'PAID' FROM payments
+WHERE company_id = 'clara-demo' AND bill_id = 'bill-1' AND status = 'PROCESSING';
+```
+
+Open the payee and choose **Check status**. This checks the original key,
+never resends. To simulate a reversal, repeat the insert with `REVERSED`
+for the `PAID` payment and check again. An interrupted handoff with no
+registry acceptance can be closed after its 30-second lease expires.
+
+Other per-boleto responses are `PROCESSING`, `AMBIGUOUS_PROVIDER_ERROR`
+(both unresolved), `PROVIDER_INTERNAL_ERROR` (definitive refusal),
+`EXPIRED_OR_CANCELED_BOLETO`, `INVALID_PAYEE_DATA`, `AMOUNT_CHANGED` and
+`ALREADY_PAID_ELSEWHERE`. Remove the fault before a fresh attempt. Changing
+the fixture never changes an accepted payment. A payment at another bank,
+a debit or a reversal permanently blocks reuse of that boleto.
 
 ### Change policy or retry a request
 

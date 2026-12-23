@@ -156,7 +156,9 @@
       add('Source', label(terms.source));
       if (terms.expense_details) add('Expense details', terms.expense_details);
       add('Requester', terms.requester_email);
-      if (terms.rejection_code) add('Rejection reason', label(terms.rejection_code));
+      if (terms.rejection_code) {
+        add(terms.status === 'FAILED' ? 'Failure reason' : 'Rejection reason', label(terms.rejection_code));
+      }
     }
     add('Approval', describe(terms.approval_rule, terms.approver_email));
     add('Principal', brl(terms.principal_centavos));
@@ -165,11 +167,33 @@
     add('Total', brl(terms.amount_centavos));
   }
 
+  function confirmationEffect(terms) {
+    if (terms.is_scheduled) return 'Confirm to schedule this payment. Scheduled execution is paused.';
+    if (terms.execution_enabled) return 'Confirm to pay now using simulated funds.';
+    return 'Confirm to authorize. Execution is paused; no money will be sent.';
+  }
+
+  function showStatus() {
+    showTerms(drawer, payment);
+    find('decision-status').textContent = label(payment.status);
+    const notice = find('payment-effect');
+    notice.textContent = {
+      PENDING_APPROVAL: payment.quote_id && find('approve-payment') ? confirmationEffect(payment) : '',
+      AUTHORIZED: 'Execution is paused. No funds were reserved.',
+      SCHEDULED: 'Scheduled execution is paused. No funds were reserved.',
+      PROCESSING: 'Funds are on hold. Check status for an update without sending another payment.',
+      PAID: 'The payment was debited from your demo account.',
+      FAILED: 'The hold was released. Your account was not debited.',
+      REVERSED: 'The debit was reversed and funds returned to your demo account.'
+    }[payment.status] || '';
+    notice.hidden = !notice.textContent;
+    find('check-status').hidden = !payment.quote_id || !['PROCESSING', 'PAID'].includes(payment.status);
+  }
+
   async function openDrawer(id) {
     payment = await request(path(id, 'approval'));
-    showTerms(drawer, payment);
+    showStatus();
     const pending = payment.status === 'PENDING_APPROVAL';
-    find('decision-status').textContent = label(payment.status);
     find('attachment-note').hidden = payment.source !== 'upload';
     find('lock-note').hidden = !payment.locked;
     find('missing-review').hidden = !pending || !!payment.quote_id;
@@ -190,20 +214,35 @@
       }
     }
     find('approval-details').hidden = false;
+    return find('decision-status');
+  }
+
+  function showDrawer(id) {
+    find('approval-details').hidden = true;
+    if (!drawer.open) drawer.showModal();
+    run(drawer, () => openDrawer(id));
   }
 
   for (const row of document.querySelectorAll('tr[data-payment]')) {
     row.addEventListener('click', () => {
       row.querySelector('button').focus();
-      find('approval-details').hidden = true;
-      drawer.showModal();
-      run(drawer, () => openDrawer(row.dataset.payment));
+      showDrawer(row.dataset.payment);
     });
   }
 
   function finish(status) {
     location.assign(status === 'PENDING_APPROVAL' ? '/?tab=pending' : '/?tab=overview');
   }
+
+  find('check-status').addEventListener('click', () => run(drawer, async () => {
+    const result = await request(path(payment.payment_id, 'reconcile'), {});
+    if (result.status !== payment.status) drawer.onclose = () => finish(result.status);
+    payment.status = result.status;
+    payment.rejection_code = result.rejection_code;
+    showStatus();
+    drawer.querySelector('[role="status"]').textContent = 'Status checked.';
+    return find('decision-status');
+  }));
 
   function decide(action, data) {
     run(drawer, async () => {
@@ -242,7 +281,7 @@
     challenge = terms.challenge_id;
     showTerms(confirmation, terms);
     const manual = action === 'submit' && terms.approval_rule === 'one_approver';
-    find('confirmation-effect').textContent = manual ? 'Confirm to submit for approval. No money will be sent.' : 'Confirm to authorize. Execution is paused; no money will be sent.';
+    find('confirmation-effect').textContent = manual ? 'Confirm to submit for approval. No money will be sent.' : confirmationEffect(terms);
     find('mock-code').textContent = terms.mock_code;
     find('confirmation-details').hidden = false;
     return code;
@@ -262,7 +301,14 @@
       try {
         const result = await request(path(paymentId, 'confirm'), { action, challenge_id: challenge, code: code.value });
         clearCode();
-        finish(result.status);
+        if (['PROCESSING', 'PAID', 'FAILED', 'REVERSED'].includes(result.status)) {
+          confirmation.close();
+          find('payment-editor')?.close();
+          drawer.onclose = () => finish(result.status);
+          showDrawer(result.payment_id);
+        } else {
+          finish(result.status);
+        }
       } catch (problem) {
         code.value = '';
         if (problem.cause === 'INVALID_OTP') {
