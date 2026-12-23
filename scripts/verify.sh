@@ -31,7 +31,7 @@ check_invariants() {
   for f in "${targets[@]:-}"; do
     [[ -z "$f" ]] && continue
     case "$f" in
-      .omp/*|scripts/verify.sh|docs/*|.omp-sessions/*|data/*) continue ;;
+      .omp/*|.dexter/*|scripts/*|docs/*|.omp-sessions/*|data/*|artifacts/*|*/node_modules/*|*/.venv/*|*/dist/*|*/build/*) continue ;;
       *.ts|*.tsx|*.js|*.jsx|*.py) code_files+=("$f") ;;
     esac
   done
@@ -40,47 +40,69 @@ check_invariants() {
     return 0
   fi
 
+  local inv_regex='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|datetime\.(now|today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
+  local tmp_out
+  tmp_out="$(mktemp "${TMPDIR:-/tmp}/clara-inv.XXXXXX")"
   local failed=0
   for f in "${code_files[@]}"; do
-    if grep -nE 'parseFloat\s*\(|datetime\.(now|today)\s*\(\s*\)|\bassert\s+True\b|expect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)|toBeCloseTo\s*\(' "$f" >/tmp/clara-inv.out 2>/dev/null; then
+    if grep -nE "$inv_regex" "$f" >"$tmp_out" 2>/dev/null; then
       echo "FAIL invariants in $f:" >&2
-      cat /tmp/clara-inv.out >&2
+      cat "$tmp_out" >&2
       failed=1
     fi
   done
-  rm -f /tmp/clara-inv.out
+  rm -f "$tmp_out"
   return "$failed"
 }
 
 check_invariants
 
-# 2) Auto-detect and run fast project checks once code exists
+# 2) Auto-detect and run fast project checks once code exists (root + standard subdirs)
 ran=0
 
-if [[ -f "package.json" ]]; then
-  if [[ -f "tsconfig.json" ]] && command -v bun >/dev/null 2>&1 && [[ -d "node_modules" ]]; then
-    bun x tsc --noEmit
+run_js_checks() {
+  local dir="$1"
+  [[ -f "$dir/package.json" ]] || return 0
+  if [[ -f "$dir/tsconfig.json" ]] && command -v bun >/dev/null 2>&1 && [[ -d "$dir/node_modules" || -d "node_modules" ]]; then
+    (cd "$dir" && bun x tsc --noEmit)
     ran=1
   fi
-  if grep -q '"test"' package.json; then
+  if grep -q '"test"' "$dir/package.json"; then
     if command -v bun >/dev/null 2>&1; then
-      bun test
+      (cd "$dir" && bun test)
     else
-      npm test --silent
+      (cd "$dir" && npm test --silent)
     fi
     ran=1
   fi
-fi
+}
 
-if [[ -f "pyproject.toml" || -d "tests" ]] && find . -maxdepth 3 -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
-  if command -v pytest >/dev/null 2>&1; then
-    pytest -q
-    ran=1
-  elif [[ -x ".venv/bin/pytest" ]]; then
-    .venv/bin/pytest -q
-    ran=1
+run_py_checks() {
+  local dir="$1"
+  [[ -f "$dir/pyproject.toml" || -d "$dir/tests" ]] || return 0
+  if find "$dir" -maxdepth 3 \( -path '*/.venv*' -o -path '*/node_modules*' \) -prune -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
+    if [[ -x "$dir/.venv/bin/pytest" ]]; then
+      (cd "$dir" && .venv/bin/pytest -q)
+      ran=1
+    elif [[ -x ".venv/bin/pytest" ]]; then
+      (cd "$dir" && "$OLDPWD/.venv/bin/pytest" -q)
+      ran=1
+    elif command -v pytest >/dev/null 2>&1; then
+      (cd "$dir" && pytest -q)
+      ran=1
+    fi
   fi
-fi
+}
+
+candidate_dirs=(".")
+for sub in backend frontend web api app server client apps/* packages/*; do
+  [[ -d "$sub" ]] && candidate_dirs+=("$sub")
+done
+
+for d in "${candidate_dirs[@]}"; do
+  run_js_checks "$d"
+  run_py_checks "$d"
+done
 
 if ((ran == 0)); then
   echo "PASS (invariants ok; no test suite configured yet)"

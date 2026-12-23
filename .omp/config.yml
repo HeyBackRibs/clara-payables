@@ -15,4 +15,4 @@ skills:
     - hallmark
 task:
   agentModelOverrides:
-    reviewer: openai-codex/gpt-6.3-astra:high
+    reviewer: openai-codex/gpt-6.3-astra:xhigh

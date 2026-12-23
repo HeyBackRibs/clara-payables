@@ -9,3 +9,6 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.dexter/
+.omp-sessions/*
+!.omp-sessions/.gitkeep
