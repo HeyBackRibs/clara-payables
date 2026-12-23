@@ -1,5 +1,6 @@
 import csv
 import re
+from collections.abc import Iterator
 from datetime import date, datetime, time
 from pathlib import Path
 
@@ -25,6 +26,14 @@ _COLUMNS = {
     "requests": "company_id request_id source_team created_at_sp note_pt_br",
 }
 _OPTIONAL_HEADERS = {"business_open_time", "business_close_time"}
+
+
+def _csv_lines(file: Iterator[str]) -> Iterator[str]:
+    # PostgreSQL cannot store NUL in text or in the raw JSONB quarantine payload.
+    for line in file:
+        if "\x00" in line:
+            raise csv.Error("embedded NUL")
+        yield line
 
 
 def _centavos(value: str | None, source: str, number: int, column: str) -> int:
@@ -145,15 +154,21 @@ def _load(
                         and conn.execute(lookup, key).fetchone() != values
                     ):
                         reason = "conflicting_snapshot"
-                        ambiguous.add(key)
                 if reason is None:
                     seen.add(key)
         except ValueError:
             reason = "invalid_value"
         except (IntegrityError, DataError) as error:
             reason = error.diag.constraint_name or error.sqlstate
+            if not reason:
+                raise
 
         if reason:
+            if source in parents and reason != "duplicate_key":
+                # Parent IDs are text and may be known even when another field failed parsing.
+                rejected_key = tuple(row[name] for name in columns[:key_size])
+                if all(rejected_key):
+                    ambiguous.add(rejected_key)
             conn.execute(
                 """INSERT INTO history.quarantine (source, row_number, reason, amount_centavos, payload, payload_hash)
                    SELECT %s, %s, %s, %s, body, sha256(convert_to(body::text, 'UTF8'))
@@ -184,9 +199,8 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
                 with (directory / f"{source}.csv").open(
                     encoding="utf-8-sig", newline=""
                 ) as file:
-                    report[source] = _load(
-                        conn, source, csv.DictReader(file, strict=True), parents
-                    )
+                    reader = csv.DictReader(_csv_lines(file), strict=True)
+                    report[source] = _load(conn, source, reader, parents)
             except (OSError, UnicodeError, csv.Error) as error:
                 raise ValueError(f"Cannot read {source}.csv") from error
         conn.execute("SET LOCAL history.importing = 'off'")

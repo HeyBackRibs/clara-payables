@@ -39,6 +39,8 @@ for headers. Use integer BRL centavos for money fields (`100` means R$ 1,00).
 Include all parent records in the same seven-file import. Exact matches to stored
 records count as accepted. Missing, rejected or conflicting parents put their
 descendants in quarantine without changing previously stored data.
+An embedded NUL byte aborts the whole snapshot: PostgreSQL cannot store it in
+text or quarantine JSON. Correct the source file before retrying.
 
 The importer keeps read-only snapshots separate from the workspace, quarantines
 invalid rows such as unknown enum values, and reports row counts and centavos

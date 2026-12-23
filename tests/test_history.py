@@ -485,6 +485,54 @@ def test_children_require_unambiguous_parents_in_this_import(
     ).fetchall() == [("5", "r")]
 
 
+def test_rejected_bill_blocks_payments_in_either_order(
+    db: Connection, cohort: Path
+) -> None:
+    bills = []
+    for company in range(6):
+        valid = (company, "b", None, "pix", "typed", None, DAY, 100, 0, 0, "0001")
+        if company < 2:
+            rejected = (company, "b", "missing", *valid[3:])
+        elif company < 4:
+            rejected = (*valid[:6], "invalid-date", *valid[7:])
+        else:
+            rejected = (*valid[:3], "cash", *valid[4:])
+        bills.extend((valid, rejected) if company % 2 else (rejected, valid))
+    _csv(
+        cohort,
+        "bills",
+        "company_id bill_id installment_id type source payment_code due_date amount_centavos "
+        "fine_centavos daily_interest_centavos payee_document",
+        bills,
+    )
+    _csv(
+        cohort,
+        "payments",
+        "company_id payment_id bill_id attempted_at_sp amount_centavos rail paid_from "
+        "entry_channel is_scheduled status rejection_code settled_at_sp",
+        [
+            (i, "p", "b", STAMP, 100, "pix", None, "web", False, "FAILED", None, None)
+            for i in range(6)
+        ],
+    )
+    # First insert, then matching replay against the same stored bills.
+    for _ in range(2):
+        report = import_history(db, cohort)
+        db.commit()
+        assert report["bills"]["accepted_rows"] == 6
+        assert report["bills"]["quarantined_rows"] == 6
+        assert report["payments"]["quarantined_centavos"] == 600
+        assert db.execute(
+            """SELECT company_id, installment_id, type, due_date::text, amount_centavos
+               FROM history.bills ORDER BY company_id"""
+        ).fetchall() == [(str(i), None, "pix", DAY, 100) for i in range(6)]
+        assert db.execute("SELECT count(*) FROM history.payments").fetchone() == (0,)
+        assert db.execute(
+            """SELECT payload->>'company_id', reason, amount_centavos
+               FROM history.quarantine WHERE source = 'payments' ORDER BY row_number"""
+        ).fetchall() == [(str(i), "parent_not_accepted", 100) for i in range(6)]
+
+
 def test_conflict_does_not_mask_matching_replay(db: Connection, cohort: Path) -> None:
     import_history(db, cohort)
     _csv(
@@ -531,6 +579,39 @@ def test_history_rejects_mutation_and_conflicting_reimport(
     )
     assert import_history(db, cohort)["requests"]["quarantined_rows"] == 1
     assert db.execute("SELECT note_pt_br FROM history.requests").fetchone() == (NOTE,)
+
+
+@pytest.mark.parametrize(
+    ("extra_header", "name", "date", "extras"),
+    [
+        ("", "São\x00José", DAY, ()),
+        ("", "São\x00José", "invalid-date", ()),
+        (" ignored\x00", "São José", DAY, ("value",)),
+        (" ignored", "São José", DAY, ("\x00",)),
+        ("", "São José", DAY, ("\x00",)),
+    ],
+)
+def test_nul_aborts_entire_snapshot(
+    db: Connection, cohort: Path, extra_header: str, name: str, date: str, extras: tuple
+) -> None:
+    _csv(
+        cohort,
+        "invoices",
+        "invoice_id company_id payee_document payee_name invoice_number issue_date total_centavos"
+        + extra_header,
+        [
+            ("i", 0, "0001", "First", "01", DAY, 100),
+            ("i", 1, "0001", name, "02", date, 200, *extras),
+        ],
+    )
+    with pytest.raises(ValueError, match="invoices.csv"):
+        import_history(db, cohort)
+    db.commit()
+    assert db.execute(
+        """SELECT (SELECT count(*) FROM history.companies),
+                  (SELECT count(*) FROM history.invoices),
+                  (SELECT count(*) FROM history.quarantine)"""
+    ).fetchone() == (0, 0, 0)
 
 
 @pytest.mark.parametrize(
