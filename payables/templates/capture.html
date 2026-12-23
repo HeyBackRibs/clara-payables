@@ -55,7 +55,7 @@
           <input form="review-form" id="settlement-date" type="date" name="settlement_date" min="{{ earliest_schedule }}" max="9999-12-31" required disabled>
         </label>
         {% endif %}
-        <p class="preview-note"><strong>Preview only.</strong> Review does not transfer money or schedule a payment.</p>
+        <p class="preview-note">Review the amount before confirming. Execution is paused. No money will be sent.</p>
         <section id="quote" tabindex="-1" aria-labelledby="quote-heading" hidden>
           <div class="quote-heading">
             <h3 id="quote-heading">Payment preview</h3>
@@ -80,6 +80,7 @@
       <button id="cancel-draft" class="control" type="button">Cancel</button>
       <button id="save-draft" class="control" type="submit" disabled>Save Draft</button>
       <button id="review-draft" form="review-form" class="primary" type="submit" disabled>Save &amp; review</button>
+      <button id="continue-payment" class="primary" type="button" aria-haspopup="dialog" hidden>Continue to confirmation</button>
     </div>
   </form>
 </dialog>

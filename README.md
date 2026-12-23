@@ -35,7 +35,7 @@ amounts. Search by payee or document, or use **Filters** for status, rail and
 an inclusive due-date range. Counts follow the filters; the amounts at the top
 always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
-Payments. These screens cannot send money or change approvals.
+Payments. You can rehearse approvals there without sending money.
 
 ## Capture a boleto
 
@@ -63,7 +63,7 @@ access. Deactivation does not transfer ownership or free the boleto for
 a second draft. Closing the editor never cancels a saved draft, even if a
 connection error hid the save confirmation. The same boleto
 cannot have two open drafts or be recaptured while awaiting approval,
-scheduled, in progress or settled. An upgrade with duplicate live drafts must be
+authorized, scheduled, in progress or settled. An upgrade with duplicate live drafts must be
 reconciled before applying the unique draft constraint.
 When you upgrade, existing unsent standalone drafts without usable IDs
 receive IDs so their operators can open and cancel them. Capture blocks
@@ -108,8 +108,10 @@ This is the [REQ-006](artifacts/current-mvp/prd.md#canonical-requirements-regist
 mock formula, not a live bank tariff. The calendar rolls the settlement
 date only. A boleto due on a Saturday and settled on Monday counts two
 days late in this mock. Confirm the provider's treatment of closed-day
-due dates before any live use. Manually entered bills without supplied
-late charges use zero fine and zero daily interest.
+due dates before any live use. A standalone boleto with unknown late
+charges can be quoted for on-time settlement. If settlement falls after
+the due date, even because of a cutoff, review stops **before authorization**
+with HTTP 409 `LATE_TERMS_UNKNOWN`. The demo does not assume zero charges.
 
 For failure testing, run this on a disposable database before reviewing
 the sample draft:
@@ -128,6 +130,74 @@ Other responses are `PROVIDER_INTERNAL_ERROR`, `EXPIRED_OR_CANCELED_BOLETO`,
 `INVALID_PAYEE_DATA`, `AMOUNT_CHANGED` and `ALREADY_PAID_ELSEWHERE`.
 The last records a permanent external settlement, not a Clara payment.
 Removing that fault does not make the boleto payable again.
+
+## Rehearse a single boleto approval
+
+Use the sample XML on a fresh workspace. The default policy is **Require
+1 Unique Approver** (`one_approver`). Sign out between roles or use separate
+browser profiles.
+
+1. As **Operator**, review the quote and choose **Continue to confirmation**.
+   Check the locked payee, amount and settlement date. Enter the five-digit
+   mock code shown in the dialog and choose **Confirm**. The payment moves
+   to **Pending Approval**.
+2. As the designated **Approver**, open the payee in **Pending Approval**.
+   Check the request, choose **Approve and Pay** and confirm with your own
+   fresh code. Only the designated approver can decide; the requester
+   cannot self-approve, and an admin cannot approve on someone else's behalf.
+   To reject instead, select a **Rejection reason** and choose **Reject**.
+   Rejection needs no code and ends that request.
+3. Check **Overview**. Final confirmation leaves **Pay Now** payments
+   **Authorized · paused** and scheduled payments **Scheduled**. Neither
+   reserves funds, creates a payment attempt or dispatches money.
+
+Both `ap_payment_execution_enabled` flags default to off. Leave them off:
+authorization works without execution, and this demo has no dispatch step.
+To rehearse scheduling, enable both scheduling flags in the disposable
+database before review and keep them on through final confirmation:
+
+```sql
+UPDATE global_flags SET ap_scheduled_payments_enabled = true;
+UPDATE companies SET ap_scheduled_payments_enabled = true WHERE company_id = 'clara-demo';
+```
+
+### Change policy or retry a request
+
+As **Admin**, open the **Approval settings** gear in Payments. Choose
+**Automatic Approval (None)** (`none`) and **Save** to make the operator's
+code the final confirmation. To restore manual approval, choose **Require
+1 Unique Approver**, select an active approver and save. Changes apply to
+new submissions only. **Approval history** records changes and reassignments.
+
+To try a different policy on the same boleto, the requesting **Operator**
+can open an unreserved pending, authorized or scheduled payment and choose
+**Cancel payment**. After cancellation or rejection, capture the boleto
+again, review a fresh quote and submit with a new code.
+
+Each code is valid for 120 seconds for one user, action, payment and set of
+terms. **Back and Edit**, closing the dialog, changes to terms or membership,
+and reassignment invalidate the code. Three wrong attempts lock confirmation
+for that payment for 15 minutes. Requesting another code does not clear
+failures. To unlock early, use **Admin → Approval settings → Locked payments
+→ Reset code lock**, then request a fresh code as the person confirming.
+
+### Try a pending reassignment
+
+The seed has only one approver. For this exercise only, add a backup in a
+**disposable demo database** using the existing demo password hash:
+
+```sql
+INSERT INTO users (company_id, user_id, email, role, password_hash)
+SELECT company_id, 'demo-004', 'backup@clara.test', 'approver', password_hash
+FROM users
+WHERE company_id = 'clara-demo' AND email = 'approver@clara.test';
+```
+
+With a request pending, sign in as **Admin**, open the payee in **Pending
+Approval**, select the backup under **New approver** and choose **Reassign**.
+This changes only that request and invalidates the previous approver's code.
+At login select **Approver**, replace the email with `backup@clara.test` and
+keep the demo password. Open the request and approve or reject it.
 
 ## Optional dashboard sample
 

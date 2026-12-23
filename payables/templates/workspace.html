@@ -18,6 +18,10 @@
   <title>{{ 'Digital Account' if account else 'Payments' }} · Clara Conta</title>
   <link rel="stylesheet" href="/static/dashboard.css">
   <script defer src="/static/dashboard.js"></script>
+  {% if not account %}
+    <link rel="stylesheet" href="/static/approvals.css">
+    <script defer src="/static/approvals.js"></script>
+  {% endif %}
   {% if role == 'operator' and not account %}
     <link rel="stylesheet" href="/static/capture.css">
     <script defer src="/static/capture.js"></script>
@@ -144,10 +148,15 @@
         <thead><tr><th>Payee</th><th class="numeric">Amount</th><th>Rail</th><th>Source</th><th>Due date</th><th>Status</th></tr></thead>
         <tbody>
           {% for row in payments %}
-            <tr>
+            {% set owner = role == 'operator' and row.requester_user_id == session.user_id %}
+            {% set designated = role == 'approver' and row.designated_approver_id == session.user_id and row.requester_user_id != session.user_id %}
+            {% set reviewable = not row.batch_id and row.rail == 'boleto' and row.status in ('PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'REJECTED') and (owner or designated or role == 'admin') %}
+            <tr {% if reviewable %}data-payment="{{ row.payment_id }}"{% endif %}>
               <td class="payee">
-                {% if role == 'operator' and row.status == 'DRAFT' and row.draft_id and row.requester_user_id == session.user_id %}
+                {% if owner and row.status == 'DRAFT' and row.draft_id and not row.batch_id %}
                   <button type="button" class="open-draft" data-draft="{{ row.draft_id }}" aria-haspopup="dialog" aria-label="Open draft for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
+                {% elif reviewable %}
+                  <button type="button" class="open-approval" aria-haspopup="dialog" aria-label="View payment for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
                 {% else %}
                   <strong>{{ row.payee_name or 'Payee not listed' }}</strong>
                 {% endif %}
@@ -157,7 +166,7 @@
               <td data-label="Rail">{{ row.rail|capitalize }}</td>
               <td data-label="Source">{{ row.source|capitalize }}</td>
               <td data-label="Due date"><time datetime="{{ row.due_date }}">{{ row.due_date.strftime('%d/%m/%Y') }}</time></td>
-              <td data-label="Status"><span class="status {{ row.status|lower }}">{{ row.status|replace('_', ' ')|capitalize }}</span></td>
+              <td data-label="Status"><span class="status {{ row.status|lower }}">{{ row.status|replace('_', ' ')|capitalize }}{% if row.status in ('AUTHORIZED', 'SCHEDULED') %} · paused{% endif %}</span></td>
             </tr>
           {% else %}
             <tr><td colspan="6" class="empty">
@@ -170,11 +179,7 @@
         </tbody>
       </table>
       {% if role == 'operator' %}{% include 'capture.html' %}{% endif %}
-      <dialog id="approval-settings" aria-labelledby="settings-title">
-        <h2 id="settings-title">Approval settings</h2>
-        <p>{% if approval_rule == 'one_approver' %}One designated approver must approve payments for {{ company_name }}. Requesters cannot approve their own payments.{% else %}{{ company_name }} does not require a separate payment approver.{% endif %}</p>
-        <form method="dialog"><button class="primary" autofocus>Close</button></form>
-      </dialog>
+      {% include 'approvals.html' %}
     {% endif %}
     <footer>Local demo only. No real payments.</footer>
   </main>

@@ -1,0 +1,304 @@
+(() => {
+  const find = id => document.getElementById(id);
+  const token = find('search-form').elements.csrf_token.value;
+  const settings = find('approval-settings');
+  const drawer = find('approval-drawer');
+  const confirmation = find('confirmation');
+  const policy = find('policy-form');
+  const settingsPath = '/approval-settings';
+  const path = (id, action) => `/payments/${encodeURIComponent(id)}/${action}`;
+  const date = iso => iso.split('-').reverse().join('/');
+  const label = value => value[0].toUpperCase() + value.slice(1).toLowerCase().replaceAll('_', ' ');
+  let payment;
+
+  async function request(url, data) {
+    const response = await fetch(url, data ? {
+      method: 'POST', body: new URLSearchParams({ ...data, csrf_token: token }),
+      keepalive: url.endsWith('/invalidate')
+    } : { cache: 'no-store' });
+    if (!response.headers.get('Content-Type')?.includes('application/json')) {
+      throw new Error('Reload the page and sign in again before continuing.');
+    }
+    const result = await response.json();
+    if (response.status === 409 && url.endsWith('/invalidate')) return;
+    if (!response.ok) throw new Error(result.message, { cause: result.error });
+    return result;
+  }
+
+  async function run(dialog, task) {
+    const fields = dialog.querySelector('fieldset');
+    if (fields.disabled) return;
+    const error = dialog.querySelector('[role="alert"]');
+    const status = dialog.querySelector('[role="status"]');
+    const previous = dialog.contains(document.activeElement) ? document.activeElement : null;
+    fields.disabled = true;
+    fields.setAttribute('aria-busy', 'true');
+    error.textContent = '';
+    status.textContent = 'Working…';
+    let focus;
+    try {
+      focus = await task();
+    } catch (problem) {
+      error.textContent = problem instanceof TypeError ? 'Connection failed. Check your connection and try again.' : problem.message;
+      focus = error;
+    } finally {
+      if (status.textContent === 'Working…') status.textContent = '';
+      fields.disabled = false;
+      fields.setAttribute('aria-busy', 'false');
+      if (dialog.open) (focus || previous)?.focus();
+    }
+  }
+
+  for (const dialog of [settings, drawer]) {
+    dialog.querySelector('.dismiss').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('cancel', event => {
+      if (dialog.querySelector('fieldset').disabled) event.preventDefault();
+    });
+  }
+
+  function describe(rule, email) {
+    if (rule === 'none') return 'Automatic approval';
+    if (rule === 'one_approver') return `One approver: ${email || 'not designated'}`;
+    return rule ? 'Unsupported approval policy (read-only)' : 'Not set';
+  }
+
+  function populate(select, users) {
+    select.replaceChildren(new Option(users.length ? 'Choose an approver' : 'No eligible approvers', ''));
+    for (const user of users) select.add(new Option(user.email, user.user_id));
+  }
+
+  function showPolicyPicker() {
+    const automatic = policy.elements.approval_rule.value === 'none';
+    find('approver-field').hidden = policy.elements.approver_user_id.disabled = automatic;
+  }
+
+  async function loadSettings() {
+    const result = await request(settingsPath);
+    find('current-policy').textContent = `${describe(result.approval_rule, result.approver_email)}. Requesters cannot approve their own payments.`;
+    find('policy-details').hidden = false;
+    if (!policy) return;
+    policy.hidden = result.approval_rule === 'two_approvers';
+    policy.elements.approval_rule.value = result.approval_rule;
+    populate(policy.elements.approver_user_id, result.approvers);
+    policy.elements.approver_user_id.value = result.approver_user_id || '';
+    showPolicyPicker();
+    const history = find('approval-history');
+    history.replaceChildren();
+    for (const change of result.history) {
+      const item = document.createElement('li');
+      const time = new Date(change.changed_at_sp).toLocaleString('en-GB', { timeZone: 'America/Sao_Paulo' });
+      const target = change.reassigned_payment_id ? `Payment ${change.reassigned_payment_id}` : 'Policy';
+      item.textContent = `${time} (São Paulo) · ${change.changed_by || 'System'} · ${target}: ${describe(change.old_rule, change.old_approver)} → ${describe(change.new_rule, change.new_approver)}`;
+      history.append(item);
+    }
+    if (!result.history.length) history.textContent = 'No changes yet.';
+    const locked = find('locked-payments');
+    locked.hidden = !result.locked.length;
+    const list = locked.querySelector('ul');
+    list.replaceChildren();
+    for (const entry of result.locked) {
+      const item = document.createElement('li');
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'control';
+      reset.textContent = 'Reset code lock';
+      reset.addEventListener('click', () => run(settings, async () => {
+        await request(path(entry.payment_id, 'reset'), {});
+        item.remove();
+        locked.hidden = !list.childElementCount;
+        settings.querySelector('[role="status"]').textContent = 'Lock reset. Request a fresh code to continue.';
+        return settings.querySelector('.dismiss');
+      }));
+      item.append(`${entry.payee_name || 'Payee not listed'} · ${entry.payment_id} `, reset);
+      list.append(item);
+    }
+  }
+
+  find('policy').addEventListener('click', () => {
+    find('policy-details').hidden = true;
+    settings.showModal();
+    run(settings, loadSettings);
+  });
+  policy?.elements.approval_rule.addEventListener('change', showPolicyPicker);
+  policy?.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(policy));
+    run(settings, async () => {
+      await request(settingsPath, values);
+      await loadSettings();
+      settings.querySelector('[role="status"]').textContent = 'Approval settings saved.';
+      return settings.querySelector('.dismiss');
+    });
+  });
+
+  function brl(value) {
+    const digits = value.padStart(3, '0');
+    const reais = digits.slice(0, -2).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return `R$ ${reais},${digits.slice(-2)}`;
+  }
+
+  function showTerms(dialog, terms) {
+    const list = dialog.querySelector('dl');
+    list.replaceChildren();
+    function add(name, value) {
+      const key = document.createElement('dt');
+      const detail = document.createElement('dd');
+      key.textContent = name;
+      detail.textContent = value;
+      list.append(key, detail);
+    }
+    add('Payee', terms.payee_name || 'Payee not listed');
+    add('CNPJ or CPF', terms.payee_document);
+    add('Rail', label(terms.rail));
+    add('Target date', date(terms.settlement_date));
+    if (dialog === drawer) {
+      add('Due date', date(terms.due_date));
+      add('Source', label(terms.source));
+      if (terms.expense_details) add('Expense details', terms.expense_details);
+      add('Requester', terms.requester_email);
+      if (terms.rejection_code) add('Rejection reason', label(terms.rejection_code));
+    }
+    add('Approval', describe(terms.approval_rule, terms.approver_email));
+    add('Principal', brl(terms.principal_centavos));
+    add('Fine', brl(terms.fine_centavos));
+    add('Interest', brl(terms.interest_centavos));
+    add('Total', brl(terms.amount_centavos));
+  }
+
+  async function openDrawer(id) {
+    payment = await request(path(id, 'approval'));
+    showTerms(drawer, payment);
+    const pending = payment.status === 'PENDING_APPROVAL';
+    find('decision-status').textContent = label(payment.status);
+    find('attachment-note').hidden = payment.source !== 'upload';
+    find('lock-note').hidden = !payment.locked;
+    if (find('decision-actions')) {
+      find('decision-actions').hidden = !pending;
+      find('approve-payment').disabled = payment.locked;
+      find('reject-payment').reset();
+    }
+    if (find('cancel-payment')) find('cancel-payment').hidden = !['PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED'].includes(payment.status);
+    const reassign = find('reassign-payment');
+    if (reassign) {
+      reassign.hidden = !pending;
+      if (pending) {
+        const { approvers } = await request(settingsPath);
+        const eligible = approvers.filter(user => user.email !== payment.requester_email && user.email !== payment.approver_email);
+        populate(reassign.elements.approver_user_id, eligible);
+        reassign.querySelector('button').disabled = !eligible.length;
+      }
+    }
+    find('approval-details').hidden = false;
+  }
+
+  for (const row of document.querySelectorAll('tr[data-payment]')) {
+    row.addEventListener('click', () => {
+      row.querySelector('button').focus();
+      find('approval-details').hidden = true;
+      drawer.showModal();
+      run(drawer, () => openDrawer(row.dataset.payment));
+    });
+  }
+
+  function finish(status) {
+    location.assign(status === 'PENDING_APPROVAL' ? '/?tab=pending' : '/?tab=overview');
+  }
+
+  function decide(action, data) {
+    run(drawer, async () => {
+      const result = await request(path(payment.payment_id, action), data);
+      finish(result.status);
+    });
+  }
+  for (const action of ['reject', 'reassign']) {
+    find(`${action}-payment`)?.addEventListener('submit', event => {
+      event.preventDefault();
+      decide(action, Object.fromEntries(new FormData(event.target)));
+    });
+  }
+  find('cancel-payment')?.addEventListener('click', () => {
+    if (window.confirm('Cancel this payment? You will need to submit a new request to pay it.')) decide('cancel', {});
+  });
+  find('approve-payment')?.addEventListener('click', () => {
+    window.openConfirmation(payment.payment_id, 'approve', payment.quote_id);
+  });
+
+  if (!confirmation) return;
+  const confirmForm = find('confirm-payment');
+  const code = confirmForm.elements.code;
+  let paymentId, action, quoteId, challenge;
+
+  function clearCode() {
+    challenge = null;
+    code.value = find('mock-code').textContent = '';
+    find('confirmation-details').hidden = true;
+  }
+
+  async function issue() {
+    find('retry-code').hidden = true;
+    const data = quoteId ? { action, quote_id: quoteId } : { action };
+    const terms = await request(path(paymentId, 'code'), data);
+    challenge = terms.challenge_id;
+    showTerms(confirmation, terms);
+    const manual = action === 'submit' && terms.approval_rule === 'one_approver';
+    find('confirmation-effect').textContent = manual ? 'Confirm to submit for approval. No money will be sent.' : 'Confirm to authorize. Execution is paused; no money will be sent.';
+    find('mock-code').textContent = terms.mock_code;
+    find('confirmation-details').hidden = false;
+    return code;
+  }
+
+  window.openConfirmation = (id, operation, quote) => {
+    paymentId = id;
+    action = operation;
+    quoteId = quote;
+    confirmation.showModal();
+    run(confirmation, issue);
+  };
+  find('retry-code').addEventListener('click', () => run(confirmation, issue));
+  confirmForm.addEventListener('submit', event => {
+    event.preventDefault();
+    run(confirmation, async () => {
+      try {
+        const result = await request(path(paymentId, 'confirm'), { action, challenge_id: challenge, code: code.value });
+        clearCode();
+        finish(result.status);
+      } catch (problem) {
+        code.value = '';
+        if (problem.cause === 'INVALID_OTP') {
+          confirmation.querySelector('[role="alert"]').textContent = problem.message;
+          return code;
+        }
+        if (problem.cause) {
+          clearCode();
+          find('retry-code').hidden = problem.cause !== 'OTP_EXPIRED';
+        }
+        throw problem;
+      }
+    });
+  });
+
+  const invalidate = () => request(path(paymentId, 'invalidate'), { challenge_id: challenge });
+  function dismiss() {
+    run(confirmation, async () => {
+      if (challenge) {
+        try {
+          await invalidate();
+        } catch (problem) {
+          if (!window.confirm('The code could not be invalidated and may still work until it expires. Close anyway?')) throw problem;
+        }
+      }
+      clearCode();
+      confirmation.close();
+    });
+  }
+  confirmation.querySelector('.dismiss').addEventListener('click', dismiss);
+  confirmation.addEventListener('cancel', event => {
+    event.preventDefault();
+    dismiss();
+  });
+  window.addEventListener('pagehide', () => {
+    if (challenge) invalidate().catch(() => {});
+    clearCode();
+    confirmation.close();
+  });
+})();

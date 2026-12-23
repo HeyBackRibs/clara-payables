@@ -1,0 +1,90 @@
+{% macro panel(id, title, close='Close') %}
+<dialog class="approval" id="{{ id }}" aria-labelledby="{{ id }}-title">
+  <fieldset>
+    <header>
+      <h2 id="{{ id }}-title" tabindex="-1" autofocus>{{ title }}</h2>
+      <button type="button" class="control dismiss">{{ close }}</button>
+    </header>
+    <p role="status"></p>
+    <p role="alert" tabindex="-1"></p>
+    {{ caller() }}
+  </fieldset>
+</dialog>
+{% endmacro %}
+
+{% call panel('approval-settings', 'Approval settings') %}
+  <section id="policy-details" hidden>
+    <h3>Approval Flows: Payments</h3>
+    <p id="current-policy"></p>
+    {% if role == 'admin' %}
+      <form id="policy-form" method="post">
+        <label>Approval policy
+          <select name="approval_rule">
+            <option value="none">Automatic Approval (None)</option>
+            <option value="one_approver">Require 1 Unique Approver</option>
+          </select>
+        </label>
+        <label id="approver-field">Designated approver<select name="approver_user_id" required></select></label>
+        <p>Changes apply to new submissions. To change a pending payment, open it and reassign it.</p>
+        <button class="primary">Save</button>
+      </form>
+      <section id="locked-payments" hidden>
+        <h3>Locked payments</h3>
+        <ul></ul>
+      </section>
+      <h3>Approval history</h3>
+      <ol id="approval-history"></ol>
+    {% endif %}
+  </section>
+{% endcall %}
+
+{% call panel('approval-drawer', 'Payment details') %}
+  <section id="approval-details" hidden>
+    <p id="decision-status"></p>
+    <dl></dl>
+    <p id="attachment-note" hidden>Extracted details only. The uploaded file was not retained.</p>
+    <p class="notice">Execution is paused. No money will be sent.</p>
+    <p id="lock-note" hidden>Confirmation is locked for 15 minutes or until an admin resets it.</p>
+    {% if role == 'operator' %}
+      <button type="button" class="control" id="cancel-payment">Cancel payment</button>
+    {% elif role == 'approver' %}
+      <section id="decision-actions" hidden>
+        <button type="button" id="approve-payment" class="primary" aria-haspopup="dialog">Approve and Pay</button>
+        <form id="reject-payment" method="post">
+          <label>Rejection reason
+            <select name="reason" required>
+              <option value="">Choose a reason</option>
+              <option value="INCORRECT_AMOUNT">Incorrect amount</option>
+              <option value="WRONG_PAYEE">Wrong payee</option>
+              <option value="DUPLICATE">Duplicate</option>
+              <option value="OTHER">Other</option>
+            </select>
+          </label>
+          <button class="control">Reject</button>
+        </form>
+      </section>
+    {% elif role == 'admin' %}
+      <form id="reassign-payment" method="post" hidden>
+        <label>New approver<select name="approver_user_id" required></select></label>
+        <p>Reassigning invalidates the current approver’s code.</p>
+        <button class="primary">Reassign</button>
+      </form>
+    {% endif %}
+  </section>
+{% endcall %}
+
+{% if role in ('operator', 'approver') %}
+  {% call panel('confirmation', 'Confirmation Code', 'Back and Edit') %}
+    <section id="confirmation-details" hidden>
+      <h3>Locked payment terms</h3>
+      <dl></dl>
+      <p class="notice" id="confirmation-effect"></p>
+      <form id="confirm-payment" method="post" autocomplete="off">
+        <p id="code-helper">Mock code: <strong id="mock-code"></strong> · Valid for 120 seconds. Three failed attempts lock this payment for 15 minutes or until an admin resets it.</p>
+        <label>5-digit code<input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required aria-describedby="code-helper"></label>
+        <button class="primary">Confirm</button>
+      </form>
+    </section>
+    <button type="button" class="control" id="retry-code" hidden>Get a new code</button>
+  {% endcall %}
+{% endif %}
