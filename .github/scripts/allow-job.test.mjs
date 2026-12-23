@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -50,3 +53,39 @@ for (const [name, changes] of Object.entries({
     check({ ...trusted, GITHUB_WORKFLOW: 'HeadGate', GITHUB_JOB: 'review', ...changes }, 1);
   });
 }
+
+test('only a denied job on the installed Mac worker loses its unconditional step', {
+  skip: process.platform !== 'darwin',
+}, t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'allow-job-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const installed = join(root, 'allow-job.sh');
+  copyFileSync(hook, installed);
+
+  function worker(dir) {
+    const bin = join(dir, 'runner/bin');
+    mkdirSync(bin, { recursive: true });
+    const path = join(bin, 'Runner.Worker');
+    // macOS can kill a relocated system shell before it runs the fixture.
+    copyFileSync('/opt/homebrew/bin/bash', path);
+    return path;
+  }
+
+  function run(path, env, name) {
+    const marker = join(root, name);
+    const result = spawnSync(path, [
+      '--noprofile', '--norc', '-c', ': > "$2.started"; /bin/bash "$1"; status=$?; : > "$2"; exit "$status"',
+      path, installed, marker,
+    ], { env: { ...env, HOME: root }, cwd: root });
+    assert.ifError(result.error);
+    assert.ok(existsSync(`${marker}.started`), 'worker must start before testing the hook');
+    return { signal: result.signal, status: result.status, ran: existsSync(marker) };
+  }
+
+  const local = worker(root);
+  const denied = { ...trusted, GITHUB_REF: merge };
+  assert.deepEqual(run(local, denied, 'blocked'), { signal: 'SIGKILL', status: null, ran: false });
+  assert.deepEqual(run(local, trusted, 'allowed'), { signal: null, status: 0, ran: true });
+  const other = worker(join(root, 'other'));
+  assert.deepEqual(run(other, denied, 'unrelated'), { signal: null, status: 1, ran: true });
+});

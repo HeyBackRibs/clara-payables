@@ -12,4 +12,9 @@ if [[ ${GITHUB_REPOSITORY-} == 'HeyBackRibs/clara-payables' &&
 fi
 
 echo 'Runner denied job: only trusted HeadGate events on main are allowed.' >&2
+# A failed hook still permits always() steps. Stop only this installation's waiting job worker.
+worker="${BASH_SOURCE[0]%/*}/runner/bin/Runner.Worker"
+if parent=$(/bin/ps -ww -p "$PPID" -o comm=) && [[ $parent -ef $worker ]]; then
+  kill -KILL "$PPID"
+fi
 exit 1
