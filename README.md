@@ -37,6 +37,39 @@ always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
 Payments. These screens cannot send money or change approvals.
 
+## Capture a boleto
+
+Run `uv run python -m payables init` to apply pending migrations before
+starting the web server. Sign in as **Operator** and select **New Payment**.
+Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose
+**Check code**, or drop a single supported file on the left. Try the
+[sample XML](payables/static/sample-boleto.xml) for Papelaria Demo.
+
+Existing obligations supply their saved details. For a new code, enter
+the payee name, CPF or CNPJ, principal in reais and due date from the
+document. Add optional expense details, then choose **Save Draft**.
+Open a saved draft from its payee name in **Drafts** to inspect or cancel
+it. Canceling a saved draft leaves a canceled record in Overview. Only its
+operator can manage it. A second draft for the same boleto is blocked until
+the first draft is canceled. An upgrade with duplicate live drafts must be
+reconciled before applying the unique draft constraint.
+
+Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor
+reads one explicit test field, not OCR, arbitrary document text or a live
+registry. Use synthetic files only. The file is not retained.
+
+| Format | Test metadata |
+| --- | --- |
+| XML | `<boleto><payment_code>…</payment_code></boleto>` in UTF-8 |
+| PDF | `%payment_code=…` on the line after the PDF 1.x header, classic cross-reference table |
+| PNG | `tEXt` chunk with keyword `payment_code` |
+| JPG | Baseline JPEG with one `COM` segment containing `payment_code=…` before the scan |
+
+Replace `…` with the code. Pix, utility bills and malformed identifiers
+cannot be saved. Saving does not request a quote, schedule or send money.
+
+## Optional dashboard sample
+
 A normal `init` creates no payments. For an optional, populated example, use
 a fresh, disposable demo database initialized as above and run:
 

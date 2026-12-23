@@ -1,0 +1,55 @@
+/* Hallmark · component: payment dialog · genre: modern-minimal · theme: Cobalt */
+#new-payment span { font-size: 1.25rem; font-weight: 400; }
+.open-draft { text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--color-action); font-weight: 600; }
+.open-draft:hover, .sample a { text-decoration: underline; text-underline-offset: 3px; }
+.open-draft:active, .sample a:hover { color: var(--color-hover); }
+#payment-editor { padding: 0; width: min(72rem, 94vw); max-width: none; max-height: none; }
+#capture-form { display: flex; flex-direction: column; max-height: 94svh; text-align: left; }
+#payment-editor :is(h3, p, fieldset) { margin: 0; }
+#payment-editor fieldset { min-width: 0; border: none; }
+.editor-bar { display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem var(--space-lg); border-bottom: 1px solid var(--color-rule); }
+.editor-bar h2, .editor-actions div { margin-right: auto; }
+.editor-body { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); overflow-y: auto; overscroll-behavior: contain; }
+.file-pane { padding: var(--space-lg); background: var(--color-soft); }
+#dropzone { height: 100%; padding: var(--space-lg); border: 1px dashed var(--color-border); border-radius: var(--radius-control); display: flex; flex-direction: column; justify-content: center; align-items: center; gap: var(--space-md); text-align: center; }
+#dropzone.dragging { background: var(--color-blue-wash); border-color: var(--color-action); }
+#dropzone .icon { width: 2.5rem; height: 2.5rem; stroke-width: 1.5; color: var(--color-action); }
+#payment-editor h3 { font: 650 1.375rem/1.2 var(--font-display); letter-spacing: -0.025em; }
+#dropzone p, #capture-status { color: var(--color-muted); }
+#dropzone .sample, #capture-status { font-size: 0.8125rem; }
+.sample a, #dropzone #file-label { color: var(--color-action); font-weight: 600; }
+#file-label:empty { display: none; }
+#capture-fields { display: grid; gap: var(--space-md); padding: var(--space-lg); }
+.identifier { display: flex; gap: var(--space-sm); margin-block: var(--space-xs); }
+#payment-editor textarea { resize: vertical; width: 100%; min-width: 0; padding: var(--space-sm) 0.75rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); color: inherit; font: inherit; font-weight: 400; }
+#payment-editor textarea:hover { border-color: var(--color-action); }
+#payment-editor #payment-code { font-family: var(--font-code); resize: none; }
+#bill-fields { padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
+#bill-fields legend { padding: 0; font-weight: 650; font-size: 1rem; margin-bottom: var(--space-sm); }
+#payment-editor :is(input:disabled, input[readonly], textarea[readonly]) { background: var(--color-soft); }
+#payment-editor button:disabled { cursor: not-allowed; opacity: 0.55; }
+#capture-form[aria-busy="true"] button { cursor: progress; }
+#payment-editor #capture-error { background: var(--color-red-wash); color: var(--color-error); padding: 0.75rem var(--space-lg); }
+.editor-actions { border-top: 1px solid var(--color-rule); border-bottom: none; flex-wrap: wrap; }
+#draft-total { margin-left: var(--space-sm); }
+#payment-editor [hidden], #payment-editor.saved .file-pane { display: none; }
+#payment-editor.saved { width: min(36rem, 94vw); }
+.saved .editor-body { grid-template-columns: minmax(0, 1fr); }
+.saved #cancel-draft { color: var(--color-error); }
+@media (max-width: 55rem) {
+  #payment-editor, #payment-editor.saved { width: min(36rem, 100vw); max-width: 100vw; }
+  #capture-form { max-height: 98svh; }
+  .editor-body { grid-template-columns: minmax(0, 1fr); }
+  .file-pane, #capture-fields, .editor-bar { padding: var(--space-md); }
+  #dropzone { padding: var(--space-md); gap: var(--space-sm); }
+  #dropzone .icon { display: none; }
+  #payment-editor :is(textarea, input, select) { font-size: 1rem; }
+  .editor-bar { padding-block: var(--space-sm); }
+}
+@media (max-width: 32rem) {
+  #bill-fields { grid-template-columns: minmax(0, 1fr); }
+  .editor-actions div { flex-basis: 100%; }
+  .editor-actions button { flex: 1; }
+  .identifier { flex-direction: column; }
+  #payment-editor #payment-code { min-height: 5.75rem; }
+}

@@ -6,6 +6,8 @@ from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .balances import balance, entries
+from .boletos import MAX_BYTES
+from .capture import capture
 from .dashboard import STATUSES, payments, record_view
 from .db import connect
 from .seed import DEMO_PASSWORD, DEMO_USERS
@@ -97,14 +99,23 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.before_request
     def authorize() -> None:
+        upload = request.endpoint == "draft" and request.view_args["action"] == "upload"
+        if upload:
+            # Raw upload: bound the file itself, not a multipart envelope.
+            # Read one sentinel byte to detect oversize streams without Content-Length.
+            request.max_content_length = MAX_BYTES + 1
         if (
             "company_id" in request.args
-            or "company_id" in request.form
+            or (not upload and "company_id" in request.form)
             or "X-Company-Id" in request.headers
         ):
             abort(403)
         if request.method == "POST":
-            token = request.form.get("csrf_token", "")
+            token = (
+                request.headers.get("X-CSRF-Token", "")
+                if upload
+                else request.form.get("csrf_token", "")
+            )
             if not token.isascii() or not secrets.compare_digest(token, _csrf_token()):
                 abort(403)
 
@@ -207,6 +218,28 @@ def create_app(dsn: str | None = None) -> Flask:
                 account=account,
                 **values,
             )
+
+    @app.post("/drafts", defaults={"draft_id": None, "action": "start"})
+    @app.get("/drafts/<draft_id>", defaults={"action": "load"})
+    @app.post("/drafts/<draft_id>/<any(lookup,upload,save,cancel):action>")
+    def draft(draft_id: str | None, action: str) -> ResponseReturnValue:
+        if session.get("role") != "operator":
+            abort(403)
+        if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
+            abort(404)
+        with connect(dsn) as conn:
+            member = conn.execute(
+                """
+                SELECT 1 FROM public.users
+                WHERE company_id = %s AND user_id = %s AND email = %s
+                  AND role = 'operator' AND active FOR SHARE
+                """,
+                (_COMPANY, session["user_id"], session["email"]),
+            ).fetchone()
+            if not member:
+                session.clear()
+                abort(403)
+            return capture(conn, _COMPANY, session["user_id"], draft_id, action)
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:

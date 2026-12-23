@@ -1,0 +1,197 @@
+from uuid import uuid4
+
+from flask import request
+from psycopg import Connection
+from psycopg.types.json import Jsonb
+from werkzeug.exceptions import RequestEntityTooLarge
+
+from . import boletos, drafts
+
+_MESSAGES = {
+    "INVALID_FORM": "Submit a single value for each field.",
+    "INVALID_PAYMENT_CODE": "Enter a 47-digit boleto code. Only spaces, dots and hyphens are allowed.",
+    "UNSUPPORTED_UTILITY_BILL": "Utility bills with 48 digits are not supported. Use a boleto de cobrança.",
+    "PIX_RAIL_DISABLED": "Pix is unavailable. Use a boleto de cobrança.",
+    "FILE_TOO_LARGE": "Choose a file of 10 MB or less.",
+    "UNSUPPORTED_FILE_TYPE": "Choose a PDF, XML, PNG or JPG file.",
+    "EXTRACTION_FAILED": "We could not read a single boleto code. Try the sample file or type the code.",
+    "DRAFT_NOT_FOUND": "Draft not found.",
+    "DRAFT_CLOSED": "This draft is no longer open. Refresh Payments to see its status.",
+    "DUPLICATE_DRAFT": "A draft already exists for this boleto. Find it in Drafts.",
+    "DRAFT_CONFLICT": "This draft was already saved with different details. Refresh Payments.",
+    "BILL_CONFLICT": "The details differ from the existing boleto. Check the identifier again.",
+    "LOOKUP_REQUIRED": "Check the current identifier before saving.",
+    "INVALID_PAYEE_NAME": "Enter the payee name (up to 160 characters).",
+    "INVALID_PAYEE_DOCUMENT": "Enter an 11-digit CPF or 14-digit CNPJ.",
+    "INVALID_AMOUNT": "Enter a positive amount in reais, for example 100,01.",
+    "INVALID_DUE_DATE": "Enter a valid due date.",
+    "INVALID_EXPENSE_DETAILS": "Expense details cannot exceed 500 characters.",
+}
+
+
+def _event(conn, company, name, payload, key=None):
+    event_id = uuid4()
+    if name == "ap_bill_validation_rejected":
+        key = f"{payload['draft_id']}:{payload['boundary']}:{event_id}"
+    conn.execute(
+        """INSERT INTO public.outbox_events
+               (event_id, company_id, event_name, business_key, occurred_at_sp, payload)
+           VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s)""",
+        (event_id, company, name, f"{company}:{key or event_id}", Jsonb(payload)),
+    )
+
+
+def _upload(conn, company, draft_id):
+    ext = request.headers.get("X-File-Extension", "").lower()
+    size = request.content_length
+    extracted = False
+    try:
+        if size is not None and size > boletos.MAX_BYTES:
+            raise drafts.DraftError("FILE_TOO_LARGE")
+        data = request.get_data(cache=False)
+        size = len(data)
+        raw = boletos.extract(data, ext)
+        extracted = True
+        return raw
+    except RequestEntityTooLarge as exc:
+        raise drafts.DraftError("FILE_TOO_LARGE") from exc
+    except ValueError as exc:
+        raise drafts.DraftError(str(exc)) from exc
+    finally:
+        charge = str(uuid4())
+        _event(
+            conn,
+            company,
+            "ap_bill_uploaded",
+            {
+                "draft_id": draft_id,
+                "cost_event_id": charge,
+                "file_ext": ext if ext in boletos.EXTENSIONS else "unsupported",
+                "file_size_bytes": size,
+                "extraction_status": "success" if extracted else "failed",
+                "ocr_cogs_centavos": None,
+            },
+            charge,
+        )
+
+
+def _audit(conn, company, action, rail, payment_id, error):
+    boundary = "validation" if action in ("lookup", "upload") else "capture"
+    conn.execute(
+        """INSERT INTO public.boundary_audit_logs
+               (audit_id, company_id, payment_id, boundary, decided_at_sp, rail_classification,
+                accepted, rejection_code, action, ap_payment_execution_enabled,
+                ap_pix_rail_enabled, ap_scheduled_payments_enabled)
+           SELECT %s, c.company_id, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s,
+                  g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled,
+                  c.ap_pix_rail_enabled,
+                  g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
+           FROM public.companies c LEFT JOIN public.global_flags g ON true WHERE c.company_id = %s""",
+        (
+            str(uuid4()),
+            payment_id,
+            boundary,
+            rail,
+            error is None,
+            error,
+            action,
+            company,
+        ),
+    )
+    return boundary
+
+
+def capture(
+    conn: Connection, company: str, user: str, draft_id: str | None, action: str
+):
+    """Commit denials as evidence, never the rejected operation's writes."""
+    rail = "unselected"
+    result = {}
+    error = None
+    try:
+        if action != "upload" and any(
+            len(values) != 1 for _, values in request.form.lists()
+        ):
+            raise drafts.DraftError("INVALID_FORM")
+        if action in ("lookup", "upload", "save"):
+            # Only server-issued, owned identifiers may enter the event stream.
+            if not conn.execute(
+                """SELECT 1 FROM public.payment_drafts
+                   WHERE company_id = %s AND draft_id = %s AND requester_user_id = %s""",
+                (company, draft_id, user),
+            ).fetchone():
+                raise drafts.DraftError("DRAFT_NOT_FOUND")
+            if action == "upload":
+                raw, method = _upload(conn, company, draft_id), "boleto"
+            else:
+                raw = request.form.get("payment_code", "")
+                method = request.form.get("rail", "boleto")
+            try:
+                code = boletos.canonical(raw, method)
+            except ValueError as exc:
+                rail = {
+                    "PIX_RAIL_DISABLED": "pix",
+                    "UNSUPPORTED_UTILITY_BILL": "utility_bill",
+                }.get(str(exc), "invalid")
+                raise drafts.DraftError(str(exc)) from exc
+            rail = "boleto"
+
+        with conn.transaction():
+            if action == "start":
+                draft_id = drafts.start(conn, company, user)
+                _event(
+                    conn,
+                    company,
+                    "ap_payment_draft_started",
+                    {
+                        "draft_id": draft_id,
+                        "entry_channel": "web",
+                        "source": "unselected",
+                    },
+                    draft_id,
+                )
+                result = {"draft_id": draft_id}
+            elif action == "load":
+                result = drafts.load(conn, company, user, draft_id)
+            elif action in ("lookup", "upload"):
+                source = "upload" if action == "upload" else "typed"
+                result = drafts.lookup(conn, company, user, draft_id, code, source)
+            elif action == "save":
+                result = drafts.save(conn, company, user, draft_id, code, request.form)
+            elif action == "cancel":
+                result = drafts.cancel(conn, company, user, draft_id)
+    except drafts.DraftError as exc:
+        error = str(exc)
+
+    if action != "load":
+        boundary = _audit(conn, company, action, rail, result.get("payment_id"), error)
+        if error in (
+            "INVALID_PAYMENT_CODE",
+            "UNSUPPORTED_UTILITY_BILL",
+            "PIX_RAIL_DISABLED",
+        ):
+            _event(
+                conn,
+                company,
+                "ap_bill_validation_rejected",
+                {
+                    "draft_id": draft_id,
+                    "bill_type": rail,
+                    "rejection_code": error,
+                    "boundary": boundary,
+                },
+            )
+    if error:
+        status = {
+            "DRAFT_NOT_FOUND": 404,
+            "FILE_TOO_LARGE": 413,
+            "DRAFT_CLOSED": 409,
+            "DRAFT_CONFLICT": 409,
+            "BILL_CONFLICT": 409,
+            "DUPLICATE_DRAFT": 409,
+        }.get(error, 400)
+        return {"error": error, "message": _MESSAGES[error]}, status
+    if result.get("bill"):
+        # Do not round-trip centavos through JavaScript Number, even for large principals.
+        result["bill"]["amount_centavos"] = str(result["bill"]["amount_centavos"])
+    return result

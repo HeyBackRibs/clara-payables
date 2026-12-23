@@ -1,0 +1,222 @@
+import pytest
+from flask.testing import FlaskClient
+from psycopg import Connection
+
+from payables.app import create_app
+from payables.dashboard import payments
+from payables.seed import DEMO_USERS, seed
+
+CSRF = {"csrf_token": "capture-test-token"}
+HEADERS = {"X-CSRF-Token": CSRF["csrf_token"], "X-File-Extension": ".xml"}
+SEEDED = "00090000010000000000000000000018616670000010001"
+XML = f"<boleto><payment_code>{SEEDED}</payment_code></boleto>".encode()
+NEW = "0" + "7" * 46
+
+
+def _sign_in(client: FlaskClient, role: str) -> None:
+    user_id, email = DEMO_USERS[role]
+    with client.session_transaction() as session:
+        session.update(
+            company_id="clara-demo", user_id=user_id, email=email, role=role, **CSRF
+        )
+
+
+@pytest.fixture
+def client(db: Connection, database_url: str) -> FlaskClient:
+    seed(db)
+    db.commit()
+    app = create_app(database_url)
+    app.testing = True
+    client = app.test_client()
+    _sign_in(client, "operator")
+    return client
+
+
+@pytest.fixture
+def draft(client: FlaskClient, db: Connection) -> str:
+    response = client.post("/drafts", data=CSRF)
+    assert response.status_code == 200
+    draft_id = response.json["draft_id"]
+    assert response.json == {"draft_id": draft_id}
+    assert db.execute("""
+        SELECT company_id, payload FROM outbox_events WHERE event_name = 'ap_payment_draft_started'
+    """).fetchall() == [
+        (
+            "clara-demo",
+            {"draft_id": draft_id, "entry_channel": "web", "source": "unselected"},
+        )
+    ]
+    return draft_id
+
+
+def _assert_private(db: Connection, *sensitive: str) -> None:
+    evidence = db.execute("""
+        SELECT row_to_json(a)::text FROM boundary_audit_logs a
+        UNION ALL SELECT row_to_json(e)::text FROM outbox_events e
+    """).fetchall()
+    for (row,) in evidence:
+        for value in (SEEDED, NEW, CSRF["csrf_token"], *sensitive):
+            assert value not in row
+
+
+def test_capture_requires_live_operator_and_csrf_without_tenant_override(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    upload = f"/drafts/{draft}/upload"
+    assert client.post("/drafts").status_code == 403
+    assert (
+        client.post("/drafts", data={**CSRF, "company_id": "other"}).status_code == 403
+    )
+    assert (
+        client.post(upload, data=XML, headers={"X-File-Extension": ".xml"}).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            upload, data=XML, headers={**HEADERS, "X-Company-Id": "other"}
+        ).status_code
+        == 403
+    )
+    for role in ("admin", "approver"):
+        _sign_in(client, role)
+        assert client.post("/drafts", data=CSRF).status_code == 403
+    _sign_in(client, "operator")
+    db.execute("UPDATE users SET active = false WHERE role = 'operator'")
+    db.commit()
+    assert client.post(upload, data=XML, headers=HEADERS).status_code == 403
+    assert db.execute("SELECT event_name FROM outbox_events").fetchall() == [
+        ("ap_payment_draft_started",)
+    ]
+    assert db.execute("SELECT count(*) FROM payment_drafts").fetchone() == (1,)
+
+
+def test_typed_validation_denials_commit_evidence_not_bills(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    path = f"/drafts/{draft}"
+    form = {**CSRF, "rail": "boleto", "payment_code": NEW}
+    lookup = client.post(f"{path}/lookup", data=form)
+    assert lookup.status_code == 200
+    assert lookup.json == {"payment_code": NEW, "source": "typed", "bill": None}
+    cases = [
+        ("lookup", NEW + "0", "boleto", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+        ("lookup", "private-invalid-code", "boleto", "invalid", "INVALID_PAYMENT_CODE"),
+        ("lookup", "private@pix.test", "pix", "pix", "PIX_RAIL_DISABLED"),
+        ("save", NEW, "pix", "pix", "PIX_RAIL_DISABLED"),
+    ]
+    expected = []
+    for action, code, rail, classification, error in cases:
+        response = client.post(
+            f"{path}/{action}", data={**CSRF, "rail": rail, "payment_code": code}
+        )
+        assert response.status_code == 400
+        assert response.json["error"] == error
+        expected.append(
+            ("validation" if action == "lookup" else "capture", classification, error)
+        )
+    assert sorted(
+        db.execute("""
+        SELECT boundary, rail_classification, rejection_code FROM boundary_audit_logs WHERE NOT accepted
+    """).fetchall()
+    ) == sorted(expected)
+    assert sorted(
+        db.execute(
+            """
+        SELECT payload->>'boundary', payload->>'bill_type', payload->>'rejection_code'
+        FROM outbox_events WHERE event_name = 'ap_bill_validation_rejected' AND payload->>'draft_id' = %s
+    """,
+            (draft,),
+        ).fetchall()
+    ) == sorted(expected)
+    assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
+    _assert_private(db, "private-invalid-code", "private@pix.test")
+
+
+def test_failed_uploads_commit_cost_and_boundary_evidence(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    for ext, body, status, error in (
+        (".private", XML, 400, "UNSUPPORTED_FILE_TYPE"),
+        (".xml", b"private-file-content", 400, "EXTRACTION_FAILED"),
+        (".xml", XML.ljust(10_000_001), 413, "FILE_TOO_LARGE"),
+    ):
+        response = client.post(
+            f"/drafts/{draft}/upload",
+            data=body,
+            headers={**HEADERS, "X-File-Extension": ext},
+        )
+        assert response.status_code == status
+        assert response.json["error"] == error
+    assert db.execute("""
+        SELECT rejection_code FROM boundary_audit_logs
+        WHERE action = 'upload' AND boundary = 'validation' AND NOT accepted ORDER BY rejection_code
+    """).fetchall() == [
+        ("EXTRACTION_FAILED",),
+        ("FILE_TOO_LARGE",),
+        ("UNSUPPORTED_FILE_TYPE",),
+    ]
+    assert db.execute(
+        """
+        SELECT payload->>'file_ext', (payload->>'file_size_bytes')::int, payload->>'extraction_status'
+        FROM outbox_events WHERE event_name = 'ap_bill_uploaded' AND payload->>'draft_id' = %s
+        ORDER BY 2
+    """,
+        (draft,),
+    ).fetchall() == [
+        (".xml", len(b"private-file-content"), "failed"),
+        ("unsupported", len(XML), "failed"),
+        (".xml", 10_000_001, "failed"),
+    ]
+    assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
+    _assert_private(db, "private-file-content", ".private")
+
+
+def test_upload_at_limit_save_and_cancel_without_dispatch(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    path = f"/drafts/{draft}"
+    upload = client.post(f"{path}/upload", data=XML.ljust(10_000_000), headers=HEADERS)
+    assert upload.status_code == 200
+    assert upload.json["payment_code"] == SEEDED
+    assert upload.json["bill"]["amount_centavos"] == "10001"
+    assert db.execute("""
+        SELECT payload->>'file_size_bytes', payload->>'extraction_status'
+        FROM outbox_events WHERE event_name = 'ap_bill_uploaded'
+    """).fetchall() == [("10000000", "success")]
+    details = "Private office supplies"
+    saved = client.post(
+        f"{path}/save",
+        data={**CSRF, "payment_code": SEEDED, "expense_details": details},
+    )
+    assert saved.status_code == 200
+    assert saved.json["bill_id"] == "bill-1"
+    assert saved.json["status"] == "DRAFT"
+    assert client.get(path).json["expense_details"] == details
+    dashboard = payments(
+        db,
+        "clara-demo",
+        tab="drafts",
+        q="",
+        status="",
+        rail="",
+        due_from=None,
+        due_to=None,
+    )
+    (row,) = dashboard["payments"]
+    assert (row["payment_id"], row["source"]) == (saved.json["payment_id"], "upload")
+    assert db.execute(
+        "SELECT source FROM bills WHERE bill_id = 'bill-1'"
+    ).fetchone() == ("typed",)
+    canceled = client.post(f"{path}/cancel", data=CSRF)
+    assert canceled.status_code == 200
+    assert canceled.json == {"draft_id": draft, "status": "CANCELED"}
+    assert db.execute("SELECT status, dispatch_state FROM payments").fetchall() == [
+        ("CANCELED", None)
+    ]
+    assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
+    assert not db.execute(
+        "SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchone()
+    _assert_private(db, details, "Papelaria Demo", "00000000000002")

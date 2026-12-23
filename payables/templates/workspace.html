@@ -18,6 +18,10 @@
   <title>{{ 'Digital Account' if account else 'Payments' }} · Clara Conta</title>
   <link rel="stylesheet" href="/static/dashboard.css">
   <script defer src="/static/dashboard.js"></script>
+  {% if role == 'operator' and not account %}
+    <link rel="stylesheet" href="/static/capture.css">
+    <script defer src="/static/capture.js"></script>
+  {% endif %}
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
@@ -59,7 +63,11 @@
           <a class="primary" href="/">{{ icon('barcode') }}Pay</a>
         {% else %}
           <button class="control" type="button" id="policy" aria-label="Approval settings" title="Approval settings" aria-haspopup="dialog">{{ icon('settings') }}</button>
-          <a class="primary" href="/account">{{ icon('wallet') }}View account</a>
+          {% if role == 'operator' %}
+            <button class="primary" id="new-payment" type="button" aria-haspopup="dialog"><span aria-hidden="true">+</span> New Payment</button>
+          {% else %}
+            <a class="primary" href="/account">{{ icon('wallet') }}View account</a>
+          {% endif %}
         {% endif %}
       </div>
     </header>
@@ -137,7 +145,14 @@
         <tbody>
           {% for row in payments %}
             <tr>
-              <td class="payee"><strong>{{ row.payee_name or 'Payee not listed' }}</strong><span>{{ row.payee_document|document }}</span></td>
+              <td class="payee">
+                {% if role == 'operator' and row.status == 'DRAFT' and row.draft_id and row.requester_user_id == session.user_id %}
+                  <button type="button" class="open-draft" data-draft="{{ row.draft_id }}" aria-haspopup="dialog" aria-label="Open draft for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
+                {% else %}
+                  <strong>{{ row.payee_name or 'Payee not listed' }}</strong>
+                {% endif %}
+                <span>{{ row.payee_document|document }}</span>
+              </td>
               <td class="numeric" data-label="Amount"><strong>{{ row.amount_centavos|brl }}</strong></td>
               <td data-label="Rail">{{ row.rail|capitalize }}</td>
               <td data-label="Source">{{ row.source|capitalize }}</td>
@@ -154,6 +169,7 @@
           {% endfor %}
         </tbody>
       </table>
+      {% if role == 'operator' %}{% include 'capture.html' %}{% endif %}
       <dialog id="approval-settings" aria-labelledby="settings-title">
         <h2 id="settings-title">Approval settings</h2>
         <p>{% if approval_rule == 'one_approver' %}One designated approver must approve payments for {{ company_name }}. Requesters cannot approve their own payments.{% else %}{{ company_name }} does not require a separate payment approver.{% endif %}</p>
