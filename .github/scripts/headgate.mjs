@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import cli from '../../scripts/headgate-cli-review.js';
 import { changedFiles, classify } from './classify-risk.mjs';
-import { decideGate } from './human-gate.mjs';
+import { contributors, decideGate } from './human-gate.mjs';
+import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
+import { api, openPulls, overrides, pages, reviewRows, snapshot } from './replay-targets.mjs';
 
 const { GITHUB_REPOSITORY: repo, PR_NUMBER: number, REVIEW_MODE: mode, RUNNER_TEMP: temp,
   HEADGATE_RUNTIME: runtime, APP_TOKEN: app, GITHUB_EVENT_NAME: event } = process.env;
@@ -11,21 +13,23 @@ if (repo !== 'HeyBackRibs/clara-payables' || !/^[1-9]\d*$/.test(number) || !app 
     !['gate', 'audit', 'gate-replay'].includes(mode)) throw Error('Invalid review inputs');
 const ctx = join(temp, 'headgate-context');
 const context = join(ctx, 'review_context.md');
-const candidate = join(temp, 'review-head');
+let candidate;
 const exec = (cmd, args, opts = {}) => execFileSync(cmd, args, {
   encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...opts,
 });
 const git = (...args) => exec('git', args).trimEnd();
-const api = (endpoint, ...args) => exec('gh', ['api', `repos/${repo}/${endpoint}`, ...args]);
 const pr = () => JSON.parse(api(`pulls/${number}`));
 const load = name => JSON.parse(readFileSync(join(ctx, name), 'utf8'));
-const pages = endpoint => JSON.parse(api(`${endpoint}?per_page=100`, '--paginate', '--slurp')).flat();
 const allowed = login => ['write', 'maintain', 'admin'].includes(
   JSON.parse(api(`collaborators/${encodeURIComponent(login)}/permission`)).permission);
 const source = pr();
-const head = source.head.sha, base = source.base.sha;
+const head = source.head.sha;
+const trusted = git('rev-parse', 'HEAD');
+const bootstrap = process.env.HEADGATE_BOOTSTRAP_SHA;
+const base = bootstrap ? source.base.sha : trusted;
 const eligible = p => p.state === 'open' && !p.draft && p.base.ref === 'main' &&
-  p.head.repo?.full_name === repo && p.head.sha === head && p.base.sha === base;
+  p.head.repo?.full_name === repo && p.head.sha === head && p.base.sha === source.base.sha;
+const requirements = { repo, number: Number(number), head };
 const env = { ...process.env, GH_REPO: repo, HEAD_SHA: head, EVENT_HEAD_SHA: head, EVENT_BASE_SHA: base,
   INPUT_PR_NUMBER: number, INPUT_REVIEW_MODE: mode, EVENT_NAME: event, HEADGATE_CONTEXT_DIR: ctx,
   HEADGATE_CONVERGENCE: '1', REVIEW_CONTEXT: context, AUTO_MERGE_ENABLED: 'false',
@@ -41,10 +45,21 @@ function step(cmd, args, extra = {}) {
   }));
 }
 const ctl = (command, extra) => step('headgatectl', [command], extra);
-function status(state, description) {
-  if (!eligible(pr())) throw Error('PR closed or changed during review');
+function status(state, description, evaluatedReviews) {
+  const current = pr();
+  if (!eligible(current)) throw Error('PR closed or changed during review');
+  const pulls = openPulls();
+  const { ambiguous, stamp } = snapshot(current, pulls, reviewRows(number));
+  if (ambiguous) {
+    state = 'failure';
+    description = 'Cannot isolate headgate/gate: this commit must belong to exactly one open PR to main';
+  } else if (state === 'success' && snapshot(source, pulls, evaluatedReviews).stamp !== stamp) {
+    state = 'pending';
+    description = 'Reviews or risk changed during evaluation. Request /headgate replay.';
+  }
+  const run = `https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   api(`statuses/${head}`, '--silent', '-f', 'context=headgate/gate', '-f', `state=${state}`,
-    '-f', `description=${description}`, '-f', `target_url=https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`);
+    '-f', `description=${description}`, '-f', `target_url=${run}?headgate=${stamp}`);
   console.log(`headgate/gate ${head}: ${state} — ${description}`);
 }
 function label(risk) {
@@ -72,7 +87,7 @@ function prepareScope(changes, risk, complexity) {
   const lines = bytes.toString('utf8', 0, offset).split('\n');
   if (!lines[2]?.startsWith('**Complexity:**')) throw Error('Unexpected review header');
   lines[2] = `**Complexity:** ${complexity} | **Files:** ${changes.length} | **Risk Tier:** \`${risk}\``;
-  const patch = git('diff', '--no-ext-diff', '--no-textconv', '--no-renames', `${base}...${head}`, '--');
+  const patch = git('diff', '--text', '--no-ext-diff', '--no-textconv', '--no-renames', `${base}...${head}`, '--');
   if (!patch) throw Error('Missing PR patch');
   const diff = `\n### Diff\n\n\`\`\`diff\n${patch}\n\`\`\`\n`;
   writeFileSync(context, lines.join('\n') + diff);
@@ -90,7 +105,7 @@ async function review(changes, risk) {
   const registry = load('headgate_finding_registry.json');
   env.HEADGATE_FINDING_REGISTRY = join(ctx, 'headgate_finding_registry.json');
   const unresolved = registry.status !== 'ok' || registry.entries.some(e => e.active);
-  const { complexity } = classify(changes, { labels: source.labels.map(l => l.name), audit: mode === 'audit', unresolved });
+  const { complexity } = classify(changes, { labels: overrides(source), audit: mode === 'audit', unresolved });
   env.HEADGATE_COMPLEXITY = complexity;
   env.HEADGATE_CLI_TIMEOUT_MS = complexity === 'complex' ? '1200000' : '600000';
   env.HEADGATE_FAST_LATENCY_SLO_MS = String(Number(prepared.latency_budget_seconds) * 1000);
@@ -107,49 +122,65 @@ async function review(changes, risk) {
   status('pending', `HeadGate ${risk} ${complexity} review in progress`);
   exec('bash', ['scripts/mac-runner/setup-ai-clis.sh', '--check', complexity], { stdio: 'inherit' });
   const result = await cli.run({ env, submitReview(_repo, _pr, payload) {
-    if (!eligible(pr())) throw Error('PR changed before review submission');
+    const current = pr();
+    if (!eligible(current) || classify(changes, { labels: overrides(current) }).risk !== risk) {
+      throw Error('PR changed before review submission');
+    }
+    const input = stampReview(payload.body, receipt({ ...requirements, complexity }));
     exec('headgatectl', ['submit-review', '--event', payload.event, '--body-stdin'], {
-      input: payload.body, env: { ...env, GH_TOKEN: app }, stdio: ['pipe', 'ignore', 'inherit'],
+      input, env: { ...env, GH_TOKEN: app }, stdio: ['pipe', 'ignore', 'inherit'],
     });
   } });
   if (result.degraded) throw Error('Required subscription review inconclusive');
 }
 
 function finalize(risk) {
-  const reviews = pages(`pulls/${number}/reviews`);
-  const botReviews = reviews.filter(r => r.commit_id === head && r.user?.login === 'headgate-code-reviewer[bot]' && r.user.type === 'Bot');
-  if (!botReviews.length) {
-    status('pending', 'No review for this commit. Request /headgate review.');
-    if (mode !== 'gate-replay') throw Error('Missing current-head App review');
-    return;
-  }
+  const reviews = reviewRows(number);
+  const evidence = gateEvidence(reviews, requirements);
+  if (evidence.pending) return status('pending', evidence.pending);
   // Use upstream ledger validation and thread reconciliation, but not its unrestricted
   // human override or approval mirror. Clara writes exactly one final status.
   const final = ctl('finalize', { OPT_IN: 'false', SHOULD_REVIEW: 'true', RUN_RECONCILE: 'true',
     LEDGER_OUTPUT: join(temp, 'headgate-findings-ledger.json'), SUMMARY_OUTPUT: join(temp, 'ledger.md') });
   if (final.ledger_ok !== 'true') throw Error('Invalid HeadGate ledger');
   appendFileSync(process.env.GITHUB_OUTPUT, 'ledger_ok=true\n');
-  const bot = ctl('evaluate-gate', { REVIEWS_JSON: JSON.stringify(botReviews) });
-  const decision = decideGate({ risk, bot, reviews, head, author: source.user.login, canApprove: allowed });
-  status(decision.state, decision.description);
+  const bot = ctl('evaluate-gate', { REVIEWS_JSON: JSON.stringify(evidence.rows) });
+  let writers = null;
+  if (risk === 'R3' && bot.reason === 'r3_requires_human_review') {
+    const commits = pages(`pulls/${number}/commits`);
+    if (commits.length === source.commits) {
+      const ref = encodeURIComponent(`refs/heads/${source.head.ref}`);
+      writers = contributors(commits, pages(`activity?ref=${ref}`), head);
+    }
+  }
+  const decision = decideGate({ risk, bot, reviews, head, author: source.user.login, canApprove: allowed,
+    contributors: writers, reconciledReviewId: evidence.reconciledReviewId });
+  status(decision.state, decision.description, reviews);
 }
 
 async function main() {
   if (!eligible(source)) return;
   if (event === 'issue_comment' && !allowed(process.env.GITHUB_ACTOR)) return;
-  const trusted = git('rev-parse', 'HEAD');
-  if (trusted !== (process.env.HEADGATE_BOOTSTRAP_SHA || base)) throw Error('Trusted checkout does not match policy revision');
+  if (trusted !== (bootstrap || git('rev-parse', 'refs/remotes/origin/main'))) throw Error('Untrusted policy checkout');
+  // An older PR base is valid if the current trusted main is its descendant.
+  git('merge-base', '--is-ancestor', source.base.sha, base);
   // The full checkout already fetched every same-repository branch. A second fetch
   // on macOS can invoke the signed-in user's interactive Keychain helper.
   if (git('rev-parse', '--verify', `${head}^{commit}`) !== head) throw Error('Missing review head');
   const changes = changedFiles(base, head);
-  const { risk, reasons } = classify(changes, { labels: source.labels.map(l => l.name) });
+  const { risk, complexity, reasons } = classify(changes, { labels: overrides(source) });
+  const policy = git('rev-parse', 'HEAD:.headgate.yml', 'HEAD:.github', 'HEAD:scripts/headgate-cli-review.js',
+    'HEAD:scripts/mac-runner').split('\n');
+  Object.assign(requirements, { risk, complexity, policy });
   env.RISK_TIER = risk;
   console.log(`Clara policy: #${number} ${head} ${risk} ${reasons.join(', ')}`);
   label(risk);
-  // The planner needs HEAD, not executable PR files. Never check out PR symlinks.
-  git('worktree', 'add', '--detach', '--no-checkout', candidate, head);
+  if (changes.some(c => c.binary)) return status('failure', 'Unreviewable binary content. Submit a reviewable text change.');
+  // A disposable, object-sharing clone has no registration in the persistent runner checkout.
+  candidate = mkdtempSync(join(temp, 'review-head-'));
   try {
+    git('clone', '--quiet', '--shared', '--no-checkout', '--no-tags', '.', candidate);
+    git('-C', candidate, 'update-ref', '--no-deref', 'HEAD', head);
     copyFileSync('.headgate.yml', join(candidate, '.headgate.yml'));
     // v2 preflight only reads Go source. Keep its inputs as inert files.
     for (const { path } of changes) {
@@ -160,7 +191,7 @@ async function main() {
     if (mode !== 'gate-replay' && await review(changes, risk) === 'handoff') return;
     finalize(risk);
   } finally {
-    git('worktree', 'remove', '--force', candidate);
+    rmSync(candidate, { recursive: true, force: true });
   }
 }
 
