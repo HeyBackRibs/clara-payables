@@ -43,11 +43,19 @@ jobs:
           done
       - name: Verify invariants and run tests
         env:
-          TZ: America/Sao_Paulo
+          # Catch business logic that assumes the host uses America/Sao_Paulo.
+          TZ: UTC
           PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
         run: |
           ./scripts/verify.sh --full
-          if [[ ! -s "$RUNNER_TEMP/pytest.xml" ]]; then
-            echo "::error::Verification finished without a pytest report."
-            exit 1
-          fi
+          .venv/bin/python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          try:
+              report = ET.parse(sys.argv[1])
+          except (OSError, ET.ParseError) as exc:
+              sys.exit(f"::error::Cannot read pytest report: {exc}")
+          if not any(case.find("skipped") is None for case in report.iter("testcase")):
+              sys.exit("::error::Pytest report contains no non-skipped tests.")
+          PY

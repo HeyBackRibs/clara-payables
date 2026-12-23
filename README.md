@@ -104,12 +104,14 @@ uv sync --locked --python 3.12
 .venv/bin/ruff check payables tests
 .venv/bin/ruff format --check payables tests
 (for file in payables/static/*.js; do node --check "$file" || exit 1; done)
-TZ=America/Sao_Paulo ./scripts/verify.sh --full
+TZ=UTC ./scripts/verify.sh --full
 ```
 
 `--full` scans all tracked application code for financial invariants and
-runs pytest. The tests create a temporary PostgreSQL cluster with a private
-Unix socket. No running database, `DATABASE_URL` or credentials are needed.
+runs pytest. CI fails if no tests run or all are skipped. The UTC host
+helps catch accidental use of local time instead of `America/Sao_Paulo`.
+The tests create a temporary PostgreSQL cluster with a private Unix socket.
+No running database, `DATABASE_URL` or credentials are needed.
 Use `--changed` during development to limit the invariant scan to local changes.
 
 Before merging, check **Application checks**, **HeadGate tests** and
