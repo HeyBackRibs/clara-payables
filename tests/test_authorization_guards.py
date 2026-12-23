@@ -68,7 +68,7 @@ def _issue(review) -> dict:
 
 
 def _confirm(review, challenge: dict, *, wrong: bool = False):
-    client, path, _ = review
+    client, path, form = review
     code = challenge["mock_code"]
     if wrong:
         code = f"{(int(code) + 1) % 100000:05d}"
@@ -76,7 +76,7 @@ def _confirm(review, challenge: dict, *, wrong: bool = False):
         f"{path}/confirm",
         data={
             **CSRF,
-            "action": "submit",
+            "action": form["action"],
             "challenge_id": challenge["challenge_id"],
             "code": code,
         },
@@ -99,7 +99,7 @@ def _still_draft(db: Connection) -> None:
     """).fetchone()
 
 
-def _still_pending(db: Connection, payment_id: str) -> None:
+def _still_pending(db: Connection, payment_id: str, *, issued: bool = False) -> None:
     assert db.execute(
         """SELECT status, designated_approver_id, rejection_code, approved_by_user_id,
                   approved_at_sp, authorized_at_sp, attempt_id, dispatch_state
@@ -115,37 +115,46 @@ def _still_pending(db: Connection, payment_id: str) -> None:
         None,
         None,
     )
-    assert not db.execute("""
-        SELECT 1 FROM payment_otp WHERE action = 'approve'
-        UNION ALL SELECT 1 FROM authorization_receipts WHERE action = 'approve'
-        UNION ALL SELECT 1 FROM outbox_events
-            WHERE event_name IN ('ap_payment_approved', 'ap_payment_rejected')
-    """).fetchone()
+    assert not db.execute(
+        """SELECT 1 FROM payment_otp WHERE action = 'approve'
+               AND (NOT %s OR challenge_id IS NOT NULL)
+           UNION ALL SELECT 1 FROM authorization_receipts WHERE action = 'approve'
+           UNION ALL SELECT 1 FROM outbox_events
+               WHERE event_name IN ('ap_payment_approved', 'ap_payment_rejected')""",
+        (issued,),
+    ).fetchone()
 
 
-def test_hold_blocks_cancel_reject_and_approval(review, db: Connection) -> None:
+@pytest.mark.parametrize("issued", [False, True])
+def test_hold_blocks_cancel_reject_and_approval(
+    review, db: Connection, issued: bool
+) -> None:
     client, path, form = review
     payment = _confirm(review, _issue(review)).json
     assert payment["status"] == "PENDING_APPROVAL"
+    approve = {**form, "action": "approve"}
+    challenge = None
+    if issued:
+        _login(client, "approver")
+        challenge = _issue((client, path, approve))
     db.execute(
         """INSERT INTO ledger_entries VALUES
            ('reserved', 'clara-demo', %s, 'HOLD', 10001, 9999, %s)""",
         (payment["payment_id"], START),
     )
     db.commit()
-    _reject(client.post(f"{path}/cancel", data=CSRF), 409, "NOT_CANCELABLE")
-    _login(client, "approver")
-    _reject(
-        client.post(f"{path}/reject", data={**CSRF, "reason": "OTHER"}),
-        409,
-        "PAYMENT_RESERVED",
-    )
-    _reject(
-        client.post(f"{path}/code", data={**form, "action": "approve"}),
-        409,
-        "PAYMENT_RESERVED",
-    )
-    _still_pending(db, payment["payment_id"])
+    if challenge is not None:
+        _reject(_confirm((client, path, approve), challenge), 409, "PAYMENT_RESERVED")
+    else:
+        _reject(client.post(f"{path}/cancel", data=CSRF), 409, "NOT_CANCELABLE")
+        _login(client, "approver")
+        _reject(
+            client.post(f"{path}/reject", data={**CSRF, "reason": "OTHER"}),
+            409,
+            "PAYMENT_RESERVED",
+        )
+        _reject(client.post(f"{path}/code", data=approve), 409, "PAYMENT_RESERVED")
+    _still_pending(db, payment["payment_id"], issued=issued)
     assert db.execute("""
         SELECT payment_id, entry_type, amount_centavos FROM ledger_entries
         WHERE entry_type <> 'FUNDING'
@@ -157,6 +166,30 @@ def test_hold_blocks_cancel_reject_and_approval(review, db: Connection) -> None:
         409,
         "BILL_UNAVAILABLE",
     )
+
+
+@pytest.mark.parametrize("endpoint", ["code", "confirm"])
+def test_two_approvers_blocks_submission(review, db: Connection, endpoint: str) -> None:
+    client, path, form = review
+    challenge = _issue(review) if endpoint == "confirm" else None
+    # Only this disposable test database may hold an unsupported operational policy.
+    db.execute("ALTER TABLE companies DROP CONSTRAINT companies_approval_rule_check")
+    db.execute("""
+        UPDATE companies SET approval_rule = 'two_approvers', approver_user_id = NULL
+        WHERE company_id = 'clara-demo'
+    """)
+    db.commit()
+    response = (
+        _confirm(review, challenge)
+        if challenge is not None
+        else client.post(f"{path}/code", data=form)
+    )
+    _reject(response, 409, "UNSUPPORTED_APPROVAL_POLICY")
+    _still_draft(db)
+    assert not db.execute("""
+        SELECT 1 FROM payment_otp WHERE challenge_id IS NOT NULL
+        UNION ALL SELECT 1 FROM authorization_receipts WHERE action = 'submit'
+    """).fetchone()
 
 
 def test_same_amount_and_due_date_cannot_substitute_a_different_boleto(

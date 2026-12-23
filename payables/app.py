@@ -290,10 +290,11 @@ def create_app(dsn: str | None = None) -> Flask:
         "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset):operation>"
     )
     def approval(payment_id: str | None, operation: str) -> ResponseReturnValue:
-        if "company_id" not in session:
+        company = session.get("company_id")
+        if company != _COMPANY:
             abort(403)
         with connect(dsn) as conn:
-            return approvals.handle(conn, _COMPANY, operation, payment_id)
+            return approvals.handle(conn, company, operation, payment_id)
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:
