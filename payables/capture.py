@@ -1,18 +1,29 @@
+from datetime import date
 from typing import NamedTuple
 from uuid import uuid4
 
-from flask import request
+from flask import current_app, request
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 from werkzeug.exceptions import RequestEntityTooLarge
 
-from . import boletos, drafts
+from . import boletos, calendar, drafts, registry
 
 _MESSAGES = {
     "INVALID_FORM": "Submit a single value for each field.",
     "INVALID_PAYMENT_CODE": "Check the 47-digit boleto code, including the check digits.",
     "DRAFT_SAVED": "This draft has already been saved. Open it from Drafts.",
-    "DRAFT_NOT_SAVED": "Only a saved payment draft can be canceled.",
+    "DRAFT_NOT_SAVED": "Save the draft before reviewing or canceling it.",
+    "INVALID_SETTLEMENT_DATE": "For Schedule Date, choose a future date in São Paulo.",
+    "SCHEDULING_DISABLED": "Scheduling is unavailable. Choose Pay Now to review today’s payment date.",
+    "CALENDAR_UNAVAILABLE": "The provider calendar is incomplete for this date. No quote is available.",
+    "ALREADY_PAID_ELSEWHERE": "The registry reports that this boleto was paid at another bank.",
+    "EXPIRED_OR_CANCELED_BOLETO": "The registry reports that this boleto expired or was canceled.",
+    "INVALID_PAYEE_DATA": "The registry could not verify the payee. Check the boleto with your supplier.",
+    "AMOUNT_CHANGED": "The registry reports a different amount. Check the boleto before reviewing again.",
+    "QUOTE_OUT_OF_RANGE": "The updated amount exceeds the supported range. Check the boleto.",
+    "REGISTRY_TIMEOUT": "The registry did not respond. Retry Review to get a new quote.",
+    "PROVIDER_INTERNAL_ERROR": "The registry is unavailable. Retry Review later.",
     "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
     "BILL_RECONCILIATION_REQUIRED": "The existing bill conflicts with the boleto code. Reconcile it before creating a draft.",
     "AMOUNT_MISMATCH": "The amount must match the value encoded in the boleto.",
@@ -36,15 +47,15 @@ _MESSAGES = {
 }
 
 
-def _event(conn, company, name, payload, key=None):
+def _event(conn, company, name, payload, key=None, *, at=None):
     event_id = uuid4()
     if name == "ap_bill_validation_rejected":
         key = f"{payload['draft_id']}:{payload['boundary']}:{event_id}"
     conn.execute(
         """INSERT INTO public.outbox_events
                (event_id, company_id, event_name, business_key, occurred_at_sp, payload)
-           VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s)""",
-        (event_id, company, name, f"{company}:{key or event_id}", Jsonb(payload)),
+           VALUES (%s, %s, %s, %s, coalesce(%s, CURRENT_TIMESTAMP), %s)""",
+        (event_id, company, name, f"{company}:{key or event_id}", at, Jsonb(payload)),
     )
 
 
@@ -78,35 +89,92 @@ def read_upload() -> Upload:
         return Upload(ext, len(data), None, str(exc))
 
 
-def _audit(conn, company, user, draft_id, action, rail, payment_id, error):
-    boundary = "validation" if action in ("lookup", "upload") else "capture"
+def _audit(
+    conn,
+    company,
+    user,
+    draft_id,
+    action,
+    rail,
+    payment_id,
+    error,
+    *,
+    quote_id=None,
+    at=None,
+    requested=None,
+    effective=None,
+    version=None,
+):
+    boundary = "validation" if action in ("lookup", "upload", "quote") else "capture"
     conn.execute(
         """INSERT INTO public.boundary_audit_logs
                (audit_id, company_id, payment_id, draft_id, boundary, decided_at_sp, rail_classification,
                 accepted, rejection_code, action, ap_payment_execution_enabled,
-                ap_pix_rail_enabled, ap_scheduled_payments_enabled)
-           SELECT %s, c.company_id, %s, d.draft_id, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s,
-                  g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled,
+                ap_pix_rail_enabled, ap_scheduled_payments_enabled,
+                requested_date, effective_settlement_date, calendar_version)
+           SELECT %s, c.company_id, %s, d.draft_id, %s, coalesce(%s, CURRENT_TIMESTAMP), %s, %s, %s, %s,
+                  coalesce(g.ap_payment_execution_enabled, false) AND c.ap_payment_execution_enabled,
                   c.ap_pix_rail_enabled,
-                  g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
+                  coalesce(g.ap_scheduled_payments_enabled, false) AND c.ap_scheduled_payments_enabled,
+                  %s, %s, %s
            FROM public.companies c LEFT JOIN public.global_flags g ON true
            LEFT JOIN public.payment_drafts d ON d.company_id = c.company_id
                AND d.requester_user_id = %s AND d.draft_id = %s
            WHERE c.company_id = %s""",
         (
-            str(uuid4()),
+            quote_id or str(uuid4()),
             payment_id,
             boundary,
+            at,
             rail,
             error is None,
             error,
             action,
+            requested,
+            effective,
+            version,
             user,
             draft_id,
             company,
         ),
     )
     return boundary
+
+
+def _requested_date(today: date) -> tuple[date, bool]:
+    raw = request.form.get("settlement_date", "")
+    timing = request.form.get("timing", "schedule" if raw else "now")
+    if timing == "now" and not raw:
+        return today, False
+    try:
+        selected = date.fromisoformat(raw)
+    except ValueError:
+        raise drafts.DraftError("INVALID_SETTLEMENT_DATE") from None
+    if timing != "schedule" or selected.isoformat() != raw or selected <= today:
+        raise drafts.DraftError("INVALID_SETTLEMENT_DATE")
+    return selected, True
+
+
+def _quote_event(conn, company, draft_id, quote, at):
+    _event(
+        conn,
+        company,
+        "ap_registry_quote_fetched",
+        {
+            "draft_id": draft_id,
+            "bill_id": quote["bill_id"],
+            "cost_event_id": quote["quote_id"],
+            "principal_centavos": quote["principal_centavos"],
+            "fine_centavos": quote["fine_centavos"],
+            "interest_centavos": quote["interest_centavos"],
+            "requested_date": quote["requested_date"],
+            "effective_settlement_date": quote["settlement_date"],
+            "cutoff_rolled": quote["cutoff_rolled"],
+            "quote_cogs_centavos": None,
+        },
+        quote["quote_id"],
+        at=at,
+    )
 
 
 def capture(
@@ -121,14 +189,27 @@ def capture(
     rail = "unselected"
     result = {}
     error = None
+    now = requested = effective = version = None
     try:
         if action not in ("upload", "load") and any(
             len(values) != 1 for _, values in request.form.lists()
         ):
             raise drafts.DraftError("INVALID_FORM")
-        if action in ("lookup", "upload", "save"):
+        if action in ("lookup", "upload", "save", "quote"):
             # Only server-issued, owned identifiers may enter the event stream.
-            if not conn.execute(
+            if action == "quote":
+                if request.form.keys() - {
+                    "draft_id",
+                    "rail",
+                    "canonical_payment_code",
+                    "timing",
+                    "settlement_date",
+                    "csrf_token",
+                }:
+                    raise drafts.DraftError("INVALID_FORM")
+                draft = drafts.for_review(conn, company, user, draft_id)
+                result["payment_id"] = draft["payment_id"]
+            elif not conn.execute(
                 """SELECT 1 FROM public.payment_drafts
                    WHERE company_id = %s AND draft_id = %s AND requester_user_id = %s FOR UPDATE""",
                 (company, draft_id, user),
@@ -157,7 +238,10 @@ def capture(
                     raise drafts.DraftError(upload.error)
                 raw, method = upload.code, "boleto"
             else:
-                raw = request.form.get("payment_code", "")
+                field = (
+                    "canonical_payment_code" if action == "quote" else "payment_code"
+                )
+                raw = request.form.get(field, "")
                 method = request.form.get("rail", "boleto")
             try:
                 code = boletos.canonical(raw, method)
@@ -194,6 +278,34 @@ def capture(
                     result["encoded_amount_centavos"] = str(amount) if amount else None
             elif action == "save":
                 result = drafts.save(conn, company, user, draft_id, code, request.form)
+            elif action == "quote":
+                if code != draft["payment_code"]:
+                    raise drafts.DraftError("DRAFT_CONFLICT")
+                flags = conn.execute(
+                    """SELECT g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
+                       FROM public.global_flags g CROSS JOIN public.companies c
+                       WHERE c.company_id = %s FOR SHARE OF g""",
+                    (company,),
+                ).fetchone()
+                now = current_app.config["QUOTE_CLOCK"]()
+                if now.utcoffset() is None:
+                    now = None
+                    raise drafts.DraftError("CALENDAR_UNAVAILABLE")
+                now = now.astimezone(calendar.SP)
+                requested, scheduled = _requested_date(now.date())
+                if scheduled and not (flags and flags[0]):
+                    raise drafts.DraftError("SCHEDULING_DISABLED")
+                try:
+                    effective, version = calendar.resolve(conn, requested, now)
+                except ValueError as exc:
+                    raise drafts.DraftError("CALENDAR_UNAVAILABLE") from exc
+                result = registry.quote(
+                    conn, company, draft, requested, effective, scheduled, now
+                )
+                # A registry refusal is evidence to commit, not a failed local transaction.
+                error = result.get("error")
+                if not error:
+                    _quote_event(conn, company, draft_id, result, now)
             elif action in ("cancel", "discard"):
                 result = drafts.cancel(
                     conn, company, user, draft_id, saved=action == "cancel"
@@ -205,7 +317,19 @@ def capture(
 
     if action != "load":
         boundary = _audit(
-            conn, company, user, draft_id, action, rail, result.get("payment_id"), error
+            conn,
+            company,
+            user,
+            draft_id,
+            action,
+            rail,
+            result.get("payment_id"),
+            error,
+            quote_id=result.get("quote_id"),
+            at=now,
+            requested=requested,
+            effective=effective,
+            version=version,
         )
         if action in ("cancel", "discard"):
             result.pop("payment_id", None)
@@ -237,8 +361,21 @@ def capture(
             "DRAFT_CONFLICT": 409,
             "BILL_CONFLICT": 409,
             "DUPLICATE_DRAFT": 409,
+            "SCHEDULING_DISABLED": 409,
+            "CALENDAR_UNAVAILABLE": 409,
+            "ALREADY_PAID_ELSEWHERE": 409,
+            "EXPIRED_OR_CANCELED_BOLETO": 409,
+            "INVALID_PAYEE_DATA": 409,
+            "AMOUNT_CHANGED": 409,
+            "QUOTE_OUT_OF_RANGE": 409,
+            "REGISTRY_TIMEOUT": 504,
+            "PROVIDER_INTERNAL_ERROR": 502,
         }.get(error, 400)
         return {"error": error, "message": _MESSAGES[error]}, status
+    if action == "quote":
+        for key, value in result.items():
+            if key.endswith("_centavos"):
+                result[key] = str(value)
     if result.get("bill"):
         # Do not round-trip centavos through JavaScript Number, even for large principals.
         result["bill"]["amount_centavos"] = str(result["bill"]["amount_centavos"])

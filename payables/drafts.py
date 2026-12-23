@@ -35,7 +35,8 @@ def start(conn: Connection, company: str, user: str) -> str:
 def _bill(cur: Cursor, company: str, code: str) -> dict | None:
     return cur.execute(
         """SELECT b.bill_id, coalesce(inv.payee_name, b.payee_name) AS payee_name,
-                  b.payee_document, b.amount_centavos, b.due_date
+                  b.payee_document, b.amount_centavos, b.due_date,
+                  b.fine_centavos, b.daily_interest_centavos
            FROM public.bills b
            LEFT JOIN public.installments i USING (company_id, installment_id)
            LEFT JOIN public.invoices inv USING (company_id, invoice_id)
@@ -76,7 +77,7 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
     identity = (company, bill["bill_id"])
     # Lock existing payments before checking for status changes or concurrent debits.
     cur.execute(
-        "SELECT FROM public.payments WHERE company_id = %s AND bill_id = %s FOR UPDATE",
+        "SELECT FROM public.payments WHERE company_id = %s AND bill_id = %s ORDER BY payment_id FOR UPDATE",
         identity,
     )
     if cur.execute(
@@ -98,7 +99,13 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
 
 
 def _owned(
-    cur: Cursor, company: str, user: str, draft_id: str, *, allow_canceled: bool = False
+    cur: Cursor,
+    company: str,
+    user: str,
+    draft_id: str,
+    *,
+    allow_canceled: bool = False,
+    review: bool = False,
 ) -> dict:
     if not draft_id or "\x00" in draft_id:
         raise DraftError("DRAFT_NOT_FOUND")
@@ -112,7 +119,8 @@ def _owned(
            FOR UPDATE""",
         identity,
     ).fetchone()
-    if not draft:
+    legacy = not draft
+    if legacy:
         # Dashboard fixtures can be installed before or after this migration.
         draft = cur.execute(
             """SELECT b.source, b.canonical_payment_code AS payment_code, p.payment_id,
@@ -131,7 +139,8 @@ def _owned(
     ):
         raise DraftError("DRAFT_CLOSED")
     if draft["payment_id"] is not None:
-        bill = _bill(cur, company, draft["payment_code"])
+        read_bill = _available_bill if review else _bill
+        bill = read_bill(cur, company, draft["payment_code"])
         if (
             not bill
             or not cur.execute(
@@ -144,7 +153,28 @@ def _owned(
         ):
             raise DraftError("DRAFT_CLOSED")
         draft["bill"] = bill
+        if legacy and review:
+            # Give the review audit a tenant-bound draft reference for pre-capture payments.
+            cur.execute(
+                """INSERT INTO public.payment_drafts (company_id, requester_user_id, draft_id,
+                          payment_id, source, canonical_payment_code)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (
+                    *identity,
+                    draft["payment_id"],
+                    draft["source"],
+                    draft["payment_code"],
+                ),
+            )
     return draft
+
+
+def for_review(conn: Connection, company: str, user: str, draft_id: str) -> dict:
+    with conn.cursor(row_factory=dict_row) as cur:
+        draft = _owned(cur, company, user, draft_id, review=True)
+        if not draft["payment_id"]:
+            raise DraftError("DRAFT_NOT_SAVED")
+        return draft
 
 
 def _public_bill(bill: dict) -> dict:

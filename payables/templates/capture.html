@@ -1,4 +1,5 @@
 <dialog id="payment-editor" aria-labelledby="editor-title">
+  <form id="review-form" method="post" autocomplete="off"></form>
   <form id="capture-form" method="post" autocomplete="off">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="editor-bar">
@@ -21,33 +22,64 @@
       </div>
       <fieldset id="capture-fields">
         <legend class="sr-only">Payment information</legend>
-        <h3>Payment information</h3>
-        <label>Payment method
-          <select name="rail"><option value="boleto">Boleto de cobrança</option></select>
-        </label>
-        <div>
-          <label for="payment-code">Identifier</label>
-          <div class="identifier">
-            <textarea rows="2" id="payment-code" name="payment_code" placeholder="Enter the 47-digit boleto code" maxlength="100" required spellcheck="false" inputmode="numeric" aria-describedby="capture-status"></textarea>
-            <button type="button" class="control" id="check-code">Check code</button>
+        <div id="bill-details">
+          <h3>Payment information</h3>
+          <label>Payment method
+            <select name="rail"><option value="boleto">Boleto de cobrança</option></select>
+          </label>
+          <div>
+            <label for="payment-code">Identifier</label>
+            <div class="identifier">
+              <textarea rows="2" id="payment-code" name="payment_code" placeholder="Enter the 47-digit boleto code" maxlength="100" required spellcheck="false" inputmode="numeric" aria-describedby="capture-status"></textarea>
+              <button type="button" class="control" id="check-code">Check code</button>
+            </div>
+            <p id="capture-status" role="status"></p>
           </div>
-          <p id="capture-status" role="status"></p>
+          <fieldset id="bill-fields" disabled>
+            <legend>Payment details</legend>
+            <label>Payee name<input name="payee_name" required maxlength="160"></label>
+            <label>CNPJ or CPF<input name="payee_document" required maxlength="18" autocapitalize="characters" spellcheck="false"></label>
+            <label>Amount (R$)<input name="amount" required placeholder="0,00" maxlength="20" inputmode="decimal" pattern="[0-9]{1,17}([.,][0-9]{1,2})?"></label>
+            <label>Due date<input name="due_date" type="date" required max="9999-12-31"></label>
+          </fieldset>
+          <label>Expense details <textarea name="expense_details" maxlength="500" rows="3" placeholder="What is this payment for? (optional)"></textarea></label>
         </div>
-        <fieldset id="bill-fields" disabled>
-          <legend>Payment details</legend>
-          <label>Payee name<input name="payee_name" required maxlength="160"></label>
-          <label>CNPJ or CPF<input name="payee_document" required maxlength="18" autocapitalize="characters" spellcheck="false"></label>
-          <label>Amount (R$)<input name="amount" required placeholder="0,00" maxlength="20" inputmode="decimal" pattern="[0-9]{1,17}([.,][0-9]{1,2})?"></label>
-          <label>Due date<input name="due_date" type="date" required max="9999-12-31"></label>
-        </fieldset>
-        <label>Expense details <textarea name="expense_details" maxlength="500" rows="3" placeholder="What is this payment for? (optional)"></textarea></label>
+        <label>Payment Date
+          <select id="timing" name="timing" form="review-form">
+            <option value="now">Pay Now</option>
+            {% if schedule_enabled %}<option value="schedule">Schedule Date</option>{% endif %}
+          </select>
+        </label>
+        {% if schedule_enabled %}
+        <label id="schedule-field" hidden>Requested date (São Paulo)
+          <input form="review-form" id="settlement-date" type="date" name="settlement_date" min="{{ earliest_schedule }}" max="9999-12-31" required disabled>
+        </label>
+        {% endif %}
+        <p class="preview-note"><strong>Preview only.</strong> Review does not transfer money or schedule a payment.</p>
+        <section id="quote" tabindex="-1" aria-labelledby="quote-heading" hidden>
+          <div class="quote-heading">
+            <h3 id="quote-heading">Payment preview</h3>
+            <button type="button" id="show-bill" class="control">Back to details</button>
+          </div>
+          <p id="quote-rollover" hidden></p>
+          <dl>
+            <dt>Payee</dt><dd id="quote-payee"></dd>
+            <dt>Due date</dt><dd id="quote-due"></dd>
+            <dt>Effective date</dt><dd id="quote-date"></dd>
+            <dt>Principal</dt><dd id="quote-principal"></dd>
+            <dt>One-time fine</dt><dd id="quote-fine"></dd>
+            <dt>Accrued interest</dt><dd id="quote-interest"></dd>
+          </dl>
+          <p id="quote-rate"></p>
+        </section>
       </fieldset>
     </div>
     <p id="capture-error" role="alert" hidden></p>
     <div class="editor-bar editor-actions">
-      <div>Principal <strong id="draft-total">—</strong></div>
+      <div role="status"><span id="total-label">Principal</span> <strong id="draft-total">—</strong></div>
       <button id="cancel-draft" class="control" type="button">Cancel</button>
-      <button id="save-draft" class="primary" type="submit" disabled>Save Draft</button>
+      <button id="save-draft" class="control" type="submit" disabled>Save Draft</button>
+      <button id="review-draft" form="review-form" class="primary" type="submit" disabled>Save &amp; review</button>
     </div>
   </form>
 </dialog>

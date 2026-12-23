@@ -85,7 +85,38 @@ recorded `file_size_bytes` as a minimum, not an exact file size.
 | JPG | Baseline JPEG with one `COM` segment containing `payment_code=…` before the scan |
 
 Replace `…` with the code. Pix, utility bills and malformed identifiers
-cannot be saved. Saving does not request a quote, schedule or send money.
+cannot be saved. **Save Draft** alone does not request a quote.
+
+## Review a boleto
+
+Choose **Save & review** on a new boleto, or open your saved draft and
+choose **Review**. This saves the draft before requesting the quote, so
+you can retry if the registry refuses or times out. **Pay Now** previews
+the next eligible settlement. It does not schedule, authorize or send
+money. No funds are reserved. Every review fetches a new quote.
+
+**Schedule Date** appears only when both the global and company
+`ap_scheduled_payments_enabled` flags are on. Choose a future São Paulo
+date. The provider calendar covers 21 December 2026 through 4 January
+2027. A missing date blocks review. On a business day, the cutoff is
+inclusive. After it or on a closed day the quote uses the next business
+day. Interest counts calendar days, including weekends. The sample XML
+settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three
+days of R$ 0,03 interest: **R$ 102,10**.
+
+For failure testing on a disposable database, set a per-bill response
+and review the sample draft again:
+
+```sql
+INSERT INTO mock_quote_failures VALUES ('clara-demo', 'bill-1', 'REGISTRY_TIMEOUT');
+-- Remove the fault to retry normally.
+DELETE FROM mock_quote_failures WHERE company_id = 'clara-demo' AND bill_id = 'bill-1';
+```
+
+Other responses are `PROVIDER_INTERNAL_ERROR`, `EXPIRED_OR_CANCELED_BOLETO`,
+`INVALID_PAYEE_DATA`, `AMOUNT_CHANGED` and `ALREADY_PAID_ELSEWHERE`.
+The last records a permanent external settlement, not a Clara payment.
+Removing that fault does not make the boleto payable again.
 
 ## Optional dashboard sample
 
