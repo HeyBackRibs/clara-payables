@@ -237,10 +237,17 @@ RECONCILE = """
 
 
 def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> None:
+    db.execute("""
+        INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
+            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document)
+        VALUES ('a', 'second', 'boleto', 'typed', repeat('2', 47), repeat('2', 47),
+            '2026-06-01', 100, 0, 0, '00000000000000')
+    """)
     db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "first", None))
     replacement = ("a", "q", "batch", "alice", "other", "PROCESSING", "second", "p")
     for state in ("RESERVED_UNSENT", "DISPATCHING", "DISPATCH_SENT_UNKNOWN"):
         db.execute("UPDATE payments SET dispatch_state = %s", (state,))
+        rejects(db, errors.CheckViolation, "UPDATE payments SET bill_id = 'second'")
         for status in ("FAILED", "CANCELED", "REJECTED", "PAID", "RETRY_SCHEDULED"):
             rejects(
                 db, errors.CheckViolation, "UPDATE payments SET status = %s", status
@@ -271,30 +278,26 @@ def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> 
     """)
     rejects(db, errors.CheckViolation, fail)
     rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
-    db.execute(PAYMENT, ("a", "old", None, "alice", "old-key", "FAILED", "old", None))
+    db.execute(PAYMENT, ("b", "b", None, "bob", "b-key", "PROCESSING", "b-first", None))
+    db.execute("""
+        UPDATE payments SET dispatch_state = 'DISPATCHING' WHERE payment_id = 'b';
+        INSERT INTO adapter_acceptance VALUES ('b-key', 'b', 'ACCEPTED', now(), now(), '{}');
+    """)
     failure = ("DEFINITIVE_FAILED", "FAILED", "INVALID_PAYEE_DATA", None)
-    db.execute(RECONCILE, ("unrelated", 100, 97, *failure, "old"))
+    db.execute(RECONCILE, ("unrelated", 100, 97, *failure, "b"))
     rejects(db, errors.CheckViolation, fail)
     rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
-    with db.transaction(force_rollback=True):
-        db.execute(
-            RECONCILE,
-            (
-                "ambiguous",
-                100,
-                97,
-                "DEFINITIVE_FAILED",
-                "PROCESSING",
-                "INVALID_PAYEE_DATA",
-                None,
-                "p",
-            ),
-        )
-        rejects(db, errors.CheckViolation, fail)
-    for quote, principal in ((101, 97), (100, 98)):
-        with db.transaction(force_rollback=True):
-            db.execute(RECONCILE, ("wrong-amount", quote, principal, *failure, "p"))
-            rejects(db, errors.CheckViolation, fail)
+    for outcome, code in (
+        ("PROCESSING", "INVALID_PAYEE_DATA"),
+        ("FAILED", None),
+        ("FENCED_UNSENT", "DISPATCH_FENCED_UNSENT"),
+    ):
+        invalid = ("DEFINITIVE_FAILED", outcome, code, None, "p")
+        rejects(db, errors.CheckViolation, RECONCILE, "invalid", 100, 97, *invalid)
+    for quote, principal in ((101, 97), (100, 98), (101, 98)):
+        wrong = ("wrong-amount", quote, principal, *failure, "p")
+        rejects(db, errors.CheckViolation, RECONCILE, *wrong)
+    rejects(db, errors.CheckViolation, fail)
     db.execute(RECONCILE, ("original", 100, 97, *failure, "p"))
     rejects(
         db,
@@ -320,6 +323,7 @@ def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> 
     db.execute(fail)
     db.execute(PAYMENT, replacement)
     db.execute("""
+        INSERT INTO ledger_entries VALUES ('hold', 'a', 'q', 'HOLD', 100, 0, now());
         UPDATE payments SET dispatch_state = 'DISPATCHING' WHERE payment_id = 'q';
         INSERT INTO adapter_acceptance VALUES ('other', 'a', 'ACCEPTED', now(), now(), '{}');
     """)
@@ -328,22 +332,54 @@ def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> 
         ("paid", 100, 97, "CONFIRMED_PAID", "PAID", None, "2026-06-01 08:00-03", "q"),
     )
     db.execute("""
+        INSERT INTO ledger_entries VALUES ('debit', 'a', 'q', 'DEBIT', 100, 0, now());
         UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID', settled_at_sp = '2026-06-01 08:00-03'
         WHERE payment_id = 'q';
     """)
-    rejects(
-        db,
-        errors.UniqueViolation,
-        PAYMENT,
-        "a",
-        "r",
-        None,
-        "alice",
-        "third",
-        "PROCESSING",
-        "third",
-        None,
-    )
+    for change in (
+        "status = 'FAILED', settled_at_sp = NULL, rejection_code = 'INVALID_PAYEE_DATA'",
+        "amount_centavos = 101",
+        "settled_at_sp = '2026-06-01 08:01-03'",
+        "status = 'REVERSED'",
+    ):
+        rejects(
+            db,
+            errors.CheckViolation,
+            f"UPDATE payments SET {change} WHERE payment_id = 'q'",
+        )
+    third = ("a", "r", None, "alice", "third", "PROCESSING", "third", None)
+    rejects(db, errors.UniqueViolation, PAYMENT, *third)
+    db.execute("""
+        INSERT INTO ledger_entries VALUES ('reverse', 'a', 'q', 'REVERSAL', 100, 100, now())
+    """)
+    assert db.execute("""
+        UPDATE payments SET status = 'REVERSED' WHERE payment_id = 'q'
+        RETURNING status, settled_at_sp = '2026-06-01 08:00-03'
+    """).fetchone() == ("REVERSED", True)
+    rejects(db, errors.CheckViolation, "DELETE FROM payments WHERE payment_id = 'q'")
+    rejects(db, errors.UniqueViolation, PAYMENT, *third)
+
+
+@pytest.mark.parametrize("state", ["DISPATCHING", "DISPATCH_SENT_UNKNOWN"])
+def test_amount_changed_records_new_quote_without_reauthorizing(
+    db: Connection, state: str
+) -> None:
+    db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "first", None))
+    drift = ("DEFINITIVE_FAILED", "FAILED", "AMOUNT_CHANGED", None, "p")
+    db.execute("UPDATE payments SET dispatch_state = %s", (state,))
+    rejects(db, errors.CheckViolation, RECONCILE, "no-decision", 101, 98, *drift)
+    db.execute("""
+        INSERT INTO adapter_acceptance VALUES ('key', 'a', 'ACCEPTED', now(), now(), '{}')
+    """)
+    rejects(db, errors.CheckViolation, RECONCILE, "wrong-sum", 101, 97, *drift)
+    paid = ("CONFIRMED_PAID", "PAID", None, "2026-06-01 08:00-03", "p")
+    rejects(db, errors.CheckViolation, RECONCILE, "wrong-paid", 101, 98, *paid)
+    db.execute(RECONCILE, ("changed", 101, 98, *drift))
+    assert db.execute("""
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'FAILED',
+            rejection_code = 'AMOUNT_CHANGED' WHERE payment_id = 'p'
+        RETURNING status, rejection_code, amount_centavos
+    """).fetchone() == ("FAILED", "AMOUNT_CHANGED", 100)
 
 
 @pytest.mark.parametrize("state", ["DISPATCHING", "DISPATCH_SENT_UNKNOWN"])

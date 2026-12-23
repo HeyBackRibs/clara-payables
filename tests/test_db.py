@@ -181,12 +181,9 @@ def test_recover_legacy_role_workspace(_cluster: psycopg.Connection) -> None:
             migrate(db)
             seed(db)
             db.commit()
-            expected = [
-                *legacy,
-                "004_payment_integrity.sql",
-                "005_dispatch_evidence.sql",
+            assert db.execute(versions).fetchall() == [
+                (path.name,) for path in sorted((root / "sql").glob("*.sql"))
             ]
-            assert db.execute(versions).fetchall() == [(name,) for name in expected]
             assert db.execute(
                 "SELECT tablename FROM pg_tables WHERE schemaname = current_user"
             ).fetchall() == [("unrelated",)]
