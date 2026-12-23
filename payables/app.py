@@ -5,6 +5,7 @@ from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .db import connect
+from .seed import DEMO_PASSWORD, DEMO_USERS
 
 _COMPANY = "clara-demo"
 _ROLES = ("operator", "approver", "admin")
@@ -48,7 +49,12 @@ def create_app(dsn: str | None = None) -> Flask:
 
         if request.endpoint == "static" or "company_id" not in session:
             return
-        if session["company_id"] != _COMPANY or session.get("role") not in _ROLES:
+        if (
+            session["company_id"] != _COMPANY
+            or session.get("role") not in _ROLES
+            or "user_id" not in session
+            or "email" not in session
+        ):
             session.clear()
             return
         with connect(dsn) as conn:
@@ -60,12 +66,13 @@ def create_app(dsn: str | None = None) -> Flask:
                            WHERE b.company_id = c.company_id AND NOT b.is_historical_import
                        ) END
                 FROM public.users u JOIN public.companies c USING (company_id)
-                WHERE u.company_id = %s AND u.user_id = %s AND u.role = u.user_id
+                WHERE u.company_id = %s AND u.user_id = %s AND u.role = %s
                   AND u.email = %s AND u.active
                 """,
                 (
                     request.endpoint == "workspace",
                     _COMPANY,
+                    session["user_id"],
                     session["role"],
                     session["email"],
                 ),
@@ -84,9 +91,8 @@ def create_app(dsn: str | None = None) -> Flask:
             with connect(dsn) as conn:
                 row = conn.execute(
                     """
-                    SELECT password_hash FROM public.users
-                    WHERE company_id = %s AND email = %s AND role = %s
-                      AND user_id = role AND active
+                    SELECT password_hash, user_id, email, role FROM public.users
+                    WHERE company_id = %s AND email = %s AND role = %s AND active
                     """,
                     (_COMPANY, email, role),
                 ).fetchone()
@@ -94,12 +100,24 @@ def create_app(dsn: str | None = None) -> Flask:
                 row[0] if row else _DUMMY_HASH, request.form.get("password", "")
             )
             if valid and row and role in _ROLES:
+                _, user_id, account_email, account_role = row
                 session.clear()
-                session.update(company_id=_COMPANY, email=email, role=role)
+                session.update(
+                    company_id=_COMPANY,
+                    user_id=user_id,
+                    email=account_email,
+                    role=account_role,
+                )
                 return redirect("/", code=303)
             error = "Invalid email, password or role."
         return render_template(
-            "login.html", csrf_token=_csrf_token(), error=error, email=email, role=role
+            "login.html",
+            csrf_token=_csrf_token(),
+            error=error,
+            email=email,
+            role=role,
+            demo_users=DEMO_USERS,
+            demo_password=DEMO_PASSWORD,
         ), 401 if error else 200
 
     @app.get("/")

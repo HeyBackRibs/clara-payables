@@ -23,7 +23,7 @@ def test_seed_preserves_workspace_and_revoked_access(db: Connection) -> None:
             "clara-demo",
             "Atlas Comércio",
             "one_approver",
-            "approver",
+            "demo-002",
             20000,
             False,
             False,
@@ -33,13 +33,25 @@ def test_seed_preserves_workspace_and_revoked_access(db: Connection) -> None:
     users = db.execute(
         "SELECT user_id, email, role, password_hash, active FROM users ORDER BY role"
     ).fetchall()
-    assert [row[2] for row in users] == ["admin", "approver", "operator"]
-    for user_id, email, role, password_hash, active in users:
-        assert (user_id, email, active) == (role, f"{role}@clara.test", True)
+    assert [row[:3] for row in users] == [
+        ("demo-003", "admin@clara.test", "admin"),
+        ("demo-002", "approver@clara.test", "approver"),
+        ("demo-001", "operator@clara.test", "operator"),
+    ]
+    assert len({row[3] for row in users}) == 3
+    for *_, password_hash, active in users:
+        assert active
         assert check_password_hash(password_hash, "clara-demo")
+    assert db.execute(
+        """
+        SELECT u.role FROM companies c JOIN users u
+          ON u.company_id = c.company_id AND u.user_id = c.approver_user_id
+        WHERE u.active
+        """
+    ).fetchall() == [("approver",)]
 
-    db.execute("UPDATE users SET active = false WHERE user_id = 'operator'")
-    db.execute("DELETE FROM users WHERE user_id = 'admin'")
+    db.execute("UPDATE users SET active = false WHERE user_id = 'demo-001'")
+    db.execute("DELETE FROM users WHERE user_id = 'demo-003'")
     db.execute("UPDATE companies SET daily_limit_centavos = 19999")
     seed(db)
     assert db.execute("SELECT daily_limit_centavos FROM companies").fetchall() == [
@@ -48,8 +60,8 @@ def test_seed_preserves_workspace_and_revoked_access(db: Connection) -> None:
     assert db.execute(
         "SELECT user_id, password_hash, active FROM users ORDER BY role"
     ).fetchall() == [
-        ("approver", users[1][3], True),
-        ("operator", users[2][3], False),
+        ("demo-002", users[1][3], True),
+        ("demo-001", users[2][3], False),
     ]
     assert db.execute(
         """

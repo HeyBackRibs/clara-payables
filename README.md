@@ -18,8 +18,9 @@ uv run python -m payables init
 uv run python -m payables serve --port 8000
 ```
 
-Open [Login](http://127.0.0.1:8000/login). Select the role matching the email
-and use the local demo password `clara-demo` for any of these Atlas Comércio accounts:
+Open [Login](http://127.0.0.1:8000/login) and select an Atlas Comércio role
+to fill in the email and local demo password (`clara-demo`). You can edit both
+fields before submitting the form to sign in.
 
 | Role | Email |
 | --- | --- |
@@ -34,6 +35,10 @@ After `init`, run `uv run python -m payables import-history DIRECTORY` with
 `companies.csv`, `invoices.csv`, `installments.csv`, `bills.csv`, `payments.csv`,
 `provider_calendar.csv` and `requests.csv`. See [the column contract](payables/history.py)
 for headers. Use integer BRL centavos for money fields (`100` means R$ 1,00).
+
+Include all parent records in the same seven-file import. Exact matches to stored
+records count as accepted. Missing, rejected or conflicting parents put their
+descendants in quarantine without changing previously stored data.
 
 The importer keeps read-only snapshots separate from the workspace, quarantines
 invalid rows such as unknown enum values, and reports row counts and centavos

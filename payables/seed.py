@@ -6,13 +6,19 @@ from psycopg import Connection
 from werkzeug.security import generate_password_hash
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+DEMO_USERS: dict[str, tuple[str, str]] = {
+    "operator": ("demo-001", "operator@clara.test"),
+    "approver": ("demo-002", "approver@clara.test"),
+    "admin": ("demo-003", "admin@clara.test"),
+}
+DEMO_PASSWORD = "clara-demo"
 
 
 @cache
-def _demo_users() -> tuple[tuple[str, str], ...]:
+def _demo_users() -> tuple[tuple[str, str, str, str], ...]:
     return tuple(
-        (role, generate_password_hash("clara-demo"))
-        for role in ("operator", "approver", "admin")
+        (user_id, email, role, generate_password_hash(DEMO_PASSWORD))
+        for role, (user_id, email) in DEMO_USERS.items()
     )
 
 
@@ -24,20 +30,21 @@ def seed(conn: Connection) -> None:
                                approval_rule, approver_user_id, pays_by_file_other_bank,
                                daily_limit_centavos, balance_centavos)
         VALUES ('clara-demo', 'Atlas Comércio', '00000000000001', 'retail', 'small', 3,
-                'one_approver', 'approver', false, 20000, 20000)
+                'one_approver', %s, false, 20000, 20000)
         ON CONFLICT (company_id) DO NOTHING RETURNING balance_centavos
-        """
+        """,
+        (DEMO_USERS["approver"][0],),
     ).fetchone()
     if company is None:
         return
 
-    for role, password_hash in _demo_users():
+    for user in _demo_users():
         conn.execute(
             """
             INSERT INTO users (company_id, user_id, email, role, password_hash)
             VALUES ('clara-demo', %s, %s, %s, %s)
             """,
-            (role, f"{role}@clara.test", role, password_hash),
+            user,
         )
 
     conn.execute(

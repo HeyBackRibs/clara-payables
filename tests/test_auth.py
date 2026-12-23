@@ -82,26 +82,73 @@ def test_rejects_invalid_credentials_and_csrf(client: FlaskClient) -> None:
 
 
 @pytest.mark.parametrize(
-    ("active", "role", "email"),
-    [
-        (False, "operator", "operator@clara.test"),
-        (True, "admin", "operator@clara.test"),
-        (True, "operator", "new@clara.test"),
-    ],
+    ("active", "email"),
+    [(False, "operator@clara.test"), (True, "new@clara.test")],
 )
 def test_revalidates_membership(
-    client: FlaskClient, db: Connection, active: bool, role: str, email: str
+    client: FlaskClient, db: Connection, active: bool, email: str
 ) -> None:
     form = _credentials(client)
     assert client.post("/login", data=form).status_code == 303
     db.execute(
-        """UPDATE users SET active = %s, role = %s, email = %s
-           WHERE company_id = 'clara-demo' AND user_id = 'operator'""",
-        (active, role, email),
+        """UPDATE users SET active = %s, email = %s
+           WHERE company_id = 'clara-demo' AND email = 'operator@clara.test'""",
+        (active, email),
     )
     db.commit()
     _assert_signed_out(client)
     assert client.post("/login", data=_credentials(client)).status_code == 401
+
+
+def test_session_tracks_individual_operator(
+    client: FlaskClient, db: Connection
+) -> None:
+    db.execute(
+        """INSERT INTO users (company_id, user_id, email, role, password_hash)
+           SELECT company_id, 'person-42', 'second@clara.test', role, password_hash
+           FROM users WHERE company_id = 'clara-demo' AND email = 'operator@clara.test'"""
+    )
+    db.commit()
+    form = _credentials(client) | {"email": "second@clara.test", "user_id": "admin"}
+    assert client.post("/login", data=form | {"role": "admin"}).status_code == 401
+    _assert_signed_out(client)
+    assert client.post("/login", data=form).status_code == 303
+    with client.session_transaction() as session:
+        assert (session["user_id"], session["role"]) == ("person-42", "operator")
+    assert "second@clara.test" in client.get("/").text
+
+    db.execute(
+        """UPDATE users SET user_id = 'person-43'
+           WHERE company_id = 'clara-demo' AND email = 'second@clara.test'"""
+    )
+    db.commit()
+    _assert_signed_out(client)
+
+
+def test_role_change_requires_new_login(client: FlaskClient, db: Connection) -> None:
+    form = _credentials(client)
+    assert client.post("/login", data=form).status_code == 303
+    with client.session_transaction() as session:
+        user_id = session["user_id"]
+    db.execute(
+        """UPDATE users SET role = 'admin'
+           WHERE company_id = 'clara-demo' AND email = 'operator@clara.test'"""
+    )
+    db.commit()
+    _assert_signed_out(client)
+    form = _credentials(client)
+    assert client.post("/login", data=form).status_code == 401
+    assert client.post("/login", data=form | {"role": "admin"}).status_code == 303
+    assert client.get("/").status_code == 200
+    with client.session_transaction() as session:
+        assert (session["user_id"], session["role"]) == (user_id, "admin")
+
+
+def test_session_without_user_id_requires_login(client: FlaskClient) -> None:
+    assert client.post("/login", data=_credentials(client)).status_code == 303
+    with client.session_transaction() as session:
+        del session["user_id"]
+    _assert_signed_out(client)
 
 
 def test_tenant_boundaries(client: FlaskClient, db: Connection) -> None:
@@ -120,7 +167,7 @@ def test_tenant_boundaries(client: FlaskClient, db: Connection) -> None:
     db.execute(
         """INSERT INTO users (company_id, user_id, email, role, password_hash)
            SELECT 'foreign', user_id, 'foreign@clara.test', role, password_hash
-           FROM users WHERE company_id = 'clara-demo' AND user_id = 'operator'"""
+           FROM users WHERE company_id = 'clara-demo' AND email = 'operator@clara.test'"""
     )
     db.execute(
         """INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
