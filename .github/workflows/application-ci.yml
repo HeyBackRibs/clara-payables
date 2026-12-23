@@ -1,0 +1,53 @@
+name: Application CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Application checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.2'
+          enable-cache: false
+      - run: uv sync --locked --python 3.12
+      - name: Expose PostgreSQL 16 tools
+        run: |
+          pg_bin=/usr/lib/postgresql/16/bin
+          for tool in postgres psql pg_ctl initdb; do
+            "$pg_bin/$tool" --version
+          done
+          echo "$pg_bin" >> "$GITHUB_PATH"
+      - name: Check Python and JavaScript
+        run: |
+          .venv/bin/ruff check payables tests
+          .venv/bin/ruff format --check payables tests
+          for file in payables/static/*.js; do
+            node --check "$file"
+          done
+      - name: Verify invariants and run tests
+        env:
+          TZ: America/Sao_Paulo
+          PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
+        run: |
+          ./scripts/verify.sh --full
+          if [[ ! -s "$RUNNER_TEMP/pytest.xml" ]]; then
+            echo "::error::Verification finished without a pytest report."
+            exit 1
+          fi

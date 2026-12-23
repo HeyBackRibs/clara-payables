@@ -95,9 +95,23 @@ payments. Never commit real credentials or pilot data.
 
 ## Checks
 
-Put the PostgreSQL 16 `postgres` binary on `PATH` for the tests.
+The **Application checks** job runs on GitHub-hosted Linux for every pull request
+to `main` and every push to `main`. To run the same checks locally, put
+Node.js and the PostgreSQL 16 server and client binaries on `PATH`, then run:
 
 ```sh
-uv run pytest -q
-./scripts/verify.sh --changed
+uv sync --locked --python 3.12
+.venv/bin/ruff check payables tests
+.venv/bin/ruff format --check payables tests
+(for file in payables/static/*.js; do node --check "$file" || exit 1; done)
+TZ=America/Sao_Paulo ./scripts/verify.sh --full
 ```
+
+`--full` scans all tracked application code for financial invariants and
+runs pytest. The tests create a temporary PostgreSQL cluster with a private
+Unix socket. No running database, `DATABASE_URL` or credentials are needed.
+Use `--changed` during development to limit the invariant scan to local changes.
+
+Before merging, check **Application checks**, **HeadGate tests** and
+`headgate/gate` separately. Passing application tests does not authorize
+payment execution or replace [Stage 0 qualification](artifacts/current-mvp/launch-plan.md).
