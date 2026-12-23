@@ -11,53 +11,42 @@ while (($#)); do
   shift
 done
 
-# 1) Fast deterministic static invariants check (< 0.5s)
+# A failed Git command must not look like an empty change set.
+manifest="$(mktemp "${TMPDIR:-/tmp}/clara-files.XXXXXX")"
+trap 'rm -f "$manifest"' EXIT
 check_invariants() {
-  local targets=()
-  if [[ "$mode" == "--changed" ]] && git rev-parse --verify HEAD >/dev/null 2>&1; then
-    while IFS= read -r -d '' f; do
-      [[ -f "$f" ]] && targets+=("$f")
-    done < <(
-      git diff --no-renames --name-only -z HEAD --
-      git ls-files -z --others --exclude-standard
-    )
+  if [[ "$mode" == "--changed" ]]; then
+    git diff --no-renames --name-only --diff-filter=d -z HEAD -- >"$manifest"
+    git ls-files -z --others --exclude-standard >>"$manifest"
   else
-    while IFS= read -r -d '' f; do
-      targets+=("$f")
-    done < <(git ls-files -z)
+    git ls-files -z >"$manifest"
   fi
 
-  local code_files=()
-  for f in "${targets[@]:-}"; do
-    [[ -z "$f" ]] && continue
+  local code_files=() f
+  while IFS= read -r -d '' f; do
     case "$f" in
       .omp/*|.dexter/*|scripts/*|docs/*|.omp-sessions/*|data/*|artifacts/*|*/node_modules/*|*/.venv/*|*/dist/*|*/build/*) continue ;;
       *.ts|*.tsx|*.js|*.jsx|*.py) code_files+=("$f") ;;
     esac
-  done
+  done <"$manifest"
+  ((${#code_files[@]})) || return 0
 
-  if ((${#code_files[@]} == 0)); then
-    return 0
+  local inv_regex='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|\b(datetime\.(now|today|utcnow)|date\.today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
+  if grep -nHE "$inv_regex" -- "${code_files[@]}" >&2; then
+    echo "FAIL financial invariants" >&2
+    return 1
+  else
+    # Only 1 means no matches; unreadable inputs are errors.
+    [[ $? == 1 ]]
   fi
-
-  local inv_regex='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|datetime\.(now|today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
-  local tmp_out
-  tmp_out="$(mktemp "${TMPDIR:-/tmp}/clara-inv.XXXXXX")"
-  local failed=0
-  for f in "${code_files[@]}"; do
-    if grep -nE "$inv_regex" "$f" >"$tmp_out" 2>/dev/null; then
-      echo "FAIL invariants in $f:" >&2
-      cat "$tmp_out" >&2
-      failed=1
-    fi
-  done
-  rm -f "$tmp_out"
-  return "$failed"
 }
 
 check_invariants
+.venv/bin/ruff check payables tests
+.venv/bin/ruff format --check payables tests
+for file in payables/static/*.js; do node --check "$file"; done
 
-# 2) Auto-detect and run fast project checks once code exists (root + standard subdirs)
+export TZ=UTC CI=true
 ran=0
 
 run_js_checks() {
@@ -94,6 +83,17 @@ run_py_checks() {
   fi
 }
 
+# Only the application can satisfy this check, not an unrelated subproject.
+if [[ "$mode" == "--changed" ]]; then
+  PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} -m preflight" run_py_checks .
+else
+  run_py_checks .
+fi
+if ((ran == 0)); then
+  echo "FAIL: application tests unavailable; run uv sync --locked --python 3.12" >&2
+  exit 1
+fi
+
 candidate_dirs=(".")
 for sub in backend frontend web api app server client apps/* packages/*; do
   [[ -d "$sub" ]] && candidate_dirs+=("$sub")
@@ -101,11 +101,8 @@ done
 
 for d in "${candidate_dirs[@]}"; do
   run_js_checks "$d"
-  run_py_checks "$d"
+  if [[ "$d" != "." ]]; then run_py_checks "$d"; fi
 done
 
-if ((ran == 0)); then
-  echo "PASS (invariants ok; no test suite configured yet)"
-else
-  echo "PASS ($mode)"
 fi
+echo "PASS ($mode)"

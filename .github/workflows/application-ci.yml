@@ -34,17 +34,8 @@ jobs:
             "$pg_bin/$tool" --version
           done
           echo "$pg_bin" >> "$GITHUB_PATH"
-      - name: Check Python and JavaScript
-        run: |
-          .venv/bin/ruff check payables tests
-          .venv/bin/ruff format --check payables tests
-          for file in payables/static/*.js; do
-            node --check "$file"
-          done
-      - name: Verify invariants and run tests
+      - name: Check Python, JavaScript, financial invariants and all application tests
         env:
-          # Catch business logic that assumes the host uses America/Sao_Paulo.
-          TZ: UTC
           PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
         run: |
           ./scripts/verify.sh --full
@@ -56,6 +47,10 @@ jobs:
               report = ET.parse(sys.argv[1])
           except (OSError, ET.ParseError) as exc:
               sys.exit(f"::error::Cannot read pytest report: {exc}")
-          if not any(case.find("skipped") is None for case in report.iter("testcase")):
-              sys.exit("::error::Pytest report contains no non-skipped tests.")
+          cases = list(report.iter("testcase"))
+          if not cases:
+              sys.exit("::error::Pytest report contains no tests.")
+          for case in cases:
+              if case.find("skipped") is not None:
+                  sys.exit(f"::error::Required application test skipped: {case.get('classname')}.{case.get('name')}")
           PY
