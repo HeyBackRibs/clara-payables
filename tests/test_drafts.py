@@ -357,9 +357,12 @@ def test_bill_availability_is_rechecked_at_save(
             (status, status == "PAID"),
         )
         if state in ("DEBIT", "REVERSED"):
+            # Debits posted before migration 016 can lack a hold and still block reuse.
             db.execute("""
+                ALTER TABLE ledger_entries DISABLE TRIGGER require_hold_evidence;
                 INSERT INTO ledger_entries
-                VALUES ('d', 'clara-demo', 'p', 'DEBIT', 10001, 9999, now())
+                VALUES ('d', 'clara-demo', 'p', 'DEBIT', 10001, 9999, now());
+                ALTER TABLE ledger_entries ENABLE TRIGGER require_hold_evidence;
             """)
         if state == "REVERSED":
             db.execute("""
