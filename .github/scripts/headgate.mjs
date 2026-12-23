@@ -49,9 +49,15 @@ function status(state, description) {
 }
 function label(risk) {
   const labels = source.labels.map(l => l.name);
-  if (!labels.includes(`risk:${risk}`)) api(`issues/${number}/labels`, '-f', `labels[]=risk:${risk}`, '--silent');
+  const endpoint = `repos/${repo}/issues/${number}/labels`;
+  const auth = { ...process.env, GH_TOKEN: app };
+  if (!labels.includes(`risk:${risk}`)) {
+    exec('gh', ['api', endpoint, '--input', '-', '--silent'], {
+      env: auth, input: JSON.stringify({ labels: [`risk:${risk}`] }),
+    });
+  }
   for (const old of labels.filter(l => /^risk:R[0-3]$/.test(l) && l !== `risk:${risk}`)) {
-    api(`issues/${number}/labels/${encodeURIComponent(old)}`, '-X', 'DELETE', '--silent');
+    exec('gh', ['api', `${endpoint}/${encodeURIComponent(old)}`, '-X', 'DELETE', '--silent'], { env: auth });
   }
 }
 

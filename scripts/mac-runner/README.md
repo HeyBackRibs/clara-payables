@@ -14,7 +14,7 @@ gh api repos/HeyBackRibs/clara-payables/actions/runners --jq '.runners[] | {name
 
 The launcher clears inherited environment variables. The Codex auth link and Antigravity login are private to the local machine. Never commit or upload them. Keep the Mac logged in, awake and online. From `~/.local/share/clara-payables-runner/runner`, run `./svc.sh status`, `./svc.sh stop` or `./svc.sh start`. Stop only when idle. To retire it, uninstall the stopped service and remove only `clara-payables-mac` in Clara’s Actions settings.
 
-Install `headgate-code-reviewer` on Clara with repository contents read, pull requests write and issues read. Set Clara’s Actions secrets `HEADGATE_APP_ID` and `HEADGATE_APP_PRIVATE_KEY` (base64 PEM). The workflow uses the repository token for status and label writes. Create `risk:R0` through `risk:R3` and the corresponding `risk-override:R0` through `risk-override:R3` labels. Overrides can raise but never lower risk. No merge permission is needed.
+Install `headgate-code-reviewer` on Clara with repository contents read, pull requests write and issues read. Set Clara’s Actions secrets `HEADGATE_APP_ID` and `HEADGATE_APP_PRIVATE_KEY` (base64 PEM). The App posts reviews and labels. The workflow uses the repository token for commit statuses. Create `risk:R0` through `risk:R3` and the corresponding `risk-override:R0` through `risk-override:R3` labels. Overrides can raise but never lower risk. No merge permission is needed.
 
 ## Operate
 
