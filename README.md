@@ -51,8 +51,10 @@ Execution stays disabled. Do not load this example into a working database.
 Payments views record `ap_dashboard_viewed` locally. For daily balance
 snapshots, schedule `uv run python -m payables snapshot` from this directory
 with `DATABASE_URL` set, once per minute or at 23:59 in `America/Sao_Paulo`.
-It records at most one `ap_account_balance_snapshot` per local day in the
-outbox and does nothing outside that minute. The web server installs no timer.
+It records at most one `ap_account_balance_snapshot` per local day using
+entries and hold resolutions through the captured timestamp. Outside that
+minute or on a repeat run it reports `Snapshot skipped.` The web server
+installs no timer.
 
 ## Recover an older workspace
 

@@ -30,7 +30,7 @@ def main() -> None:
             elif args.command == "import-history":
                 counts = import_history(conn, args.directory)
             elif args.command == "snapshot":
-                snapshot(
+                recorded = snapshot(
                     conn, "clara-demo", datetime.now(ZoneInfo("America/Sao_Paulo"))
                 )
     except LegacyWorkspaceError as exc:
@@ -44,6 +44,8 @@ def main() -> None:
 
     if args.command == "import-history":
         print(json.dumps(counts, sort_keys=True))
+    elif args.command == "snapshot":
+        print("Snapshot recorded." if recorded else "Snapshot skipped.")
     elif args.command == "serve":
         create_app().run(
             host="127.0.0.1", port=args.port, debug=False, use_reloader=False

@@ -1,9 +1,11 @@
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
-from psycopg import Connection
+from psycopg import Connection, errors
 
+from payables.__main__ import main
 from payables.balances import balance, entries, snapshot
 from payables.seed import seed
 
@@ -70,6 +72,18 @@ def test_only_matching_resolution_retires_hold(db: Connection) -> None:
     ]
 
 
+def test_released_payment_cannot_be_held_again(db: Connection) -> None:
+    db.execute("""
+        INSERT INTO ledger_entries VALUES
+            ('release', 'clara-demo', 'p', 'RELEASE', 10210, 20000, '2026-12-22 03:00+00')
+    """)
+    with pytest.raises(errors.UniqueViolation), db.transaction():
+        db.execute("""
+            INSERT INTO ledger_entries VALUES
+                ('retry', 'clara-demo', 'p', 'HOLD', 10210, 9790, '2026-12-22 04:00+00')
+        """)
+
+
 def test_exact_tenant_balances_and_local_entries(db: Connection) -> None:
     db.execute("""
         SET LOCAL TIME ZONE 'UTC';
@@ -117,3 +131,53 @@ def test_snapshot_once_per_company_and_local_day(db: Connection) -> None:
     ]
     assert snapshot(db, "other", now + timedelta(seconds=59))
     assert snapshot(db, COMPANY, now + timedelta(days=1))
+
+
+def test_snapshot_includes_entries_through_its_timestamp(db: Connection) -> None:
+    now = datetime(2026, 12, 22, 2, 59, tzinfo=UTC)
+    tomorrow = now + timedelta(days=1)
+    db.execute(
+        """
+        INSERT INTO ledger_entries VALUES
+            ('extra', 'clara-demo', NULL, 'FUNDING', 500, 10290, %s),
+            ('release', 'clara-demo', 'p', 'RELEASE', 10210, 20500, %s)
+        """,
+        (tomorrow, tomorrow),
+    )
+    current = {
+        "posted_balance_centavos": 20500,
+        "active_holds_centavos": 0,
+        "available_balance_centavos": 20500,
+    }
+    assert snapshot(db, COMPANY, now)
+    assert balance(db, COMPANY) == current
+    assert snapshot(db, COMPANY, tomorrow)
+    assert db.execute(
+        "SELECT payload FROM outbox_events ORDER BY occurred_at_sp"
+    ).fetchall() == [
+        ({"snapshot_date_sp": "2026-12-21", **HELD},),
+        ({"snapshot_date_sp": "2026-12-22", **current},),
+    ]
+
+
+def test_snapshot_cli_commits_once(
+    db: Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db.commit()
+    zone = ZoneInfo("America/Sao_Paulo")
+    due = datetime(2026, 12, 21, 23, 59, tzinfo=zone)
+    recorded = [({"snapshot_date_sp": "2026-12-21", **HELD},)]
+    for now, message, rows in (
+        (due - timedelta(minutes=1), "Snapshot skipped.", []),
+        (due, "Snapshot recorded.", recorded),
+        (due, "Snapshot skipped.", recorded),
+    ):
+        with (
+            patch("sys.argv", ["payables", "snapshot"]),
+            patch("payables.__main__.datetime") as clock,
+        ):
+            clock.now.return_value = now
+            main()
+            clock.now.assert_called_once_with(zone)
+        assert capsys.readouterr().out.strip() == message
+        assert db.execute("SELECT payload FROM outbox_events").fetchall() == rows

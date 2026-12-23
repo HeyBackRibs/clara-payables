@@ -9,7 +9,9 @@ from psycopg.types.json import Jsonb
 _SP = ZoneInfo("America/Sao_Paulo")
 
 
-def balance(conn: Connection, company_id: str) -> dict[str, int]:
+def balance(
+    conn: Connection, company_id: str, *, as_of: datetime | None = None
+) -> dict[str, int]:
     posted, held = conn.execute(
         """
         SELECT sum(CASE WHEN entry_type IN ('FUNDING', 'REVERSAL') THEN amount_centavos
@@ -19,11 +21,13 @@ def balance(conn: Connection, company_id: str) -> dict[str, int]:
                    WHERE resolution.company_id = entry.company_id
                      AND resolution.payment_id = entry.payment_id
                      AND resolution.entry_type IN ('DEBIT', 'RELEASE')
+                     AND resolution.created_at_sp <= coalesce(%(cutoff)s, 'infinity'::timestamptz)
                ))
         FROM public.ledger_entries AS entry
-        WHERE company_id = %s
+        WHERE company_id = %(company)s
+          AND created_at_sp <= coalesce(%(cutoff)s, 'infinity'::timestamptz)
         """,
-        (company_id,),
+        {"company": company_id, "cutoff": as_of},
     ).fetchone()
     posted, held = int(posted or 0), int(held or 0)
     return {
@@ -57,7 +61,7 @@ def snapshot(conn: Connection, company_id: str, now: datetime) -> bool:
         return False
 
     day = local.date().isoformat()
-    payload = {"snapshot_date_sp": day, **balance(conn, company_id)}
+    payload = {"snapshot_date_sp": day, **balance(conn, company_id, as_of=local)}
     result = conn.execute(
         """
         INSERT INTO public.outbox_events
