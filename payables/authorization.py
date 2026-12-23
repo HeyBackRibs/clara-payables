@@ -13,7 +13,7 @@ from .decisions import DecisionError
 def payment(conn, company, payment_id):
     # The company is already locked. Take the bill before any payment row.
     if not conn.execute(
-        """SELECT FROM bills b JOIN payments p USING (company_id, bill_id)
+        """SELECT 1 FROM bills b JOIN payments p USING (company_id, bill_id)
            WHERE p.company_id = %s AND p.payment_id = %s AND p.batch_id IS NULL
            FOR UPDATE OF b""",
         (company, payment_id),
@@ -128,7 +128,7 @@ def _review(conn, p, action, now, scheduled_enabled, audit):
     if p["rule"] == "one_approver":
         policy.require_approver(conn, p["company_id"], p["approver"])
     if not conn.execute(
-        """SELECT FROM users WHERE company_id=%s AND user_id=%s AND role='operator'
+        """SELECT 1 FROM users WHERE company_id=%s AND user_id=%s AND role='operator'
            AND active FOR SHARE""",
         (p["company_id"], p["requester_user_id"]),
     ).fetchone():

@@ -92,6 +92,23 @@ def _still_draft(db: Connection) -> None:
     """).fetchone()
 
 
+def test_requester_cannot_cancel_a_payment_with_a_hold(review, db: Connection) -> None:
+    client, path, _ = review
+    payment = _confirm(review, _issue(review)).json
+    assert payment["status"] == "PENDING_APPROVAL"
+    db.execute(
+        """INSERT INTO ledger_entries VALUES
+           ('reserved', 'clara-demo', %s, 'HOLD', 10001, 9999, %s)""",
+        (payment["payment_id"], START),
+    )
+    db.commit()
+    _reject(client.post(f"{path}/cancel", data=CSRF), 409, "NOT_CANCELABLE")
+    assert db.execute("""
+        SELECT status, entry_type, amount_centavos FROM payments
+        JOIN ledger_entries USING (company_id, payment_id, amount_centavos)
+    """).fetchall() == [("PENDING_APPROVAL", "HOLD", 10001)]
+
+
 def test_code_expires_at_120_seconds(review, db: Connection) -> None:
     client, _, _ = review
     expired = _issue(review)

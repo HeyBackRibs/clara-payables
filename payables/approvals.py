@@ -83,7 +83,7 @@ def _decide(conn, p, user, op, form, now, scheduled_enabled, audit):
         ):
             raise DecisionError("NOT_CANCELABLE")
         if conn.execute(
-            "SELECT FROM ledger_entries WHERE company_id=%s AND payment_id=%s AND entry_type IN ('HOLD','DEBIT')",
+            "SELECT 1 FROM ledger_entries WHERE company_id=%s AND payment_id=%s AND entry_type IN ('HOLD','DEBIT')",
             (company, pid),
         ).fetchone():
             raise DecisionError("NOT_CANCELABLE")
@@ -103,7 +103,7 @@ def handle(conn, company, operation, payment_id):
     user, role = session["user_id"], session["role"]
     conn.execute("SELECT FROM companies WHERE company_id=%s FOR UPDATE", (company,))
     if not conn.execute(
-        """SELECT FROM users WHERE company_id=%s AND user_id=%s AND role=%s AND email=%s
+        """SELECT 1 FROM users WHERE company_id=%s AND user_id=%s AND role=%s AND email=%s
            AND active FOR SHARE""",
         (company, user, role, session["email"]),
     ).fetchone():
