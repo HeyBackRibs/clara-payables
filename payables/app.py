@@ -6,6 +6,7 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from . import approvals
 from .balances import balance, entries
 from .boletos import MAX_BYTES
 from .calendar import SP
@@ -184,7 +185,7 @@ def create_app(dsn: str | None = None) -> Flask:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             member = conn.execute(
                 """
-                SELECT c.name, u.email, u.role, c.approval_rule,
+                SELECT c.name, u.email, u.role,
                        c.ap_scheduled_payments_enabled AND EXISTS (
                            SELECT FROM public.global_flags WHERE ap_scheduled_payments_enabled
                        )
@@ -197,7 +198,7 @@ def create_app(dsn: str | None = None) -> Flask:
             if not member:
                 session.clear()
                 return redirect("/login")
-            name, email, role, rule, schedule_enabled = member
+            name, email, role, schedule_enabled = member
             values = balance(conn, _COMPANY)
             if account:
                 values["entries"] = entries(conn, _COMPANY)
@@ -221,7 +222,6 @@ def create_app(dsn: str | None = None) -> Flask:
                 company_name=name,
                 email=email,
                 role=role,
-                approval_rule=rule,
                 schedule_enabled=schedule_enabled,
                 earliest_schedule=(
                     app.config["QUOTE_CLOCK"]().astimezone(SP).date()
@@ -279,6 +279,21 @@ def create_app(dsn: str | None = None) -> Flask:
             )
             require_operator(conn)
             return capture(conn, _COMPANY, user, draft_id, action, upload)
+
+    @app.route(
+        "/approval-settings",
+        methods=["GET", "POST"],
+        defaults={"payment_id": None, "operation": "settings"},
+    )
+    @app.get("/payments/<payment_id>/approval", defaults={"operation": "approval"})
+    @app.post(
+        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset):operation>"
+    )
+    def approval(payment_id: str | None, operation: str) -> ResponseReturnValue:
+        if "company_id" not in session:
+            abort(403)
+        with connect(dsn) as conn:
+            return approvals.handle(conn, _COMPANY, operation, payment_id)
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:

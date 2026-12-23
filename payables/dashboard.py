@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 STATUSES = (
     "DRAFT",
     "PENDING_APPROVAL",
+    "AUTHORIZED",
     "SCHEDULED",
     "PROCESSING",
     "CANCELED",
@@ -23,13 +24,13 @@ _DOCUMENT_FORMAT = str.maketrans("", "", " ./-")
 
 # Strip decomposed accents before lower(): the C locale only folds ASCII.
 _MATCHING = r"""
-    FROM public.payments p
+    FROM public.payment_overview p
     JOIN public.bills b USING (company_id, bill_id)
     LEFT JOIN public.installments i USING (company_id, installment_id)
     LEFT JOIN public.invoices inv USING (company_id, invoice_id)
     LEFT JOIN public.payment_drafts d ON d.company_id = p.company_id AND d.payment_id = p.payment_id
     WHERE p.company_id = %(company)s
-      AND (%(status)s = '' OR p.status = %(status)s)
+      AND (%(status)s = '' OR p.display_status = %(status)s)
       AND (%(rail)s = '' OR p.rail = %(rail)s)
       AND (%(start)s::date IS NULL OR b.due_date >= %(start)s)
       AND (%(end)s::date IS NULL OR b.due_date <= %(end)s)
@@ -69,10 +70,10 @@ def payments(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT sum(amount_centavos) FILTER (WHERE status IN ('PROCESSING', 'SCHEDULED')) AS sent,
-                   sum(amount_centavos) FILTER (WHERE status = 'PENDING_APPROVAL') AS pending,
-                   count(*) FILTER (WHERE status = 'PENDING_APPROVAL') AS pending_count
-            FROM public.payments WHERE company_id = %s
+            SELECT sum(amount_centavos) FILTER (WHERE display_status IN ('PROCESSING', 'SCHEDULED')) AS sent,
+                   sum(amount_centavos) FILTER (WHERE display_status = 'PENDING_APPROVAL') AS pending,
+                   count(*) FILTER (WHERE display_status = 'PENDING_APPROVAL') AS pending_count
+            FROM public.payment_overview WHERE company_id = %s
             """,
             (company_id,),
         )
@@ -80,8 +81,8 @@ def payments(
         cur.execute(
             """
             SELECT count(*) AS overview,
-                   count(*) FILTER (WHERE p.status = 'PENDING_APPROVAL') AS pending,
-                   count(*) FILTER (WHERE p.status = 'DRAFT') AS drafts
+                   count(*) FILTER (WHERE p.display_status = 'PENDING_APPROVAL') AS pending,
+                   count(*) FILTER (WHERE p.display_status = 'DRAFT') AS drafts
             """
             + _MATCHING,
             params,
@@ -90,13 +91,14 @@ def payments(
         if counts[tab]:
             cur.execute(
                 """
-                SELECT p.payment_id, p.draft_id, p.requester_user_id,
+                SELECT p.payment_id, p.draft_id, p.requester_user_id, p.designated_approver_id, p.batch_id,
                        coalesce(inv.payee_name, b.payee_name) AS payee_name, b.payee_document,
-                       coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos, p.status
+                       coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos,
+                       p.display_status AS status
                 """
                 + _MATCHING
                 + """
-                  AND (%(tab_status)s = '' OR p.status = %(tab_status)s)
+                  AND (%(tab_status)s = '' OR p.display_status = %(tab_status)s)
                 ORDER BY b.due_date, p.payment_id
                 """,
                 params,

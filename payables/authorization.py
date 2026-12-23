@@ -1,0 +1,338 @@
+"""Single-boleto authorization. No reservation or provider payment is made here."""
+
+from datetime import timedelta
+from hashlib import sha256
+
+from psycopg.rows import dict_row
+
+from . import boletos, calendar, drafts, otp, policy, registry
+from .capture import _audit, _event, _quote_event
+from .decisions import DecisionError
+
+
+def payment(conn, company, payment_id):
+    # The company is already locked. Take the bill before any payment row.
+    if not conn.execute(
+        """SELECT FROM bills b JOIN payments p USING (company_id, bill_id)
+           WHERE p.company_id = %s AND p.payment_id = %s AND p.batch_id IS NULL
+           FOR UPDATE OF b""",
+        (company, payment_id),
+    ).fetchone():
+        raise DecisionError("PAYMENT_NOT_FOUND", 404)
+    with conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            """SELECT p.*, b.canonical_payment_code, q.rejection_code AS quote_error,
+                      coalesce(i.payee_name, b.payee_name) AS payee_name,
+                      coalesce(d.source, b.source) AS source, d.expense_details,
+                      coalesce(q.payee_document, b.payee_document) AS payee_document,
+                      coalesce(q.due_date, b.due_date) AS due_date,
+                      coalesce(q.principal_centavos, b.amount_centavos) AS principal,
+                      coalesce(q.fine_centavos, 0) AS fine, coalesce(q.interest_centavos, 0) AS interest,
+                      coalesce(q.quote_centavos, p.amount_centavos) AS total,
+                      coalesce(q.requested_date, p.requested_date) AS requested,
+                      coalesce(q.settlement_date, p.effective_settlement_date) AS settlement,
+                      coalesce(q.is_scheduled, p.is_scheduled) AS scheduled,
+                      CASE WHEN p.submitted_at_sp IS NULL THEN c.approval_rule
+                           ELSE p.approval_rule_snapshot END AS rule,
+                      CASE WHEN p.submitted_at_sp IS NULL THEN c.approver_user_id
+                           ELSE p.designated_approver_id END AS approver,
+                      u.email AS requester_email, a.email AS approver_email, o.locked_until_sp
+               FROM payment_overview p JOIN bills b USING (company_id, bill_id)
+               JOIN companies c USING (company_id)
+               JOIN users u ON u.company_id=p.company_id AND u.user_id=p.requester_user_id
+               LEFT JOIN users a ON a.company_id=p.company_id AND a.user_id = CASE
+                   WHEN p.submitted_at_sp IS NULL THEN c.approver_user_id ELSE p.designated_approver_id END
+               LEFT JOIN installments s ON s.company_id=b.company_id AND s.installment_id=b.installment_id
+               LEFT JOIN invoices i ON i.company_id=s.company_id AND i.invoice_id=s.invoice_id
+               LEFT JOIN payment_drafts d ON d.company_id=p.company_id AND d.payment_id=p.payment_id
+               LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
+               LEFT JOIN payment_otp o ON o.company_id=p.company_id AND o.payment_id=p.payment_id
+               WHERE p.company_id=%s AND p.payment_id=%s AND p.batch_id IS NULL FOR UPDATE OF p""",
+            (company, payment_id),
+        ).fetchone()
+
+
+def details(p, now):
+    if not p["settlement"]:
+        raise DecisionError("REVIEW_REQUIRED")
+    return {
+        "payment_id": p["payment_id"],
+        "status": p["display_status"],
+        "quote_id": str(p["review_quote_id"]) if p["review_quote_id"] else None,
+        "requester_email": p["requester_email"],
+        "approver_email": p["approver_email"],
+        "payee_name": p["payee_name"],
+        "payee_document": p["payee_document"],
+        "rail": p["rail"],
+        "principal_centavos": str(p["principal"]),
+        "fine_centavos": str(p["fine"]),
+        "interest_centavos": str(p["interest"]),
+        "amount_centavos": str(p["total"]),
+        "settlement_date": p["settlement"].isoformat(),
+        "due_date": p["due_date"].isoformat(),
+        "expense_details": p["expense_details"] or "",
+        "source": p["source"],
+        "approval_rule": p["rule"],
+        "rejection_code": p["rejection_code"],
+        "is_scheduled": p["scheduled"],
+        "locked": bool(p["locked_until_sp"] and p["locked_until_sp"] > now),
+    }
+
+
+def permitted(p, user, role, operation):
+    owner = role == "operator" and user == p["requester_user_id"]
+    approver = (
+        role == "approver"
+        and user == p["designated_approver_id"]
+        and user != p["requester_user_id"]
+    )
+    if operation in ("approve", "reject"):
+        return approver
+    if operation in ("submit", "cancel"):
+        return owner
+    if operation in ("reassign", "reset"):
+        return role == "admin"
+    if operation == "approval":
+        return (owner or approver or role == "admin") and p[
+            "submitted_at_sp"
+        ] is not None
+    return operation == "invalidate" and (owner or approver)
+
+
+def _review(conn, p, action, now, scheduled_enabled, audit):
+    if action == "submit":
+        if (
+            p["display_status"] != "DRAFT"
+            or p["submitted_at_sp"]
+            or not p["review_quote_id"]
+        ):
+            raise DecisionError("REVIEW_REQUIRED")
+    elif (
+        p["display_status"] != "PENDING_APPROVAL"
+        or p["rule"] != "one_approver"
+        or not p["submitted_at_sp"]
+        or p["approved_by_user_id"]
+    ):
+        raise DecisionError("NOT_PENDING_APPROVAL")
+    if (
+        p["quote_error"]
+        or not p["settlement"]
+        or not p["requested"]
+        or p["dispatch_state"]
+    ):
+        raise DecisionError("REVIEW_REQUIRED")
+    if p["scheduled"] and not scheduled_enabled:
+        raise DecisionError("SCHEDULING_DISABLED")
+    if p["approver"] == p["requester_user_id"]:
+        raise DecisionError("SELF_APPROVAL", 403)
+    if p["rule"] == "one_approver":
+        policy.require_approver(conn, p["company_id"], p["approver"])
+    if not conn.execute(
+        """SELECT FROM users WHERE company_id=%s AND user_id=%s AND role='operator'
+           AND active FOR SHARE""",
+        (p["company_id"], p["requester_user_id"]),
+    ).fetchone():
+        raise DecisionError("REQUESTER_INACTIVE")
+    try:
+        code = boletos.canonical(p["canonical_payment_code"], p["rail"])
+        with conn.cursor(row_factory=dict_row) as cur:
+            bill = drafts.available_bill(
+                cur, p["company_id"], code, reviewing=p["payment_id"]
+            )
+    except ValueError as exc:
+        raise DecisionError(str(exc)) from exc
+    if not bill or bill["bill_id"] != p["bill_id"]:
+        raise DecisionError("BILL_UNAVAILABLE")
+    try:
+        effective, audit["version"] = calendar.resolve(conn, p["requested"], now)
+    except ValueError as exc:
+        raise DecisionError("CALENDAR_UNAVAILABLE") from exc
+    audit["effective"] = effective
+    if effective != p["settlement"] or (p["scheduled"] and effective <= now.date()):
+        raise DecisionError("TERMS_CHANGED")
+    if effective > bill["due_date"] and not bill["late_terms_verified"]:
+        raise DecisionError("LATE_TERMS_UNKNOWN")
+    if (
+        bill["payee_document"] != p["payee_document"]
+        or bill["due_date"] != p["due_date"]
+        or bill["amount_centavos"] != p["principal"]
+    ):
+        raise DecisionError("TERMS_CHANGED")
+    terms = "|".join(
+        (
+            p["bill_id"],
+            p["payee_document"],
+            "boleto",
+            str(p["total"]),
+            effective.isoformat(),
+        )
+    )
+    digest = sha256(terms.encode()).hexdigest()
+    if action == "approve" and (
+        digest != p["authorized_terms_hash"] or p["total"] != p["amount_centavos"]
+    ):
+        raise DecisionError("TERMS_CHANGED")
+    return bill, digest
+
+
+def _requote(conn, p, bill, user, now, version):
+    company = p["company_id"]
+    draft = {"bill": bill, "payment_id": p["payment_id"]}
+    result = registry.quote(
+        conn, company, draft, p["requested"], p["settlement"], p["scheduled"], now
+    )
+    error = result.get("error")
+    _audit(
+        conn,
+        company,
+        user,
+        p["draft_id"],
+        "quote",
+        "boleto",
+        p["payment_id"],
+        error,
+        quote_id=result["quote_id"],
+        at=now,
+        requested=p["requested"],
+        effective=p["settlement"],
+        version=version,
+    )
+    if error:
+        raise DecisionError(error)
+    _quote_event(conn, company, p["draft_id"], result, now)
+    if (
+        result["quote_centavos"],
+        result["fine_centavos"],
+        result["interest_centavos"],
+    ) != (p["total"], p["fine"], p["interest"]):
+        raise DecisionError("TERMS_CHANGED")
+
+
+def _record(conn, p, action, digest, now):
+    company, pid = p["company_id"], p["payment_id"]
+    final = action == "approve" or p["rule"] == "none"
+    # Immediate authorization is paused, not a reservation or a scheduled transfer.
+    if final:
+        status = "SCHEDULED" if p["scheduled"] else p["status"]
+    else:
+        status = "PENDING_APPROVAL"
+    if action == "submit":
+        conn.execute(
+            """UPDATE payments SET submitted_at_sp=%s, approval_rule_snapshot=%s,
+               designated_approver_id=%s, authorized_terms_hash=%s, amount_centavos=%s,
+               requested_date=%s, effective_settlement_date=%s, is_scheduled=%s,
+               authorized_at_sp=%s, status=%s WHERE company_id=%s AND payment_id=%s""",
+            (
+                now,
+                p["rule"],
+                p["approver"],
+                digest,
+                p["total"],
+                p["requested"],
+                p["settlement"],
+                p["scheduled"],
+                now if final else None,
+                status,
+                company,
+                pid,
+            ),
+        )
+        conn.execute(
+            "UPDATE payment_drafts SET status='SUBMITTED' WHERE company_id=%s AND payment_id=%s",
+            (company, pid),
+        )
+        _event(
+            conn,
+            company,
+            "ap_payment_submitted",
+            {
+                "payment_id": pid,
+                "draft_id": p["draft_id"],
+                "bill_id": p["bill_id"],
+                "rail": "boleto",
+                "principal_centavos": p["principal"],
+                "amount_centavos": p["total"],
+                "requested_date": p["requested"].isoformat(),
+                "effective_settlement_date": p["settlement"].isoformat(),
+                "is_scheduled": p["scheduled"],
+                "approval_rule": p["rule"],
+            },
+            pid,
+            at=now,
+        )
+    else:
+        conn.execute(
+            """UPDATE payments SET approved_by_user_id=%s, approved_at_sp=%s,
+               authorized_at_sp=%s, status=%s WHERE company_id=%s AND payment_id=%s""",
+            (p["approver"], now, now, status, company, pid),
+        )
+        _event(
+            conn,
+            company,
+            "ap_payment_approved",
+            {
+                "payment_id": pid,
+                "approver_user_id": p["approver"],
+                "approval_latency_ms": (now - p["submitted_at_sp"])
+                // timedelta(milliseconds=1),
+            },
+            pid,
+            at=now,
+        )
+    return "AUTHORIZED" if final and not p["scheduled"] else status
+
+
+def authorize(conn, p, user, operation, form, now, scheduled_enabled, audit):
+    action = form.get("action")
+    company, pid = p["company_id"], p["payment_id"]
+    challenge = form.get("challenge_id", "")
+    code = form.get("code", "")
+    if operation == "confirm":
+        prior = conn.execute(
+            """SELECT challenge_id, code_digest FROM authorization_receipts
+               WHERE company_id=%s AND payment_id=%s AND user_id=%s AND action=%s""",
+            (company, pid, user, action),
+        ).fetchone()
+        if prior:
+            if str(prior[0]) != challenge or not otp.matches(prior[0], code, prior[1]):
+                raise DecisionError("STALE_OTP")
+            return {"payment_id": pid, "status": p["display_status"]}
+    if operation == "code" and (form.get("quote_id") or None) != (
+        str(p["review_quote_id"]) if p["review_quote_id"] else None
+    ):
+        raise DecisionError("REVIEW_REQUIRED")
+    if p["locked_until_sp"] and p["locked_until_sp"] > now:
+        raise DecisionError("OTP_LOCKED", 423)
+    if p["submitted_at_sp"] and p["submitted_at_sp"] > now:
+        raise DecisionError("TERMS_CHANGED")
+    try:
+        bill, digest = _review(conn, p, action, now, scheduled_enabled, audit)
+    except DecisionError:
+        if operation == "confirm":
+            otp.invalidate(conn, company, pid, user, challenge)
+        raise
+    if operation == "code":
+        issued = otp.issue(
+            conn, company, pid, user, action, p["review_quote_id"], digest, now
+        )
+        return {**details(p, now), **issued}
+    proof = otp.verify(
+        conn,
+        company,
+        pid,
+        user,
+        action,
+        challenge,
+        code,
+        p["review_quote_id"],
+        digest,
+        now,
+    )
+    _requote(conn, p, bill, user, now, audit["version"])
+    status = _record(conn, p, action, digest, now)
+    conn.execute(
+        """INSERT INTO authorization_receipts (challenge_id, code_digest, company_id, payment_id, user_id, action, decided_at_sp)
+           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+        (challenge, proof, company, pid, user, action, now),
+    )
+    return {"payment_id": pid, "status": status}
