@@ -2,6 +2,8 @@ import psycopg
 import pytest
 from psycopg import Connection, errors
 
+from payables.balances import balance
+
 
 @pytest.fixture(autouse=True)
 def workspace(db: Connection) -> None:
@@ -332,9 +334,9 @@ def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> 
         ("paid", 100, 97, "CONFIRMED_PAID", "PAID", None, "2026-06-01 08:00-03", "q"),
     )
     db.execute("""
-        INSERT INTO ledger_entries VALUES ('debit', 'a', 'q', 'DEBIT', 100, 0, now());
         UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID', settled_at_sp = '2026-06-01 08:00-03'
         WHERE payment_id = 'q';
+        INSERT INTO ledger_entries VALUES ('debit', 'a', 'q', 'DEBIT', 100, 0, now());
     """)
     for change in (
         "status = 'FAILED', settled_at_sp = NULL, rejection_code = 'INVALID_PAYEE_DATA'",
@@ -382,9 +384,55 @@ def test_amount_changed_records_new_quote_without_reauthorizing(
     """).fetchone() == ("FAILED", "AMOUNT_CHANGED", 100)
 
 
+POST = """
+    INSERT INTO ledger_entries VALUES
+        (%s, 'a', 'p', %s, %s, %s, now() + %s * interval '1 second')
+"""
+
+
+def fund_and_hold(db: Connection, seconds: int = -2) -> None:
+    db.execute("""
+        INSERT INTO ledger_entries VALUES
+            ('fund', 'a', NULL, 'FUNDING', 100, 100, now() - interval '3 seconds')
+    """)
+    db.execute(POST, ("hold", "HOLD", 100, 0, seconds))
+
+
+def blocked(db: Connection, *kinds: str, amount: int = 100, seconds: int = 0) -> None:
+    message = "Ledger resolution requires matching terminal evidence"
+    for kind in kinds or ("DEBIT", "RELEASE"):
+        available = 100 if kind == "RELEASE" else 0
+        with pytest.raises(errors.CheckViolation, match=message), db.transaction():
+            db.execute(POST, ("bad", kind, amount, available, seconds))
+
+
+def still_held(db: Connection) -> None:
+    assert db.execute(
+        "SELECT entry_type FROM ledger_entries WHERE payment_id = 'p'"
+    ).fetchall() == [("HOLD",)]
+    assert balance(db, "a") == {
+        "posted_balance_centavos": 100,
+        "active_holds_centavos": 100,
+        "available_balance_centavos": 0,
+    }
+
+
+def resolve_once(db: Connection, kind: str) -> None:
+    available = 100 if kind == "RELEASE" else 0
+    db.execute(POST, ("resolution", kind, 100, available, 0))
+    for duplicate in ("DEBIT", "RELEASE"):
+        rejects(db, errors.UniqueViolation, POST, "again", duplicate, 100, available, 0)
+    assert balance(db, "a") == {
+        "posted_balance_centavos": available,
+        "active_holds_centavos": 0,
+        "available_balance_centavos": available,
+    }
+
+
 @pytest.mark.parametrize("state", ["DISPATCHING", "DISPATCH_SENT_UNKNOWN"])
 def test_fenced_unsent_requires_matching_failed_log(db: Connection, state: str) -> None:
     db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "first", None))
+    fund_and_hold(db)
     db.execute("UPDATE payments SET dispatch_state = %s", (state,))
     replacement = ("a", "q", "batch", "alice", "other", "PROCESSING", "second", "p")
     fail = """
@@ -402,6 +450,7 @@ def test_fenced_unsent_requires_matching_failed_log(db: Connection, state: str) 
         "INSERT INTO adapter_acceptance VALUES ('key', 'a', 'FENCED_UNSENT', now(), NULL, NULL)"
     )
     rejects(db, errors.CheckViolation, fail)
+    blocked(db)
     db.execute(
         RECONCILE,
         (
@@ -415,17 +464,23 @@ def test_fenced_unsent_requires_matching_failed_log(db: Connection, state: str) 
             "p",
         ),
     )
+    blocked(db)
+    still_held(db)
     db.execute(fail)
+    blocked(db, "DEBIT")
+    resolve_once(db, "RELEASE")
     db.execute(PAYMENT, replacement)
     assert db.execute(
         "SELECT payment_id, status FROM payments ORDER BY payment_id"
     ).fetchall() == [("p", "FAILED"), ("q", "PROCESSING")]
 
 
+@pytest.mark.parametrize("state", ["DISPATCHING", "DISPATCH_SENT_UNKNOWN"])
 @pytest.mark.parametrize(
     ("status", "decision", "outcome", "code", "settled"),
     [
         ("PAID", "CONFIRMED_PAID", "PAID", None, "2026-06-01 08:00-03"),
+        ("FAILED", "DEFINITIVE_FAILED", "FAILED", "INVALID_PAYEE_DATA", None),
         (
             "RETRY_SCHEDULED",
             "DEFINITIVE_FAILED",
@@ -437,6 +492,7 @@ def test_fenced_unsent_requires_matching_failed_log(db: Connection, state: str) 
 )
 def test_unknown_dispatch_requires_matching_resolution(
     db: Connection,
+    state: str,
     status: str,
     decision: str,
     outcome: str,
@@ -446,33 +502,156 @@ def test_unknown_dispatch_requires_matching_resolution(
     db.execute(
         PAYMENT, ("a", "p", "batch", "alice", "key", "PROCESSING", "first", None)
     )
-    rejects(
-        db,
-        errors.CheckViolation,
-        "UPDATE payments SET dispatch_state = 'DISPATCH_SENT_UNKNOWN', attempt_id = NULL",
-    )
-    db.execute("UPDATE payments SET dispatch_state = 'DISPATCH_SENT_UNKNOWN'")
+    dispatch = "UPDATE payments SET dispatch_state = %s"
+    accept = """
+        INSERT INTO adapter_acceptance VALUES ('key', 'a', 'ACCEPTED', now(), now(), '{}')
+    """
+    proof = ("proof", 100, 97, decision, outcome, code, settled, "p")
     resolve = """
         UPDATE payments SET dispatch_state = 'TERMINAL', status = %s,
             rejection_code = %s, settled_at_sp = %s WHERE payment_id = 'p'
     """
-    db.execute(
-        "INSERT INTO adapter_acceptance VALUES ('key', 'a', 'ACCEPTED', now(), now(), '{}')"
-    )
+    for hold, seconds in ((None, 0), (99, 0), (100, 1)):
+        with db.transaction(force_rollback=True):
+            if hold is not None:
+                db.execute(POST, ("hold", "HOLD", hold, 0, seconds))
+            db.execute(dispatch, (state,))
+            db.execute(accept)
+            db.execute(RECONCILE, proof)
+            db.execute(resolve, (status, code, settled))
+            blocked(db)
+            if hold == 99:
+                blocked(db, amount=99)
+
+    # Neither an equal timestamp nor a backdated hold can repair an unmatched observation.
+    for seconds in (0, -2):
+        with db.transaction(force_rollback=True):
+            db.execute(dispatch, (state,))
+            db.execute(accept)
+            db.execute(RECONCILE, proof)
+            fund_and_hold(db, seconds)
+            assert db.execute(
+                "SELECT hold_entry_id FROM reconciliation_logs WHERE log_id = 'proof'"
+            ).fetchone() == (None,)
+            db.execute(resolve, (status, code, settled))
+            blocked(db)
+            still_held(db)
+
+    fund_and_hold(db)
+    blocked(db)
+    rejects(db, errors.CheckViolation, dispatch + ", attempt_id = NULL", state)
+    db.execute(dispatch, (state,))
+    blocked(db)
+    still_held(db)
+    db.execute(accept)
+    blocked(db)
+    still_held(db)
     db.execute(
         RECONCILE,
         ("timeout", 100, 97, "UNKNOWN_TIMEOUT", "PROCESSING", None, None, "p"),
     )
+    blocked(db)
+    still_held(db)
     rejects(db, errors.CheckViolation, resolve, status, code, settled)
     replacement = ("a", "q", None, "alice", "other", "PROCESSING", "second", "p")
     rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
-    db.execute(RECONCILE, ("proof", 100, 97, decision, outcome, code, settled, "p"))
+    db.execute(RECONCILE, proof)
+    blocked(db)
+    still_held(db)
     if status == "PAID":
         rejects(db, errors.CheckViolation, resolve, status, code, "2026-06-01 08:01-03")
     else:
-        rejects(db, errors.CheckViolation, resolve, status, "INVALID_PAYEE_DATA", None)
+        rejects(db, errors.CheckViolation, resolve, status, "AMOUNT_CHANGED", None)
     assert db.execute(resolve, (status, code, settled)).rowcount == 1
-    rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
+    if status != "FAILED":
+        rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
+    blocked(db, "RELEASE" if status == "PAID" else "DEBIT")
+    blocked(db, amount=99)
+    blocked(db, seconds=-1)
+    still_held(db)
+    resolve_once(db, "DEBIT" if status == "PAID" else "RELEASE")
+    rejects(db, errors.CheckViolation, dispatch + ", status = 'PROCESSING'", state)
+
+
+def test_reserved_abort_requires_local_failure_proof(db: Connection) -> None:
+    db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "first", None))
+    db.execute("UPDATE payments SET dispatch_state = 'RESERVED_UNSENT'")
+    fail = """
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'FAILED',
+            rejection_code = %s
+    """
+    code = "INVALID_PAYEE_DATA"
+    abort = ("abort", 100, 97, "DEFINITIVE_FAILED", None, code, None, "p")
+    fence = """
+        INSERT INTO adapter_acceptance VALUES ('key', 'a', 'FENCED_UNSENT', now(), NULL, NULL)
+    """
+    with db.transaction(force_rollback=True):
+        db.execute(RECONCILE, abort)
+        db.execute(fence)
+        db.execute(fail, (code,))
+        blocked(db)
+    fund_and_hold(db)
+    with db.transaction(force_rollback=True):
+        db.execute("UPDATE payments SET attempt_id = NULL")
+        db.execute(fence)
+        db.execute(fail, (code,))
+        blocked(db)
+    with db.transaction(force_rollback=True):
+        db.execute(fence)
+        db.execute(fail, (code,))
+        blocked(db)
+    for quote, principal, rejection in (
+        (100, 98, code),
+        (99, 96, code),
+        (100, 97, None),
+    ):
+        with db.transaction(force_rollback=True):
+            failure = ("DEFINITIVE_FAILED", None, rejection, None, "p")
+            db.execute(RECONCILE, ("bad", quote, principal, *failure))
+            db.execute(fence)
+            db.execute(fail, (rejection,))
+            blocked(db)
+    with db.transaction(force_rollback=True):
+        db.execute(
+            RECONCILE,
+            (
+                "changed",
+                101,
+                98,
+                "DEFINITIVE_FAILED",
+                None,
+                "AMOUNT_CHANGED",
+                None,
+                "p",
+            ),
+        )
+        db.execute(fence)
+        blocked(db)
+        still_held(db)
+        db.execute(fail, ("AMOUNT_CHANGED",))
+        blocked(db, "DEBIT")
+        blocked(db, amount=101)
+        still_held(db)
+        resolve_once(db, "RELEASE")
+    db.execute(RECONCILE, abort)
+    blocked(db)
+    with db.transaction(force_rollback=True):
+        db.execute(fence)
+        db.execute(fail, ("AMOUNT_CHANGED",))
+        blocked(db)
+    with db.transaction(force_rollback=True):
+        db.execute(
+            "INSERT INTO adapter_acceptance VALUES ('key', 'a', 'ACCEPTED', now(), now(), '{}')"
+        )
+        db.execute(fail, (code,))
+        blocked(db)
+    db.execute(fail, (code,))
+    blocked(db)
+    still_held(db)
+    db.execute(fence)
+    blocked(db, "DEBIT")
+    still_held(db)
+    resolve_once(db, "RELEASE")
 
 
 def test_ledger_exact_money_and_single_hold_resolution(db: Connection) -> None:
@@ -488,6 +667,18 @@ def test_ledger_exact_money_and_single_hold_resolution(db: Connection) -> None:
     rejects(db, errors.CheckViolation, movement, "bad", "p", "HOLD", -1)
     db.execute(movement, ("hold", "p", "HOLD", 100))
     rejects(db, errors.UniqueViolation, movement, "dup", "p", "HOLD", 100)
+    db.execute("""
+        UPDATE payments SET dispatch_state = 'DISPATCHING';
+        INSERT INTO adapter_acceptance VALUES ('key', 'a', 'ACCEPTED', now(), now(), '{}');
+    """)
+    db.execute(
+        RECONCILE,
+        ("paid", 100, 97, "CONFIRMED_PAID", "PAID", None, "2026-06-01 08:00-03", "p"),
+    )
+    db.execute("""
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID',
+            settled_at_sp = '2026-06-01 08:00-03'
+    """)
     db.execute(movement, ("debit", "p", "DEBIT", 100))
     rejects(db, errors.UniqueViolation, movement, "release", "p", "RELEASE", 100)
     rejects(db, errors.CheckViolation, "UPDATE ledger_entries SET amount_centavos = 1")

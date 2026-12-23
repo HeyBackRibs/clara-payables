@@ -68,7 +68,7 @@ Use `READ COMMITTED`. All writers, including recovery, lock `FOR UPDATE` in this
 | `bills` PK `(company_id, bill_id)`; unique `(company_id, canonical_payment_code)` where `type = 'boleto' AND is_historical_import = false` | Require a non-null normalized code for operational boletos. Keep its binding immutable so both paths lock the same bill. |
 | `payment_batches` PK `(company_id, batch_id)`, unique `batch_idempotency_key`; `payments` PK `payment_id`, unique `idempotency_key` | Enforce company-scoped bill and nullable batch foreign keys. Keep payload hashes with the keys. |
 | `payments` unique `(company_id, bill_id)` where `status IN ('PROCESSING', 'RETRY_SCHEDULED', 'PAID')` | One active or settled claim across paths. Under the bill lock also reject external settlements, prior debits and competing successors. |
-| `ledger_entries` unique `(payment_id, entry_type)` | At most one of each movement; Tx-5 enforces mutually exclusive debit and release. |
+| `ledger_entries` unique `(payment_id, entry_type)` and `ledger_hold_resolution` | At most one hold and one resolution per payment. A debit or release requires the matching hold, definitive evidence and a terminal payment. |
 
 ### Tx-1 — Bill ingestion and boundary audit
 
@@ -103,7 +103,7 @@ Only a definitive `PROVIDER_INTERNAL_ERROR` on the 08:00 scheduled send permits 
 
 ### Tx-5 — Terminal settlement, failure and reversal posting
 
-Lock and match the payment, attempt, key and amount. A repeated identical result returns the stored outcome. Quarantine conflicting evidence. Append, never overwrite:
+Lock and match the payment, attempt, key and amount. A repeated identical result returns the stored outcome. Quarantine conflicting evidence. In one transaction, append the definitive observation, mark the payment `TERMINAL`, then post the resolution. The observation records the existing hold ID. Preserve unmatched observations for investigation; a later hold cannot authorize a posting against them. Never backdate a posting before its evidence.
 
 - Confirmed `PAID`: consume `HOLD` with one equal `DEBIT`, no `RELEASE`. Set `settled_at_sp` once and retain it through reversal.
 - Definitive non-settlement or proven unsent abort: close `HOLD` with one equal `RELEASE`, no debit. Set `FAILED` except for the eligible Tx-4 retry. Handle `EXPIRED_OR_CANCELED_BOLETO`, `INVALID_PAYEE_DATA`, `AMOUNT_CHANGED` and `ALREADY_PAID_ELSEWHERE` as refusals. For external payment also record `bill_external_settlements` with `paid_from = other_bank`, including detection at quote time without a hold.
@@ -123,7 +123,9 @@ Immediately before **each** transition to `DISPATCHING`, repeat the release chec
 
 On lease expiry in `DISPATCHING`, recovery asks the adapter to atomically fence the key, not merely look it up. If absent, insert `FENCED_UNSENT`. Return that durable proof on every repeat and permanently reject delayed owners with `DISPATCH_FENCED_UNSENT`. Tx-5 then posts `PROCESSING -> FAILED` and one `RELEASE`. If `ACCEPTED` won, reject fencing, return accepted status and retain the `HOLD` pending original-key reconciliation. Without a definitive answer retain the hold and retry the fence, never the send.
 
-After invalidation, close locked `RESERVED_UNSENT` members directly and fence every `DISPATCHING` key, including live owners. For each provably unsent reservation apply `PROCESSING -> FAILED` (`AMOUNT_CHANGED`) with one `RELEASE`. Preserve settled debits and reconcile accepted or uncertain sends without releasing on drift alone. Resume this cleanup after interruption from the persisted invalidation. Require linked replacements for unpaid work with fresh quotes, submission OTP and distinct approval OTP where required.
+For a local `RESERVED_UNSENT` abort, record `FENCED_UNSENT` on the original key before releasing the hold. Absence of an adapter row is not proof. If `ACCEPTED` won, retain the hold and reconcile instead.
+
+After invalidation, fence locked `RESERVED_UNSENT` members and every `DISPATCHING` key, including live owners. For each provably unsent reservation apply `PROCESSING -> FAILED` (`AMOUNT_CHANGED`) with one `RELEASE`. Preserve settled debits and reconcile accepted or uncertain sends without releasing on drift alone. Resume this cleanup after interruption from the persisted invalidation. Require linked replacements for unpaid work with fresh quotes, submission OTP and distinct approval OTP where required.
 
 | Interruption or boundary | Recovery action |
 | --- | --- |

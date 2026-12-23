@@ -36,11 +36,58 @@ def ledger(db: Connection) -> None:
     """)
 
 
+def _resolve(db: Connection, payment_id: str, at: datetime, *, paid: bool) -> None:
+    status = "PAID" if paid else "FAILED"
+    decision = "CONFIRMED_PAID" if paid else "DEFINITIVE_FAILED"
+    code = None if paid else "INVALID_PAYEE_DATA"
+    settled = at if paid else None
+    db.execute(
+        """
+        UPDATE payments SET dispatch_state = 'DISPATCHING',
+            attempt_id = 'attempt-' || payment_id, attempted_at_sp = %s
+        WHERE payment_id = %s
+        """,
+        (at, payment_id),
+    )
+    db.execute(
+        """
+        INSERT INTO adapter_acceptance
+        SELECT idempotency_key, company_id, 'ACCEPTED', attempted_at_sp, attempted_at_sp, '{}'
+        FROM payments WHERE payment_id = %s
+        """,
+        (payment_id,),
+    )
+    db.execute(
+        """
+        INSERT INTO reconciliation_logs (log_id, company_id, bill_id, payment_id,
+            attempt_id, idempotency_key, attempt_number, registry_quote_centavos,
+            principal_centavos, fine_centavos, interest_centavos, status,
+            provider_outcome, rejection_code, created_at_sp, settled_at_sp)
+        SELECT 'proof-' || payment_id, company_id, bill_id, payment_id,
+            attempt_id, idempotency_key, 1, amount_centavos, amount_centavos,
+            0, 0, %s, %s, %s, attempted_at_sp, %s
+        FROM payments WHERE payment_id = %s
+        """,
+        (decision, status, code, settled, payment_id),
+    )
+    db.execute(
+        """
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = %s,
+            rejection_code = %s, settled_at_sp = %s WHERE payment_id = %s
+        """,
+        (status, code, settled, payment_id),
+    )
+
+
 def test_only_matching_resolution_retires_hold(db: Connection) -> None:
     assert balance(db, COMPANY) == HELD
     db.execute("""
         INSERT INTO ledger_entries VALUES
-            ('second', 'clara-demo', 'q', 'HOLD', 9790, 0, '2026-12-22 02:00+00'),
+            ('second', 'clara-demo', 'q', 'HOLD', 9790, 0, '2026-12-22 02:00+00')
+    """)
+    _resolve(db, "p", datetime(2026, 12, 22, 3, tzinfo=UTC), paid=True)
+    db.execute("""
+        INSERT INTO ledger_entries VALUES
             ('debit', 'clara-demo', 'p', 'DEBIT', 10210, 0, '2026-12-22 03:00+00')
     """)
     assert balance(db, COMPANY) == {
@@ -48,6 +95,7 @@ def test_only_matching_resolution_retires_hold(db: Connection) -> None:
         "active_holds_centavos": 9790,
         "available_balance_centavos": 0,
     }
+    _resolve(db, "q", datetime(2026, 12, 22, 4, tzinfo=UTC), paid=False)
     db.execute("""
         INSERT INTO ledger_entries VALUES
             ('release', 'clara-demo', 'q', 'RELEASE', 9790, 9790, '2026-12-22 04:00+00')
@@ -73,6 +121,7 @@ def test_only_matching_resolution_retires_hold(db: Connection) -> None:
 
 
 def test_released_payment_cannot_be_held_again(db: Connection) -> None:
+    _resolve(db, "p", datetime(2026, 12, 22, 3, tzinfo=UTC), paid=False)
     db.execute("""
         INSERT INTO ledger_entries VALUES
             ('release', 'clara-demo', 'p', 'RELEASE', 10210, 20000, '2026-12-22 03:00+00')
@@ -136,6 +185,7 @@ def test_snapshot_once_per_company_and_local_day(db: Connection) -> None:
 def test_snapshot_includes_entries_through_its_timestamp(db: Connection) -> None:
     now = datetime(2026, 12, 22, 2, 59, tzinfo=UTC)
     tomorrow = now + timedelta(days=1)
+    _resolve(db, "p", tomorrow, paid=False)
     db.execute(
         """
         INSERT INTO ledger_entries VALUES
