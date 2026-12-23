@@ -1,10 +1,12 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from flask.testing import FlaskClient
-from psycopg import Connection
+from psycopg import Connection, errors
 
 from payables.app import create_app
+from payables.boletos import canonical, encoded_terms
 from payables.seed import DEMO_USERS, seed
 
 START = datetime(2026, 12, 21, 16, tzinfo=UTC)
@@ -12,11 +14,11 @@ CSRF = {"csrf_token": "guard-token"}
 BOLETO = "00090000010000000000000000000018616670000010001"
 
 
-def _login(client: FlaskClient, role: str) -> None:
+def _login(client: FlaskClient, role: str, company: str = "clara-demo") -> None:
     user_id, email = DEMO_USERS[role]
     with client.session_transaction() as session:
         session.update(
-            company_id="clara-demo", user_id=user_id, email=email, role=role, **CSRF
+            company_id=company, user_id=user_id, email=email, role=role, **CSRF
         )
 
 
@@ -27,13 +29,18 @@ def _at(client: FlaskClient, seconds: int) -> None:
 
 
 @pytest.fixture
-def review(db: Connection, database_url: str):
+def client(db: Connection, database_url: str):
     seed(db)
     db.commit()
     app = create_app(database_url)
     app.testing = True
     client = app.test_client()
     _at(client, 0)
+    return client
+
+
+@pytest.fixture
+def review(client: FlaskClient):
     _login(client, "operator")
     draft = client.post("/drafts", data=CSRF).json["draft_id"]
     form = {**CSRF, "payment_code": BOLETO, "expense_details": "supplies"}
@@ -92,8 +99,32 @@ def _still_draft(db: Connection) -> None:
     """).fetchone()
 
 
-def test_requester_cannot_cancel_a_payment_with_a_hold(review, db: Connection) -> None:
-    client, path, _ = review
+def _still_pending(db: Connection, payment_id: str) -> None:
+    assert db.execute(
+        """SELECT status, designated_approver_id, rejection_code, approved_by_user_id,
+                  approved_at_sp, authorized_at_sp, attempt_id, dispatch_state
+           FROM payments WHERE company_id = 'clara-demo' AND payment_id = %s""",
+        (payment_id,),
+    ).fetchone() == (
+        "PENDING_APPROVAL",
+        DEMO_USERS["approver"][0],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    assert not db.execute("""
+        SELECT 1 FROM payment_otp WHERE action = 'approve'
+        UNION ALL SELECT 1 FROM authorization_receipts WHERE action = 'approve'
+        UNION ALL SELECT 1 FROM outbox_events
+            WHERE event_name IN ('ap_payment_approved', 'ap_payment_rejected')
+    """).fetchone()
+
+
+def test_hold_blocks_cancel_reject_and_approval(review, db: Connection) -> None:
+    client, path, form = review
     payment = _confirm(review, _issue(review)).json
     assert payment["status"] == "PENDING_APPROVAL"
     db.execute(
@@ -103,10 +134,126 @@ def test_requester_cannot_cancel_a_payment_with_a_hold(review, db: Connection) -
     )
     db.commit()
     _reject(client.post(f"{path}/cancel", data=CSRF), 409, "NOT_CANCELABLE")
+    _login(client, "approver")
+    _reject(
+        client.post(f"{path}/reject", data={**CSRF, "reason": "OTHER"}),
+        409,
+        "PAYMENT_RESERVED",
+    )
+    _reject(
+        client.post(f"{path}/code", data={**form, "action": "approve"}),
+        409,
+        "PAYMENT_RESERVED",
+    )
+    _still_pending(db, payment["payment_id"])
     assert db.execute("""
-        SELECT status, entry_type, amount_centavos FROM payments
-        JOIN ledger_entries USING (company_id, payment_id, amount_centavos)
-    """).fetchall() == [("PENDING_APPROVAL", "HOLD", 10001)]
+        SELECT payment_id, entry_type, amount_centavos FROM ledger_entries
+        WHERE entry_type <> 'FUNDING'
+    """).fetchall() == [(payment["payment_id"], "HOLD", 10001)]
+    _login(client, "operator")
+    draft = client.post("/drafts", data=CSRF).json["draft_id"]
+    _reject(
+        client.post(f"/drafts/{draft}/lookup", data={**CSRF, "payment_code": BOLETO}),
+        409,
+        "BILL_UNAVAILABLE",
+    )
+
+
+def test_same_amount_and_due_date_cannot_substitute_a_different_boleto(
+    review, db: Connection
+) -> None:
+    client, path, form = review
+    assert _confirm(review, _issue(review)).json["status"] == "PENDING_APPROVAL"
+    replacement = canonical("00190000330000000000000000000000116670000010001")
+    assert encoded_terms(replacement) == encoded_terms(BOLETO)
+    with (
+        pytest.raises(errors.CheckViolation, match="Immutable data in bills"),
+        db.transaction(),
+    ):
+        db.execute(
+            "UPDATE bills SET payment_code=%s, canonical_payment_code=%s WHERE bill_id='bill-1'",
+            (replacement, replacement),
+        )
+    # The capture copy is separate from the immutable bill. Refuse a mismatched pair.
+    db.execute("UPDATE payment_drafts SET canonical_payment_code=%s", (replacement,))
+    db.commit()
+    _login(client, "approver")
+    _reject(
+        client.post(f"{path}/code", data={**form, "action": "approve"}),
+        409,
+        "TERMS_CHANGED",
+    )
+    assert db.execute(
+        "SELECT canonical_payment_code FROM bills WHERE bill_id='bill-1'"
+    ).fetchone() == (BOLETO,)
+    assert not db.execute(
+        "SELECT 1 FROM authorization_receipts WHERE action='approve'"
+    ).fetchone()
+
+
+def test_legacy_pending_payment_requires_review_quote(
+    client: FlaskClient, db: Connection
+) -> None:
+    sample = (Path(__file__).resolve().parents[1] / "fixtures/dashboard.sql").read_text(
+        encoding="utf-8"
+    )
+    db.execute(sample)
+    db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled = true")
+    db.execute("UPDATE companies SET ap_scheduled_payments_enabled = true")
+    db.commit()
+    _at(client, 2 * 86400)  # Dec 23, after submission and before Dec 24 settlement.
+    _login(client, "approver")
+    path = "/payments/dashboard-6"
+    assert db.execute("""
+        SELECT status, is_scheduled, review_quote_id FROM payments WHERE payment_id = 'dashboard-6'
+    """).fetchone() == ("PENDING_APPROVAL", True, None)
+    form = {**CSRF, "action": "approve"}
+    _reject(client.post(f"{path}/code", data=form), 409, "REVIEW_REQUIRED")
+    confirm = {
+        **form,
+        "challenge_id": "00000000-0000-4000-8000-000000000001",
+        "code": "12345",
+    }
+    _reject(client.post(f"{path}/confirm", data=confirm), 409, "REVIEW_REQUIRED")
+    _still_pending(db, "dashboard-6")
+    assert not db.execute("""
+        SELECT 1 FROM ledger_entries WHERE payment_id = 'dashboard-6'
+        UNION ALL SELECT 1 FROM adapter_acceptance
+        UNION ALL SELECT 1 FROM registry_quotes
+    """).fetchone()
+
+
+def test_foreign_session_cannot_use_matching_demo_identities(
+    review, db: Connection
+) -> None:
+    client, path, _ = review
+    payment = _confirm(review, _issue(review)).json
+    db.execute("""
+        INSERT INTO companies (company_id, name, document_cnpj, segment, size, user_count,
+            approval_rule, pays_by_file_other_bank, daily_limit_centavos, balance_centavos)
+        SELECT 'foreign', 'Other company', '12345678000195', segment, size, 3,
+            'none', false, daily_limit_centavos, 0 FROM companies WHERE company_id = 'clara-demo'
+    """)
+    db.execute("""
+        INSERT INTO users (company_id, user_id, email, role, password_hash)
+        SELECT 'foreign', user_id, email, role, password_hash FROM users WHERE company_id = 'clara-demo'
+    """)
+    db.commit()
+    for role, url, data in (
+        ("admin", "/approval-settings", {"approval_rule": "none"}),
+        ("approver", f"{path}/reject", {"reason": "OTHER"}),
+        ("operator", f"{path}/cancel", {}),
+    ):
+        _login(client, role, "foreign")
+        read_url = "/approval-settings" if role == "admin" else f"{path}/approval"
+        assert client.get(read_url).status_code == 403
+        _login(client, role, "foreign")
+        assert client.post(url, data={**CSRF, **data}).status_code == 403
+    assert db.execute("""
+        SELECT approval_rule, approver_user_id FROM companies WHERE company_id = 'clara-demo'
+    """).fetchone() == ("one_approver", DEMO_USERS["approver"][0])
+    assert not db.execute("SELECT 1 FROM approval_policy_audit_logs").fetchone()
+    _still_pending(db, payment["payment_id"])
 
 
 def test_code_expires_at_120_seconds(review, db: Connection) -> None:

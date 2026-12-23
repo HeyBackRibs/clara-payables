@@ -1,11 +1,10 @@
 """Approval HTTP commands. All evidence and OTP failures commit with the decision."""
 
-from flask import abort, current_app, request, session
+from flask import abort, request, session
 
 from . import authorization, otp, policy
-from .calendar import SP
 from .capture import _MESSAGES, _audit, _event
-from .decisions import DecisionError
+from .decisions import DecisionError, decision_time
 
 _FIELDS = {
     "settings": {"approval_rule", "approver_user_id"},
@@ -33,16 +32,17 @@ _ERRORS = {
     "PAYMENT_NOT_FOUND": "Payment not found.",
     "NOT_PENDING_APPROVAL": "This payment is no longer waiting for approval.",
     "NOT_CANCELABLE": "This payment cannot be canceled.",
+    "PAYMENT_RESERVED": "Funds are reserved or dispatch has started. This payment cannot be changed.",
 }
 
 
-def _decide(conn, p, user, op, form, now, scheduled_enabled, audit):
+def _decide(conn, p, user, op, form, now):
     company, pid = p["company_id"], p["payment_id"]
-    if op in ("code", "confirm"):
-        return authorization.authorize(
-            conn, p, user, op, form, now, scheduled_enabled, audit
-        )
     status = p["display_status"]
+    if op in ("cancel", "reject", "reassign"):
+        authorization.require_unreserved(
+            conn, p, "NOT_CANCELABLE" if op == "cancel" else "PAYMENT_RESERVED"
+        )
     if op == "reassign":
         policy.reassign(conn, company, user, p, form.get("approver_user_id"), now)
     elif op == "reset":
@@ -77,15 +77,7 @@ def _decide(conn, p, user, op, form, now, scheduled_enabled, audit):
         )
         status = "REJECTED"
     elif op == "cancel":
-        if (
-            status not in ("PENDING_APPROVAL", "AUTHORIZED", "SCHEDULED")
-            or p["dispatch_state"]
-        ):
-            raise DecisionError("NOT_CANCELABLE")
-        if conn.execute(
-            "SELECT 1 FROM ledger_entries WHERE company_id=%s AND payment_id=%s AND entry_type IN ('HOLD','DEBIT')",
-            (company, pid),
-        ).fetchone():
+        if status not in ("PENDING_APPROVAL", "AUTHORIZED", "SCHEDULED"):
             raise DecisionError("NOT_CANCELABLE")
         conn.execute(
             "UPDATE payments SET status='CANCELED' WHERE company_id=%s AND payment_id=%s",
@@ -116,7 +108,6 @@ def handle(conn, company, operation, payment_id):
     error = None
     mode = form.get("action") if operation in ("code", "confirm") else operation
     label = f"{mode}_{operation}" if mode in ("submit", "approve") else operation
-    now = None
     try:
         if writing and (
             form.keys() - _FIELDS[operation] - {"csrf_token"}
@@ -141,32 +132,33 @@ def handle(conn, company, operation, payment_id):
                FROM global_flags g CROSS JOIN companies c WHERE c.company_id=%s FOR SHARE OF g""",
             (company,),
         ).fetchone()
-        clock = current_app.config["QUOTE_CLOCK"]()
-        if clock.utcoffset() is None:
-            raise DecisionError("CALENDAR_UNAVAILABLE")
-        now = clock.astimezone(SP)
-        if not writing:
+        if operation in ("code", "confirm"):
+            result = authorization.authorize(
+                conn, p, user, operation, form, bool(flags and flags[0]), audit
+            )
+        elif not writing:
+            now = decision_time()
             return (
                 policy.settings(conn, company, role == "admin", now)
                 if operation == "settings"
                 else authorization.details(p, now)
             )
-        if operation == "settings":
+        elif operation == "settings":
             if role != "admin":
                 raise DecisionError("FORBIDDEN", 403)
+            audit["at"] = decision_time()
             policy.save(
                 conn,
                 company,
                 user,
                 form.get("approval_rule"),
                 form.get("approver_user_id"),
-                now,
+                audit["at"],
             )
             result = {"status": "SAVED"}
         else:
-            result = _decide(
-                conn, p, user, operation, form, now, bool(flags and flags[0]), audit
-            )
+            audit["at"] = decision_time()
+            result = _decide(conn, p, user, operation, form, audit["at"])
     except DecisionError as exc:
         error = str(exc)
         result = (
@@ -183,7 +175,6 @@ def handle(conn, company, operation, payment_id):
             p["rail"] if p else "unselected",
             p["payment_id"] if p else None,
             error,
-            at=now,
             **audit,
         )
     return result

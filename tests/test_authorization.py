@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Barrier
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -418,6 +419,38 @@ def test_fresh_quote_supersedes_code_and_old_policy_cannot_be_confirmed(
     assert _events(db, "ap_payment_submitted") == []
 
 
+@pytest.mark.parametrize(
+    "now, age, error",
+    [(NOW, 119, "OTP_EXPIRED"), (NOW.replace(hour=17), 0, "TERMS_CHANGED")],
+)
+def test_approval_rechecks_time_after_waiting_for_requester(
+    client: FlaskClient, db: Connection, now: datetime, age: int, error: str
+) -> None:
+    client.application.config["QUOTE_CLOCK"] = lambda: now
+    pending = _pending(client)
+    _sign_in(client, "approver")
+    approve = _challenge(client, pending, "approve")
+    path = f"/payments/{pending['payment_id']}/confirm"
+    now += timedelta(seconds=age)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.transaction():
+            db.execute("SELECT 1 FROM users WHERE user_id = 'demo-001' FOR UPDATE")
+            confirmation = pool.submit(client.post, path, data={**CSRF, **approve})
+            deadline = monotonic() + 5
+            while not db.execute("""
+                SELECT 1 FROM pg_locks
+                WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            """).fetchone():
+                assert not confirmation.done() and monotonic() < deadline
+            now += timedelta(seconds=1)
+        response = confirmation.result(timeout=5)
+    assert (response.status_code, response.json["error"]) == (409, error)
+    assert db.execute("""
+        SELECT status, approved_by_user_id, approved_at_sp, authorized_at_sp FROM payments
+    """).fetchall() == [("PENDING_APPROVAL", None, None, None)]
+    assert _events(db, "ap_payment_approved") == []
+
+
 def test_late_approval_rollover_requires_cancel_and_fresh_terms(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -591,9 +624,38 @@ def test_pending_rejection_requires_a_reason_without_otp(
         )
     assert _events(db, "ap_payment_rejected") == []
     assert _post(client, path, reason="WRONG_PAYEE")["status"] == "REJECTED"
+    _sign_in(client, "operator")
+    client.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(days=1)
+    fresh = _pending(client)
+    assert fresh["draft_id"] != review["draft_id"]
+    assert fresh["payment_id"] != payment
+    assert fresh["quote_id"] != review["quote_id"]
     assert db.execute("""
-        SELECT status, rejection_code, approved_at_sp, authorized_at_sp FROM payments
-    """).fetchall() == [("REJECTED", "WRONG_PAYEE", None, None)]
+        SELECT payment_id, status, rejection_code, review_quote_id::text,
+               amount_centavos, effective_settlement_date::text, approved_at_sp, authorized_at_sp
+        FROM payments ORDER BY status
+    """).fetchall() == [
+        (
+            fresh["payment_id"],
+            "PENDING_APPROVAL",
+            None,
+            fresh["quote_id"],
+            10204,
+            "2026-12-22",
+            None,
+            None,
+        ),
+        (
+            payment,
+            "REJECTED",
+            "WRONG_PAYEE",
+            review["quote_id"],
+            10001,
+            "2026-12-21",
+            None,
+            None,
+        ),
+    ]
     assert _events(db, "ap_payment_rejected") == [
         {
             "payment_id": payment,

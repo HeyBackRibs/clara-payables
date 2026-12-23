@@ -7,7 +7,7 @@ from psycopg.rows import dict_row
 
 from . import boletos, calendar, drafts, otp, policy, registry
 from .capture import _audit, _event, _quote_event
-from .decisions import DecisionError
+from .decisions import DecisionError, decision_time
 
 
 def payment(conn, company, payment_id):
@@ -24,10 +24,11 @@ def payment(conn, company, payment_id):
             """SELECT p.*, b.canonical_payment_code, q.rejection_code AS quote_error,
                       coalesce(i.payee_name, b.payee_name) AS payee_name,
                       coalesce(d.source, b.source) AS source, d.expense_details,
+                      d.canonical_payment_code AS reviewed_code,
                       coalesce(q.payee_document, b.payee_document) AS payee_document,
                       coalesce(q.due_date, b.due_date) AS due_date,
                       coalesce(q.principal_centavos, b.amount_centavos) AS principal,
-                      coalesce(q.fine_centavos, 0) AS fine, coalesce(q.interest_centavos, 0) AS interest,
+                      q.fine_centavos AS fine, q.interest_centavos AS interest,
                       coalesce(q.quote_centavos, p.amount_centavos) AS total,
                       coalesce(q.requested_date, p.requested_date) AS requested,
                       coalesce(q.settlement_date, p.effective_settlement_date) AS settlement,
@@ -58,15 +59,17 @@ def details(p, now):
     return {
         "payment_id": p["payment_id"],
         "status": p["display_status"],
-        "quote_id": str(p["review_quote_id"]) if p["review_quote_id"] else None,
+        "quote_id": str(p["review_quote_id"])
+        if p["review_quote_id"] and not p["quote_error"]
+        else None,
         "requester_email": p["requester_email"],
         "approver_email": p["approver_email"],
         "payee_name": p["payee_name"],
         "payee_document": p["payee_document"],
         "rail": p["rail"],
         "principal_centavos": str(p["principal"]),
-        "fine_centavos": str(p["fine"]),
-        "interest_centavos": str(p["interest"]),
+        "fine_centavos": str(p["fine"]) if p["fine"] is not None else None,
+        "interest_centavos": str(p["interest"]) if p["interest"] is not None else None,
         "amount_centavos": str(p["total"]),
         "settlement_date": p["settlement"].isoformat(),
         "due_date": p["due_date"].isoformat(),
@@ -99,13 +102,23 @@ def permitted(p, user, role, operation):
     return operation == "invalidate" and (owner or approver)
 
 
-def _review(conn, p, action, now, scheduled_enabled, audit):
+def require_unreserved(conn, p, error="PAYMENT_RESERVED"):
+    if (
+        p["dispatch_state"]
+        or conn.execute(
+            """SELECT 1 FROM ledger_entries WHERE company_id=%s AND payment_id=%s
+           AND entry_type IN ('HOLD','DEBIT')""",
+            (p["company_id"], p["payment_id"]),
+        ).fetchone()
+    ):
+        raise DecisionError(error)
+
+
+def _lock_review(conn, p, action, scheduled_enabled):
+    if p["rule"] not in ("none", "one_approver"):
+        raise DecisionError("UNSUPPORTED_APPROVAL_POLICY")
     if action == "submit":
-        if (
-            p["display_status"] != "DRAFT"
-            or p["submitted_at_sp"]
-            or not p["review_quote_id"]
-        ):
+        if p["display_status"] != "DRAFT" or p["submitted_at_sp"]:
             raise DecisionError("REVIEW_REQUIRED")
     elif (
         p["display_status"] != "PENDING_APPROVAL"
@@ -115,12 +128,15 @@ def _review(conn, p, action, now, scheduled_enabled, audit):
     ):
         raise DecisionError("NOT_PENDING_APPROVAL")
     if (
-        p["quote_error"]
+        not p["review_quote_id"]
+        or p["quote_error"]
         or not p["settlement"]
         or not p["requested"]
-        or p["dispatch_state"]
     ):
         raise DecisionError("REVIEW_REQUIRED")
+    if p["reviewed_code"] != p["canonical_payment_code"]:
+        raise DecisionError("TERMS_CHANGED")
+    require_unreserved(conn, p)
     if p["scheduled"] and not scheduled_enabled:
         raise DecisionError("SCHEDULING_DISABLED")
     if p["approver"] == p["requester_user_id"]:
@@ -143,6 +159,14 @@ def _review(conn, p, action, now, scheduled_enabled, audit):
         raise DecisionError(str(exc)) from exc
     if not bill or bill["bill_id"] != p["bill_id"]:
         raise DecisionError("BILL_UNAVAILABLE")
+    return bill
+
+
+def _review(conn, p, action, bill, now, audit):
+    if p["locked_until_sp"] and p["locked_until_sp"] > now:
+        raise DecisionError("OTP_LOCKED", 423)
+    if p["submitted_at_sp"] and p["submitted_at_sp"] > now:
+        raise DecisionError("TERMS_CHANGED")
     try:
         effective, audit["version"] = calendar.resolve(conn, p["requested"], now)
     except ValueError as exc:
@@ -172,7 +196,7 @@ def _review(conn, p, action, now, scheduled_enabled, audit):
         digest != p["authorized_terms_hash"] or p["total"] != p["amount_centavos"]
     ):
         raise DecisionError("TERMS_CHANGED")
-    return bill, digest
+    return digest
 
 
 def _requote(conn, p, bill, user, now, version):
@@ -282,7 +306,7 @@ def _record(conn, p, action, digest, now):
     return "AUTHORIZED" if final and not p["scheduled"] else status
 
 
-def authorize(conn, p, user, operation, form, now, scheduled_enabled, audit):
+def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
     action = form.get("action")
     company, pid = p["company_id"], p["payment_id"]
     challenge = form.get("challenge_id", "")
@@ -301,12 +325,11 @@ def authorize(conn, p, user, operation, form, now, scheduled_enabled, audit):
         str(p["review_quote_id"]) if p["review_quote_id"] else None
     ):
         raise DecisionError("REVIEW_REQUIRED")
-    if p["locked_until_sp"] and p["locked_until_sp"] > now:
-        raise DecisionError("OTP_LOCKED", 423)
-    if p["submitted_at_sp"] and p["submitted_at_sp"] > now:
-        raise DecisionError("TERMS_CHANGED")
     try:
-        bill, digest = _review(conn, p, action, now, scheduled_enabled, audit)
+        bill = _lock_review(conn, p, action, scheduled_enabled)
+        # Waiting for a membership or payment lock can cross expiry or cutoff.
+        audit["at"] = now = decision_time()
+        digest = _review(conn, p, action, bill, now, audit)
     except DecisionError:
         if operation == "confirm":
             otp.invalidate(conn, company, pid, user, challenge)
