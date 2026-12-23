@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from threading import Barrier
 
 import pytest
 from flask.testing import FlaskClient
@@ -6,6 +9,7 @@ from psycopg import Connection
 from psycopg.errors import CheckViolation
 
 from payables.app import create_app
+from payables.db import connect
 from payables.seed import DEMO_USERS, seed
 
 QUOTE = "/mock-registry/boletos/quote"
@@ -155,6 +159,55 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
     ):
         with pytest.raises(CheckViolation), db.transaction():
             db.execute(statement)
+    _assert_review_only(db)
+
+
+@pytest.mark.parametrize(
+    ("code", "due", "monday_total", "tuesday_total"),
+    [
+        ("00190000330000000000000000000000116710000010001", 25, 10210, 10213),
+        ("00190000330000000000000000000000716720000010001", 26, 10207, 10210),
+    ],
+)
+def test_mock_rolls_settlement_not_printed_due_date(
+    client: FlaskClient,
+    db: Connection,
+    code: str,
+    due: int,
+    monday_total: int,
+    tuesday_total: int,
+) -> None:
+    db.execute(
+        """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+               canonical_payment_code, due_date, amount_centavos, fine_centavos,
+               daily_interest_centavos, payee_name, payee_document)
+           VALUES ('clara-demo', 'closed-due', 'boleto', 'typed', %s, %s, %s,
+                   10001, 200, 3, 'Loja Demo', '00000000000004')""",
+        (code, code, f"2026-12-{due}"),
+    )
+    db.commit()
+    draft = client.post("/drafts", data=CSRF).json["draft_id"]
+    for action in ("lookup", "save"):
+        assert (
+            client.post(
+                f"/drafts/{draft}/{action}", data={**CSRF, "payment_code": code}
+            ).status_code
+            == 200
+        )
+
+    # REQ-006 counts calendar days from the unadjusted due date.
+    for day, effective, total in ((due, 28, monday_total), (29, 29, tuesday_total)):
+        client.application.config["QUOTE_CLOCK"] = lambda day=day: datetime(
+            2026, 12, day, 15, tzinfo=UTC
+        )
+        quote = client.post(
+            QUOTE, data={**NOW, "draft_id": draft, "canonical_payment_code": code}
+        ).json
+        assert quote["due_date"] == f"2026-12-{due}"
+        assert quote["settlement_date"] == f"2026-12-{effective}"
+        assert quote["days_late"] == effective - due
+        assert quote["fine_centavos"] == "200"
+        assert quote["quote_centavos"] == str(total)
     _assert_review_only(db)
 
 
@@ -356,6 +409,131 @@ def test_registry_failures_record_each_call_but_only_one_external_settlement(
     assert not db.execute("""
         SELECT 1 FROM outbox_events WHERE event_name = 'ap_registry_quote_fetched'
     """).fetchone()
+    _assert_review_only(db)
+
+
+def test_concurrent_reviews_record_external_payment_once(
+    client: FlaskClient, db: Connection, saved: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db.execute("""
+        INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
+        VALUES ('clara-demo', 'bill-1', 'ALREADY_PAID_ELSEWHERE')
+    """)
+    db.commit()
+    ready = Barrier(2, timeout=5)
+
+    @contextmanager
+    def synchronized_connect(dsn):
+        with connect(dsn) as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            ready.wait()
+            yield conn
+
+    def review(operator: FlaskClient) -> str:
+        _sign_in(operator, "operator")
+        response = operator.post(QUOTE, data={**NOW, "draft_id": saved["draft_id"]})
+        assert response.status_code == 409
+        return response.json["error"]
+
+    monkeypatch.setattr("payables.app.connect", synchronized_connect)
+    operators = [client.application.test_client() for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        errors = sorted(pool.map(review, operators, timeout=15))
+    assert errors == ["ALREADY_PAID_ELSEWHERE", "BILL_UNAVAILABLE"]
+    assert db.execute("""
+        SELECT payment_id, rejection_code FROM registry_quotes
+    """).fetchall() == [(saved["payment_id"], "ALREADY_PAID_ELSEWHERE")]
+    assert db.execute("""
+        SELECT company_id, bill_id, paid_from, detected_source FROM bill_external_settlements
+    """).fetchall() == [("clara-demo", "bill-1", "other_bank", "registry_quote")]
+    assert db.execute("""
+        SELECT draft_id, accepted, rejection_code FROM boundary_audit_logs
+        WHERE action = 'quote' AND boundary = 'validation' ORDER BY rejection_code
+    """).fetchall() == [(saved["draft_id"], False, error) for error in errors]
+    _assert_review_only(db)
+
+
+def test_only_owner_can_review_and_link_legacy_payment_draft(
+    client: FlaskClient, db: Connection
+) -> None:
+    db.execute("""
+        INSERT INTO payments (company_id, payment_id, bill_id, draft_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+        VALUES ('clara-demo', 'legacy', 'bill-2', 'draft-legacy', 'demo-001',
+                'legacy', 'terms', 9790, 'boleto', 'web', 'DRAFT');
+        UPDATE users SET role = 'operator' WHERE role = 'admin'
+    """)
+    db.commit()
+    form = {**NOW, "draft_id": "draft-legacy", "canonical_payment_code": OTHER}
+    other = client.application.test_client()
+    _sign_in(other, "admin")
+    with other.session_transaction() as session:
+        session["role"] = "operator"
+    _reject(other, form, 404, "DRAFT_NOT_FOUND")
+    assert not db.execute("SELECT 1 FROM payment_drafts").fetchone()
+    assert not db.execute("SELECT 1 FROM registry_quotes").fetchone()
+
+    ids = set()
+    for _ in range(2):
+        response = client.post(QUOTE, data=form)
+        assert response.status_code == 200
+        assert response.json["payment_id"] == "legacy"
+        assert response.json["bill_id"] == "bill-2"
+        ids.add(response.json["quote_id"])
+    assert len(ids) == 2
+    assert db.execute("""
+        SELECT company_id, requester_user_id, draft_id, payment_id, source, canonical_payment_code
+        FROM payment_drafts
+    """).fetchall() == [
+        ("clara-demo", "demo-001", "draft-legacy", "legacy", "upload", OTHER)
+    ]
+    assert db.execute("""
+        SELECT a.audit_id FROM boundary_audit_logs a JOIN registry_quotes q
+          ON a.audit_id = q.quote_id::text AND a.company_id = q.company_id
+         AND a.payment_id = q.payment_id
+        WHERE a.action = 'quote' AND a.accepted AND a.draft_id = 'draft-legacy'
+          AND a.payment_id = 'legacy' AND q.bill_id = 'bill-2' ORDER BY a.audit_id
+    """).fetchall() == sorted((key,) for key in ids)
+    _assert_review_only(db)
+
+
+def test_newly_captured_bill_has_no_late_charges_on_or_after_due_date(
+    client: FlaskClient, db: Connection
+) -> None:
+    code = "00190000330000000000000000000000116700000001999"
+    draft = client.post("/drafts", data=CSRF).json["draft_id"]
+    form = {**CSRF, "payment_code": code}
+    lookup = client.post(f"/drafts/{draft}/lookup", data=form)
+    assert lookup.status_code == 200
+    assert lookup.json["bill"] is None
+    fields = {
+        "payee_name": "Gráfica Ipê",
+        "payee_document": "00000000000004",
+        "amount": "19,99",
+        "due_date": "2026-12-24",
+    }
+    saved = client.post(f"/drafts/{draft}/save", data={**form, **fields})
+    assert saved.status_code == 200
+    review = {**NOW, "draft_id": draft, "canonical_payment_code": code}
+    for day, late in ((24, 0), (28, 4)):
+        instant = datetime(2026, 12, day, 16, tzinfo=UTC)
+        client.application.config["QUOTE_CLOCK"] = lambda instant=instant: instant
+        response = client.post(QUOTE, data=review)
+        assert response.status_code == 200
+        quote = response.json
+        assert quote["bill_id"] == saved.json["bill_id"]
+        assert quote["days_late"] == late
+        assert quote["principal_centavos"] == quote["quote_centavos"] == "1999"
+        assert (
+            quote["fine_centavos"]
+            == quote["daily_interest_centavos"]
+            == quote["interest_centavos"]
+            == "0"
+        )
+    assert db.execute("""
+        SELECT settlement_date::text, quote_centavos FROM registry_quotes
+        WHERE fine_centavos = 0 AND interest_centavos = 0 ORDER BY settlement_date
+    """).fetchall() == [("2026-12-24", 1999), ("2026-12-28", 1999)]
     _assert_review_only(db)
 
 

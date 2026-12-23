@@ -104,12 +104,23 @@ day. Interest counts calendar days, including weekends. The sample XML
 settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three
 days of R$ 0,03 interest: **R$ 102,10**.
 
-For failure testing on a disposable database, set a per-bill response
-and review the sample draft again:
+This is the [REQ-006](artifacts/current-mvp/prd.md#canonical-requirements-registry-frozen-ids)
+mock formula, not a live bank tariff. The calendar rolls the settlement
+date only. A boleto due on a Saturday and settled on Monday counts two
+days late in this mock. Confirm the provider's treatment of closed-day
+due dates before any live use. Manually entered bills without supplied
+late charges use zero fine and zero daily interest.
+
+For failure testing, run this on a disposable database before reviewing
+the sample draft:
 
 ```sql
 INSERT INTO mock_quote_failures VALUES ('clara-demo', 'bill-1', 'REGISTRY_TIMEOUT');
--- Remove the fault to retry normally.
+```
+
+After the timeout, remove the fault and select **Review** again:
+
+```sql
 DELETE FROM mock_quote_failures WHERE company_id = 'clara-demo' AND bill_id = 'bill-1';
 ```
 
