@@ -14,6 +14,12 @@
 - **Reconciliation log:** Append an immutable log entry for every payment attempt (batch id, boleto id, idempotency key, registry quote, status, rejection code, timestamps) so every movement can be reconciled.
 - **Ponytail:** Keep Ponytail in `lite` (or `off` inside payment core). Never trim financial edge-case tests, idempotency guards, or reconciliation logs.
 
+## Before requesting payment review
+- For each changed transition, use the [engineering contract](../docs/engineering/current-mvp-design.md). Exercise the allowed edge, a forbidden edge, an identical retry after a lost response, and a changed payload or actor. Assert persisted state, exact ledger delta and event/receipt counts, including evidence on denial.
+- Where operations compete, use independent PostgreSQL sessions and bounded synchronization, not sleeps. Test a hold, revocation, expiry or cutoff **between** review and confirmation. For mixed results, keep the paid sibling intact, release only definitive failures, and retain the unknown member's claim and hold until original-key reconciliation.
+- Check existing SQL constraints/triggers, Flask `before_request`, service guards and tests before adding another safeguard. Cite the enforcing path and regression in the PR; distinguish schema guarantees from application checks. Update `.headgate.yml` context if a cited guarantee changes.
+- Run the affected test modules plus `./scripts/verify.sh --changed`. Mark a small, representative regression `preflight` when a new failure class needs fast feedback. CI runs the full suite; preflight is not launch qualification.
+
 ## Workflow & Deliverables Hygiene
 - **Commits:** Make small, atomic commits from the start. NEVER squash, amend, or rebase away real model mistakes; preserve a clean traceable commit showing a real model error and its fix.
 - **AI session history:** Always launch OMP via `./scripts/omp-build.sh` or `./scripts/omp-live.sh` so transcripts stay inside `./.omp-sessions/`. Before submission, run `./scripts/omp-export-sessions.sh` to generate browsable HTML transcripts in `./docs/ai-sessions/`.
