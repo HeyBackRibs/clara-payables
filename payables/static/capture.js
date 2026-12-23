@@ -88,22 +88,18 @@
     check.disabled = true;
     for (const input of bill.elements) input.readOnly = !!result.bill;
     const amount = result.bill?.amount_centavos ?? result.encoded_amount_centavos;
-    const due = result.bill?.due_date ?? result.encoded_due_date;
     if (amount) {
       const cents = amount.padStart(3, '0');
       fields.amount.value = `${cents.slice(0, -2)},${cents.slice(-2)}`;
       fields.amount.readOnly = true;
     }
-    if (due) {
-      fields.due_date.value = due;
-      fields.due_date.readOnly = true;
-    }
     if (result.bill) {
+      fields.due_date.value = result.bill.due_date;
       fields.payee_document.value = result.bill.payee_document;
       fields.payee_name.value = result.bill.payee_name || '';
       status.textContent = saved ? `Saved draft · ${result.source === 'upload' ? 'Uploaded' : 'Typed'}` : 'Boleto found in this workspace.';
     } else {
-      status.textContent = 'New boleto. Enter the details shown on the document.';
+      status.textContent = 'New boleto. Enter the payee and the due date printed on the document.';
     }
     if (saved) fields.expense_details.value = result.expense_details;
     bill.disabled = false;

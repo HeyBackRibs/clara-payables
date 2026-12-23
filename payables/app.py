@@ -106,7 +106,9 @@ def create_app(dsn: str | None = None) -> Flask:
             request.max_content_length = MAX_BYTES + 1
         if (
             "company_id" in request.args
-            or (not upload and "company_id" in request.form)
+            or (
+                request.method == "POST" and not upload and "company_id" in request.form
+            )
             or "X-Company-Id" in request.headers
         ):
             abort(403)
@@ -243,8 +245,15 @@ def create_app(dsn: str | None = None) -> Flask:
         if action == "upload":
             with connect(dsn) as conn:
                 require_operator(conn)
-            # A slow client must not hold up account revocation or any financial lock.
-            upload = read_upload()
+                can_upload = conn.execute(
+                    """SELECT 1 FROM public.payment_drafts
+                       WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
+                         AND status = 'DRAFT' AND payment_id IS NULL""",
+                    (_COMPANY, user, draft_id),
+                ).fetchone()
+            # Skip extraction on denial; classify and audit it under the same locks as success.
+            if can_upload:
+                upload = read_upload()
         with connect(dsn) as conn:
             # Acquire the company lock before any foreign key can take a key-share lock.
             conn.execute(

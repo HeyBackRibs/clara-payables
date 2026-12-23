@@ -47,9 +47,11 @@ Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose
 
 The demo checks the currency and all four check digits. Existing obligations
 supply their saved details. For a new code, enter the payee name and CPF or
-CNPJ. The code fills in the principal and due date when present (using
-the due-date cycle that began on 22 February 2025). Copy any missing values
-from the document. Add optional expense details, then choose **Save Draft**.
+CNPJ. The code fills in the principal when present. Enter the printed due
+date: the same factor can refer to two dates, 9,000 days apart, because
+the numbering restarted on 22 February 2025. Either matching date is valid.
+Copy any missing amount from the document. Add optional expense details,
+then choose **Save Draft**.
 Open a saved draft from its payee name in **Drafts** to inspect or cancel
 it. Canceling a saved draft leaves a canceled record in Overview. Only its
 operator can manage it. Closing the editor never cancels a saved draft,
@@ -57,6 +59,10 @@ even if a connection error hid the save confirmation. The same boleto
 cannot have two open drafts or be recaptured while awaiting approval,
 scheduled, in progress or settled. An upgrade with duplicate live drafts must be
 reconciled before applying the unique draft constraint.
+If an older demo contains a boleto with different check digits but the
+same underlying data, capture blocks that code rather than creating a
+second bill. Existing payments stay intact. Use a fresh disposable database
+for the corrected dashboard sample.
 
 Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor
 reads one explicit test field, not OCR, arbitrary document text or a live

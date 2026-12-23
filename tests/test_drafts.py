@@ -131,6 +131,61 @@ def test_manual_terms_must_match_encoded_values(
     assert (bill["amount_centavos"], bill["due_date"]) == (1999, "2026-12-24")
 
 
+def test_previous_cycle_date_is_saved_as_printed(db: Connection, draft: str) -> None:
+    lookup(db, COMPANY, USER, draft, NEW, "typed")
+    save(db, COMPANY, USER, draft, NEW, {**FIELDS, "due_date": "2002-05-04"})
+    assert load(db, COMPANY, USER, draft)["bill"]["due_date"] == "2002-05-04"
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "PROCESSING"])
+@pytest.mark.parametrize("coexisting", [False, True])
+def test_corrected_code_requires_reconciliation(
+    db: Connection, draft: str, status: str, coexisting: bool
+) -> None:
+    legacy = "00090000010000000000000000000083116760000015990"
+    corrected = "00090000010000000000000000000083416760000015990"
+    lookup(db, COMPANY, USER, draft, corrected, "typed")
+    db.commit()
+    codes = {"dashboard-8": legacy}
+    if coexisting:
+        codes["corrected"] = corrected
+    for bill_id, code in codes.items():
+        db.execute(
+            """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+                       canonical_payment_code, payee_name, payee_document, amount_centavos,
+                       due_date, fine_centavos, daily_interest_centavos)
+               VALUES ('clara-demo', %s, 'boleto', 'upload', %s, %s, 'Oficina Vila Mariana',
+                       '00000000000009', 15990, '2026-12-30', 0, 0)""",
+            (bill_id, code, code),
+        )
+    db.execute(
+        """INSERT INTO payments (company_id, payment_id, bill_id, draft_id, idempotency_key,
+                   payload_hash, requester_user_id, amount_centavos, rail, entry_channel, status)
+           VALUES ('clara-demo', 'dashboard-8', 'dashboard-8', 'draft-dashboard-8', 'key',
+                   'hash', 'demo-001', 15990, 'boleto', 'web', %s)""",
+        (status,),
+    )
+    db.commit()
+    with pytest.raises(DraftError, match="BILL_RECONCILIATION_REQUIRED"):
+        lookup(db, COMPANY, USER, draft, corrected, "upload")
+    with pytest.raises(DraftError, match="BILL_RECONCILIATION_REQUIRED"):
+        save(db, COMPANY, USER, draft, corrected, {})
+    assert db.execute(
+        "SELECT source, payment_id FROM payment_drafts WHERE draft_id = %s", (draft,)
+    ).fetchone() == ("typed", None)
+    assert db.execute(
+        "SELECT payment_id, bill_id, status FROM payments"
+    ).fetchall() == [("dashboard-8", "dashboard-8", status)]
+    assert (
+        dict(
+            db.execute(
+                "SELECT bill_id, canonical_payment_code FROM bills WHERE amount_centavos = 15990"
+            ).fetchall()
+        )
+        == codes
+    )
+
+
 @pytest.mark.parametrize(
     "state",
     [

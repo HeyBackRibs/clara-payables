@@ -51,11 +51,14 @@ def canonical(raw: str, rail: str = "boleto") -> str:
     return digits
 
 
-def encoded_terms(code: str) -> tuple[int | None, date | None]:
-    """Decode a canonical cobrança line using the cycle restarted on 2025-02-22."""
+def encoded_terms(code: str) -> tuple[int | None, tuple[date, ...]]:
+    """Return the fixed amount and both possible dates, oldest cycle first."""
+    amount = int(code[37:]) or None
     factor = int(code[33:37])
-    due = date(2025, 2, 22) + timedelta(days=factor - 1000) if factor else None
-    return int(code[37:]) or None, due
+    if not factor:
+        return amount, ()
+    current = date(2025, 2, 22) + timedelta(days=factor - 1000)
+    return amount, (current - timedelta(days=9000), current)
 
 
 def _xml(data: bytes) -> bytes:

@@ -16,19 +16,29 @@ def test_canonical_preserves_leading_zeros() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "amount", "due"),
+    ("code", "amount", "dates"),
     [
-        (DIGITS, 1999, date(2026, 12, 24)),
-        ("00190000330000000000000000000000900000000000000", None, None),
+        (DIGITS, 1999, (date(2002, 5, 4), date(2026, 12, 24))),
+        ("00190000330000000000000000000000900000000000000", None, ()),
         (
             "0019000033 12345678903 09876543217 6 10000000000000",
             None,
-            date(2025, 2, 22),
+            (date(2000, 7, 3), date(2025, 2, 22)),
+        ),
+        (
+            "00190000330000000000000000000000899780000001999",
+            1999,
+            (date(2025, 1, 31), date(2049, 9, 22)),
+        ),
+        (
+            "00190000330000000000000000000000299990000001999",
+            1999,
+            (date(2025, 2, 21), date(2049, 10, 13)),
         ),
     ],
 )
-def test_encoded_terms(code: str, amount: int | None, due: date | None) -> None:
-    assert encoded_terms(canonical(code)) == (amount, due)
+def test_encoded_terms(code: str, amount: int | None, dates: tuple[date, ...]) -> None:
+    assert encoded_terms(canonical(code)) == (amount, dates)
 
 
 @pytest.mark.parametrize("position", [9, 20, 31, 32])

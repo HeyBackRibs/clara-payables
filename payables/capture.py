@@ -14,6 +14,7 @@ _MESSAGES = {
     "DRAFT_SAVED": "This draft has already been saved. Open it from Drafts.",
     "DRAFT_NOT_SAVED": "Only a saved payment draft can be canceled.",
     "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
+    "BILL_RECONCILIATION_REQUIRED": "An existing boleto has conflicting check digits. Reconcile it before creating a draft.",
     "AMOUNT_MISMATCH": "The amount must match the value encoded in the boleto.",
     "DUE_DATE_MISMATCH": "The due date must match the date encoded in the boleto.",
     "UNSUPPORTED_UTILITY_BILL": "Utility bills with 48 digits are not supported. Use a boleto de cobrança.",
@@ -115,7 +116,7 @@ def capture(
     result = {}
     error = None
     try:
-        if action != "upload" and any(
+        if action not in ("upload", "load") and any(
             len(values) != 1 for _, values in request.form.lists()
         ):
             raise drafts.DraftError("INVALID_FORM")
@@ -127,7 +128,9 @@ def capture(
                 (company, draft_id, user),
             ).fetchone():
                 raise drafts.DraftError("DRAFT_NOT_FOUND")
-            if upload is not None:
+            if action == "upload":
+                if upload is None:
+                    raise drafts.DraftError("DRAFT_CLOSED")
                 charge = str(uuid4())
                 _event(
                     conn,
@@ -180,9 +183,8 @@ def capture(
                 source = "upload" if action == "upload" else "typed"
                 result = drafts.lookup(conn, company, user, draft_id, code, source)
                 if not result["bill"]:
-                    amount, due = boletos.encoded_terms(code)
+                    amount, _ = boletos.encoded_terms(code)
                     result["encoded_amount_centavos"] = str(amount) if amount else None
-                    result["encoded_due_date"] = due.isoformat() if due else None
             elif action == "save":
                 result = drafts.save(conn, company, user, draft_id, code, request.form)
             elif action in ("cancel", "discard"):
@@ -224,6 +226,7 @@ def capture(
             "DRAFT_NOT_SAVED": 409,
             "DRAFT_SAVED": 409,
             "BILL_UNAVAILABLE": 409,
+            "BILL_RECONCILIATION_REQUIRED": 409,
             "DRAFT_CONFLICT": 409,
             "BILL_CONFLICT": 409,
             "DUPLICATE_DRAFT": 409,

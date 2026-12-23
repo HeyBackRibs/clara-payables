@@ -47,6 +47,16 @@ def _bill(cur: Cursor, company: str, code: str) -> dict | None:
 
 
 def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
+    # Ignore the three field check digits and the general check digit in legacy codes.
+    pattern = f"{code[:9]}_{code[10:20]}_{code[21:31]}__{code[33:]}"
+    if cur.execute(
+        """SELECT 1 FROM public.bills
+           WHERE company_id = %s AND type = 'boleto' AND NOT is_historical_import
+             AND canonical_payment_code LIKE %s AND canonical_payment_code <> %s
+           LIMIT 1 FOR UPDATE""",
+        (company, pattern, code),
+    ).fetchone():
+        raise DraftError("BILL_RECONCILIATION_REQUIRED")
     bill = _bill(cur, company, code)
     if not bill:
         return None
@@ -227,10 +237,10 @@ def save(
         bill = draft.get("bill") or _available_bill(cur, company, code)
         terms = _terms(fields, bill, bool(payment_id))
         if not bill:
-            amount, due = boletos.encoded_terms(code)
+            amount, due_dates = boletos.encoded_terms(code)
             if amount is not None and amount != terms["amount_centavos"]:
                 raise DraftError("AMOUNT_MISMATCH")
-            if due is not None and due != terms["due_date"]:
+            if due_dates and terms["due_date"] not in due_dates:
                 raise DraftError("DUE_DATE_MISMATCH")
             bill = cur.execute(
                 """INSERT INTO public.bills (company_id, bill_id, type, source, payment_code,

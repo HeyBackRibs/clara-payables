@@ -8,6 +8,7 @@ from psycopg import Connection
 
 from payables.app import create_app
 from payables.dashboard import payments
+from payables.db import connect
 from payables.seed import DEMO_USERS, seed
 
 CSRF = {"csrf_token": "capture-test-token"}
@@ -106,7 +107,6 @@ def test_typed_validation_denials_commit_evidence_not_bills(
         "source": "typed",
         "bill": None,
         "encoded_amount_centavos": "1999",
-        "encoded_due_date": "2026-12-24",
     }
     cases = [
         ("lookup", NEW + "0", "boleto", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
@@ -169,6 +169,49 @@ def test_bad_check_digit_rejected_at_every_entry_point(
     _assert_private(db, bad)
 
 
+def test_unavailable_drafts_reject_upload_before_extraction(
+    client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert client.post(f"/drafts/{draft}/discard", data=CSRF).status_code == 200
+    saved = client.post("/drafts", data=CSRF).json["draft_id"]
+    form = {**CSRF, "payment_code": SEEDED}
+    assert client.post(f"/drafts/{saved}/lookup", data=form).status_code == 200
+    assert client.post(f"/drafts/{saved}/save", data=form).status_code == 200
+    db.execute("""
+        INSERT INTO users (company_id, user_id, email, role, password_hash)
+        SELECT company_id, 'other', 'other@clara.test', role, password_hash
+        FROM users WHERE role = 'operator'
+    """)
+    db.execute("""
+        INSERT INTO payment_drafts (company_id, draft_id, requester_user_id)
+        VALUES ('clara-demo', 'theirs', 'other')
+    """)
+    db.commit()
+
+    def unexpected_extraction(data, ext):
+        pytest.fail("An unavailable draft must not trigger extraction")
+
+    monkeypatch.setattr("payables.boletos.extract", unexpected_extraction)
+    drafts = "SELECT * FROM payment_drafts ORDER BY draft_id"
+    before = db.execute(drafts).fetchall()
+    for target, status, error in (
+        ("missing", 404, "DRAFT_NOT_FOUND"),
+        ("theirs", 404, "DRAFT_NOT_FOUND"),
+        (draft, 409, "DRAFT_CLOSED"),
+        (saved, 409, "DRAFT_CLOSED"),
+    ):
+        response = client.post(f"/drafts/{target}/upload", data=XML, headers=HEADERS)
+        assert response.status_code == status
+        assert response.json["error"] == error
+    assert db.execute(drafts).fetchall() == before
+    assert not db.execute(
+        "SELECT 1 FROM outbox_events WHERE event_name = 'ap_bill_uploaded'"
+    ).fetchone()
+    assert db.execute("SELECT draft_id, status FROM payments").fetchall() == [
+        (saved, "DRAFT")
+    ]
+
+
 def test_revocation_during_upload_prevents_capture(
     client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -198,10 +241,13 @@ def test_concurrent_uploads_record_one_success_per_draft(
     client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     other = client.post("/drafts", data=CSRF).json["draft_id"]
-    db.execute("ALTER DATABASE payables_test SET statement_timeout = '5s'")
-    db.commit()
     ready = Barrier(2, timeout=5)
     get_data = Request.get_data
+
+    def bounded_connect(dsn):
+        conn = connect(dsn)
+        conn.execute("SET LOCAL statement_timeout = '5s'")
+        return conn
 
     def transfer(request, **kwargs):
         data = get_data(request, **kwargs)
@@ -217,6 +263,7 @@ def test_concurrent_uploads_record_one_success_per_draft(
         assert response.status_code == 200
         assert response.json["payment_code"] == SEEDED
 
+    monkeypatch.setattr("payables.app.connect", bounded_connect)
     monkeypatch.setattr(Request, "get_data", transfer)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(upload, (draft, other), timeout=15))
@@ -309,7 +356,18 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
     assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
         (saved.json["payment_id"], "DRAFT")
     ]
-    assert client.get(path).json["expense_details"] == details
+
+    class StalledBody:
+        def read(self, size=-1):
+            pytest.fail("Loading a draft must not wait for a request body")
+
+    loaded = client.get(
+        path,
+        content_type="application/x-www-form-urlencoded",
+        environ_overrides={"wsgi.input": StalledBody(), "CONTENT_LENGTH": "10"},
+    )
+    assert loaded.status_code == 200
+    assert loaded.json["expense_details"] == details
     dashboard = payments(
         db,
         "clara-demo",

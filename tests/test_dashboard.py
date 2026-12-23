@@ -37,7 +37,8 @@ def test_dashboard_sample_loads_once_without_dispatch(db: Connection) -> None:
     for code, amount, due in db.execute(
         "SELECT payment_code, amount_centavos, due_date FROM bills"
     ):
-        assert encoded_terms(canonical(code)) == (amount, due)
+        encoded_amount, dates = encoded_terms(canonical(code))
+        assert (encoded_amount, dates[1]) == (amount, due)
     assert db.execute("""
         SELECT p.dispatch_state, log.status, le.amount_centavos
         FROM payments p JOIN reconciliation_logs log USING (company_id, payment_id, attempt_id, idempotency_key)
