@@ -2,8 +2,10 @@ import os
 import shutil
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import psycopg
 import pytest
@@ -74,6 +76,23 @@ def database_url(
         yield dsn
     finally:
         _cluster.execute("DROP DATABASE payables_test WITH (FORCE)")
+
+
+@pytest.fixture
+def wait_for_blocked(db: psycopg.Connection):
+    def wait(future: Future, blocker: int) -> int:
+        deadline = monotonic() + 5
+        while True:
+            row = db.execute(
+                """SELECT pid FROM pg_locks
+                   WHERE NOT granted AND %s = ANY(pg_blocking_pids(pid))""",
+                (blocker,),
+            ).fetchone()
+            if row:
+                return row[0]
+            assert not future.done() and monotonic() < deadline
+
+    return wait
 
 
 @pytest.fixture

@@ -150,7 +150,8 @@
           {% for row in payments %}
             {% set owner = role == 'operator' and row.requester_user_id == session.user_id %}
             {% set designated = role == 'approver' and row.designated_approver_id == session.user_id and row.requester_user_id != session.user_id %}
-            {% set reviewable = not row.batch_id and row.rail == 'boleto' and row.status in ('PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'REJECTED') and (owner or designated or role == 'admin') %}
+            {% set executed = row.has_quote and row.status in ('PROCESSING', 'PAID', 'FAILED', 'REVERSED') %}
+            {% set reviewable = not row.batch_id and row.rail == 'boleto' and (executed or row.status in ('PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'REJECTED')) and (owner or designated or role == 'admin') %}
             <tr {% if reviewable %}data-payment="{{ row.payment_id }}"{% endif %}>
               <td class="payee">
                 {% if owner and row.status == 'DRAFT' and row.draft_id and not row.batch_id %}

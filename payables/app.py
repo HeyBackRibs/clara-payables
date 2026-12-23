@@ -6,13 +6,15 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals
+from . import approvals, dispatch
+from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
 from .calendar import SP
 from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
-from .db import connect
+from .db import connect, lock_flags
+from .reservation import Claim
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
 _COMPANY = "clara-demo"
@@ -94,6 +96,8 @@ def create_app(dsn: str | None = None) -> Flask:
         MAX_CONTENT_LENGTH=16_384,
         QUOTE_CLOCK=lambda: datetime.now(SP),
     )
+
+    registry = local_registry(dsn, _COMPANY, lambda: app.config["QUOTE_CLOCK"]())
 
     @app.after_request
     def prevent_caching(response: Response) -> Response:
@@ -272,13 +276,11 @@ def create_app(dsn: str | None = None) -> Flask:
             if can_upload:
                 upload = read_upload()
         with connect(dsn) as conn:
-            # Acquire the company lock before any foreign key can take a key-share lock.
-            conn.execute(
-                "SELECT FROM public.companies WHERE company_id = %s FOR UPDATE",
-                (_COMPANY,),
-            )
+            _, schedule_enabled = lock_flags(conn, _COMPANY)
             require_operator(conn)
-            return capture(conn, _COMPANY, user, draft_id, action, upload)
+            return capture(
+                conn, _COMPANY, user, draft_id, action, upload, schedule_enabled
+            )
 
     @app.route(
         "/approval-settings",
@@ -287,14 +289,20 @@ def create_app(dsn: str | None = None) -> Flask:
     )
     @app.get("/payments/<payment_id>/approval", defaults={"operation": "approval"})
     @app.post(
-        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset):operation>"
+        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile):operation>"
     )
     def approval(payment_id: str | None, operation: str) -> ResponseReturnValue:
         company = session.get("company_id")
         if company != _COMPANY:
             abort(403)
         with connect(dsn) as conn:
-            return approvals.handle(conn, company, operation, payment_id)
+            decision = approvals.handle(conn, company, operation, payment_id)
+        # Only the transaction that acquired the hold receives a Claim.
+        if isinstance(decision, Claim):
+            return dispatch.send(dsn, registry, company, decision)
+        if operation == "reconcile" and isinstance(decision, str):
+            return dispatch.reconcile(dsn, registry, company, payment_id, decision)
+        return decision
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:
