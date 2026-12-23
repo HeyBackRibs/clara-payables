@@ -3,11 +3,13 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
+from payables import drafts
 from payables.app import create_app
 from payables.db import connect, migrate
 from payables.seed import seed
@@ -99,6 +101,44 @@ def test_init_and_login_ignore_user_schema(_cluster: psycopg.Connection) -> None
         assert "operator@clara.test" in client.get("/").text
     finally:
         _cluster.execute("DROP DATABASE payables_shadow WITH (FORCE)")
+
+
+def test_upgrade_legacy_draft_allows_recapture(db: psycopg.Connection) -> None:
+    seed(db)
+    company, user = "clara-demo", "demo-001"
+    db.execute("""
+        INSERT INTO payments (company_id, payment_id, bill_id, draft_id, requester_user_id,
+                              idempotency_key, payload_hash, amount_centavos,
+                              rail, entry_channel, status)
+        VALUES ('clara-demo', 'legacy', 'bill-1', NULL, 'demo-001',
+                'legacy-key', 'legacy-hash', 10001, 'boleto', 'web', 'DRAFT'),
+               ('clara-demo', 'usable', 'bill-2', 'existing-id', 'demo-001',
+                'usable-key', 'usable-hash', 9790, 'boleto', 'web', 'DRAFT'),
+               ('clara-demo', 'closed', 'bill-1', NULL, 'demo-001',
+                'closed-key', 'closed-hash', 10001, 'boleto', 'web', 'CANCELED')
+    """)
+    migration = Path(__file__).resolve().parents[1] / "sql" / "010_legacy_draft_ids.sql"
+    db.execute(migration.read_text(encoding="utf-8"))
+    (legacy_id,) = db.execute(
+        "SELECT draft_id FROM payments WHERE payment_id = 'legacy'"
+    ).fetchone()
+    assert UUID(legacy_id).version == 4
+    opened = drafts.load(db, company, user, legacy_id)
+    assert opened["payment_id"] == "legacy"
+    drafts.cancel(db, company, user, legacy_id, saved=True)
+
+    replacement = drafts.start(db, company, user)
+    code = opened["payment_code"]
+    drafts.lookup(db, company, user, replacement, code, "typed")
+    saved = drafts.save(db, company, user, replacement, code, {})
+    assert saved["bill_id"] == "bill-1"
+    rows = db.execute("SELECT payment_id, draft_id, status FROM payments").fetchall()
+    assert set(rows) == {
+        ("legacy", legacy_id, "CANCELED"),
+        ("usable", "existing-id", "DRAFT"),
+        ("closed", None, "CANCELED"),
+        (saved["payment_id"], replacement, "DRAFT"),
+    }
 
 
 def test_recover_legacy_role_workspace(_cluster: psycopg.Connection) -> None:

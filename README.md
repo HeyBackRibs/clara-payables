@@ -63,10 +63,11 @@ even if a connection error hid the save confirmation. The same boleto
 cannot have two open drafts or be recaptured while awaiting approval,
 scheduled, in progress or settled. An upgrade with duplicate live drafts must be
 reconciled before applying the unique draft constraint.
-If an older demo contains a boleto with different check digits but the
-same underlying data, capture blocks that code rather than creating a
-second bill. Existing payments stay intact. Use a fresh disposable database
-for the corrected dashboard sample.
+When you upgrade, existing unsent standalone drafts without usable IDs
+receive IDs so their operators can open and cancel them. Capture blocks
+conflicting check digits and bills whose stored amount or due date
+contradicts the code. It does not rewrite financial terms. Use a fresh
+disposable database for the corrected dashboard sample.
 
 Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor
 reads one explicit test field, not OCR, arbitrary document text or a live
