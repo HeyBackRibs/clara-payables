@@ -116,8 +116,13 @@ export function gateEvidence(reviews, context) {
   if (latest.state === 'CHANGES_REQUESTED') return { rows };
   const data = evidence(latest, context);
   if (!data) return { pending: 'Review does not cover the current policy or reviewer set. Run HeadGate in audit mode.' };
-  if (latest.state !== 'COMMENTED' || context.risk !== 'R3' ||
-      !rows.some(r => r.state === 'CHANGES_REQUESTED')) return { rows };
+  if (latest.state !== 'COMMENTED' || context.risk !== 'R3') return { rows };
+  // A COMMENTED verdict alone does not prove that both reviewers' findings are advisory.
+  const current = findings(latest, context);
+  if (!current || current.some(f => !['medium', 'low', 'info'].includes(f?.severity))) {
+    return { pending: 'R3 requires a valid HeadGate ledger without blocking findings.' };
+  }
+  if (!rows.some(r => r.state === 'CHANGES_REQUESTED')) return { rows };
   if (!reconciled(rows, context, data)) {
     // An intervening approval would otherwise hide the outstanding request from both gates.
     if (rows.findLast(r => ['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)).state === 'APPROVED') {

@@ -50,6 +50,17 @@ test('missing, weaker, stale-policy or incomplete reviewer evidence cannot autho
   ]) assert.ok(gateEvidence([{ ...comment, body: candidate }, approval], context).pending);
 });
 
+test('a current R3 comment cannot authorize a blocking or unreadable findings ledger', () => {
+  const verdict = rows => ({ ...comment, body: stampReview(body([], rows), proof) });
+  for (const finding of [blocker, { ...blocker, severity: 'critical' }, { id: 'bad' }]) {
+    assert.ok(gateEvidence([verdict([finding])], context).pending);
+  }
+  const invalid = { ...comment, body: stampReview(body().replace(/base64:[^ ]+/, 'base64:AAAA'), proof) };
+  assert.ok(gateEvidence([invalid], context).pending);
+  const advisory = verdict([{ ...blocker, severity: 'medium' }]);
+  assert.deepEqual(gateEvidence([advisory], context).rows, [advisory]);
+});
+
 test('only a substantive rereview closing the same high blocker can supersede the App veto', () => {
   assert.ok(gateEvidence([request, { ...comment, body: 'Looks good' }, approval], context).pending);
   for (const entries of [[], [{ ...closed, prior_finding_ref: 'other' }], [{ ...closed, status: 'STILL OPEN' }]]) {
