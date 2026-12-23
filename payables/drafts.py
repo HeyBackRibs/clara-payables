@@ -36,7 +36,8 @@ def _bill(cur: Cursor, company: str, code: str) -> dict | None:
     return cur.execute(
         """SELECT b.bill_id, coalesce(inv.payee_name, b.payee_name) AS payee_name,
                   b.payee_document, b.amount_centavos, b.due_date,
-                  b.fine_centavos, b.daily_interest_centavos
+                  b.fine_centavos, b.daily_interest_centavos,
+                  coalesce(b.late_terms_verified, b.installment_id IS NOT NULL) AS late_terms_verified
            FROM public.bills b
            LEFT JOIN public.installments i USING (company_id, installment_id)
            LEFT JOIN public.invoices inv USING (company_id, invoice_id)
@@ -59,7 +60,9 @@ def _check_encoded_terms(code: str, terms: dict, *, stored: bool) -> None:
         )
 
 
-def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
+def available_bill(
+    cur: Cursor, company: str, code: str, *, reviewing: str | None = None
+) -> dict | None:
     # Ignore the three field check digits and the general check digit in legacy codes.
     pattern = f"{code[:9]}_{code[10:20]}_{code[21:31]}__{code[33:]}"
     if cur.execute(
@@ -83,8 +86,10 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
     if cur.execute(
         """SELECT 1 FROM public.payments p
            WHERE p.company_id = %s AND p.bill_id = %s
-             AND (p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
-                               'RETRY_SCHEDULED', 'PAID', 'REVERSED')
+             AND ((p.payment_id IS DISTINCT FROM %s AND
+                   (p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
+                                 'RETRY_SCHEDULED', 'PAID', 'REVERSED')
+                    OR (p.status = 'DRAFT' AND p.submitted_at_sp IS NOT NULL)))
                   OR EXISTS (SELECT FROM public.ledger_entries l
                              WHERE l.company_id = p.company_id AND l.payment_id = p.payment_id
                                AND l.entry_type = 'DEBIT'))
@@ -92,7 +97,7 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
            SELECT 1 FROM public.bill_external_settlements
            WHERE company_id = %s AND bill_id = %s
            LIMIT 1""",
-        (*identity, *identity),
+        (*identity, reviewing, *identity),
     ).fetchone():
         raise DraftError("BILL_UNAVAILABLE")
     return bill
@@ -139,7 +144,7 @@ def _owned(
     ):
         raise DraftError("DRAFT_CLOSED")
     if draft["payment_id"] is not None:
-        read_bill = _available_bill if review else _bill
+        read_bill = available_bill if review else _bill
         bill = read_bill(cur, company, draft["payment_code"])
         if (
             not bill
@@ -193,7 +198,7 @@ def lookup(
         draft = _owned(cur, company, user, draft_id)
         if draft["payment_id"]:
             raise DraftError("DRAFT_CLOSED")
-        bill = _available_bill(cur, company, code)
+        bill = available_bill(cur, company, code)
         cur.execute(
             """UPDATE public.payment_drafts SET source = %s, canonical_payment_code = %s
                WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s""",
@@ -292,7 +297,7 @@ def save(
             bill = draft["bill"]
             _check_encoded_terms(code, bill, stored=True)
         else:
-            bill = _available_bill(cur, company, code)
+            bill = available_bill(cur, company, code)
         terms = _terms(fields, bill, bool(payment_id))
         if not bill:
             _check_encoded_terms(code, terms, stored=False)
@@ -317,7 +322,7 @@ def save(
                 ),
             ).fetchone()
             if not bill:
-                bill = _available_bill(cur, company, code)
+                bill = available_bill(cur, company, code)
                 _terms(fields, bill, False)
         if payment_id:
             if details != draft["expense_details"]:

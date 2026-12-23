@@ -29,6 +29,8 @@ def quote(
     fine = bill["fine_centavos"] if late else 0
     interest = daily * late
     total = principal + fine + interest
+    if not error and late and not bill["late_terms_verified"]:
+        error = "LATE_TERMS_UNKNOWN"
     if not error and total > 2**63 - 1:
         error = "QUOTE_OUT_OF_RANGE"
 
