@@ -27,6 +27,7 @@ _MATCHING = r"""
     JOIN public.bills b USING (company_id, bill_id)
     LEFT JOIN public.installments i USING (company_id, installment_id)
     LEFT JOIN public.invoices inv USING (company_id, invoice_id)
+    LEFT JOIN public.payment_drafts d ON d.company_id = p.company_id AND d.payment_id = p.payment_id
     WHERE p.company_id = %(company)s
       AND (%(status)s = '' OR p.status = %(status)s)
       AND (%(rail)s = '' OR p.rail = %(rail)s)
@@ -34,7 +35,7 @@ _MATCHING = r"""
       AND (%(end)s::date IS NULL OR b.due_date <= %(end)s)
       AND (%(q)s = ''
            OR strpos(
-               lower(regexp_replace(normalize(inv.payee_name, NFD), '[\u0300-\u036f]', '', 'g')),
+               lower(regexp_replace(normalize(coalesce(inv.payee_name, b.payee_name), NFD), '[\u0300-\u036f]', '', 'g')),
                nullif(lower(regexp_replace(normalize(%(q)s, NFD), '[\u0300-\u036f]', '', 'g')), '')
            ) > 0
            OR strpos(translate(b.payee_document, ' ./-', ''), %(digits)s) > 0)
@@ -87,8 +88,9 @@ def payments(
         if counts[tab]:
             cur.execute(
                 """
-                SELECT p.payment_id, inv.payee_name, b.payee_document, b.source,
-                       p.rail, b.due_date, p.amount_centavos, p.status
+                SELECT p.payment_id, p.draft_id, p.requester_user_id,
+                       coalesce(inv.payee_name, b.payee_name) AS payee_name, b.payee_document,
+                       coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos, p.status
                 """
                 + _MATCHING
                 + """
