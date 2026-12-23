@@ -14,7 +14,7 @@ _MESSAGES = {
     "DRAFT_SAVED": "This draft has already been saved. Open it from Drafts.",
     "DRAFT_NOT_SAVED": "Only a saved payment draft can be canceled.",
     "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
-    "BILL_RECONCILIATION_REQUIRED": "An existing boleto has conflicting check digits. Reconcile it before creating a draft.",
+    "BILL_RECONCILIATION_REQUIRED": "The existing bill conflicts with the boleto code. Reconcile it before creating a draft.",
     "AMOUNT_MISMATCH": "The amount must match the value encoded in the boleto.",
     "DUE_DATE_MISMATCH": "The due date must match the date encoded in the boleto.",
     "UNSUPPORTED_UTILITY_BILL": "Utility bills with 48 digits are not supported. Use a boleto de cobrança.",

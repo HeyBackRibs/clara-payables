@@ -171,6 +171,43 @@ def test_payee_document_normalization(
     assert save(db, COMPANY, USER, draft, NEW, {"payee_document": canonical}) == saved
 
 
+@pytest.mark.parametrize(
+    ("stored", "equivalent"),
+    [
+        ("00000000000002", "00000000000002"),
+        ("123.456.789-00", "12345678900"),
+        ("12345678900", "123.456.789-00"),
+        ("12.345.678/0001-90", "12345678000190"),
+        ("12.aBc.345/01De-35", "12ABC34501DE35"),
+    ],
+)
+def test_stored_payee_document_round_trip(
+    db: Connection, draft: str, stored: str, equivalent: str
+) -> None:
+    db.execute(
+        "UPDATE bills SET payee_document = %s WHERE bill_id = 'bill-1'", (stored,)
+    )
+    bill = lookup(db, COMPANY, USER, draft, SEEDED, "typed")["bill"]
+    fields = {
+        "payee_name": bill["payee_name"],
+        "payee_document": bill["payee_document"],
+        "due_date": bill["due_date"],
+        "amount": "100,01",
+    }
+    different = {"payee_document": "12345678901"}
+    with pytest.raises(DraftError, match="BILL_CONFLICT"):
+        save(db, COMPANY, USER, draft, SEEDED, different)
+    saved = save(db, COMPANY, USER, draft, SEEDED, fields)
+    db.commit()
+    replay = save(db, COMPANY, USER, draft, SEEDED, {"payee_document": equivalent})
+    assert replay == saved
+    with pytest.raises(DraftError, match="DRAFT_CONFLICT"):
+        save(db, COMPANY, USER, draft, SEEDED, different)
+    assert db.execute(
+        "SELECT payee_document FROM bills WHERE bill_id = 'bill-1'"
+    ).fetchone() == (stored,)
+
+
 def test_recapture_legacy_multiline_name(db: Connection, draft: str) -> None:
     lookup(db, COMPANY, USER, draft, NEW, "typed")
     saved = save(db, COMPANY, USER, draft, NEW, FIELDS)
@@ -199,6 +236,36 @@ def test_manual_terms_must_match_encoded_values(
     save(db, COMPANY, USER, draft, VARIABLE, FIELDS)
     bill = load(db, COMPANY, USER, draft)["bill"]
     assert (bill["amount_centavos"], bill["due_date"]) == (1999, "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    ("principal", "due_date"), [(2000, "2026-12-24"), (1999, "2026-12-25")]
+)
+def test_stored_terms_must_match_encoded_values(
+    db: Connection, draft: str, principal: int, due_date: str
+) -> None:
+    assert lookup(db, COMPANY, USER, draft, NEW, "typed")["bill"] is None
+    db.execute(
+        """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+                   canonical_payment_code, payee_name, payee_document, amount_centavos,
+                   due_date, fine_centavos, daily_interest_centavos)
+           VALUES (%s, 'conflict', 'boleto', 'upload', %s, %s, 'Gráfica Ipê',
+                   '00000000000004', %s, %s, 0, 0)""",
+        (COMPANY, NEW, NEW, principal, due_date),
+    )
+    db.commit()
+    versions = """
+        SELECT bill_id, xmin FROM bills
+        UNION ALL SELECT draft_id, xmin FROM payment_drafts
+        ORDER BY 1
+    """
+    before = db.execute(versions).fetchall()
+    with pytest.raises(DraftError, match="BILL_RECONCILIATION_REQUIRED"):
+        lookup(db, COMPANY, USER, draft, NEW, "upload")
+    with pytest.raises(DraftError, match="BILL_RECONCILIATION_REQUIRED"):
+        save(db, COMPANY, USER, draft, NEW, {})
+    assert db.execute(versions).fetchall() == before
+    assert db.execute("SELECT * FROM payments").fetchall() == []
 
 
 def test_previous_cycle_date_is_saved_as_printed(db: Connection, draft: str) -> None:

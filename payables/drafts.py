@@ -46,6 +46,18 @@ def _bill(cur: Cursor, company: str, code: str) -> dict | None:
     ).fetchone()
 
 
+def _check_encoded_terms(code: str, terms: dict, *, stored: bool) -> None:
+    amount, due_dates = boletos.encoded_terms(code)
+    if amount is not None and amount != terms["amount_centavos"]:
+        raise DraftError(
+            "BILL_RECONCILIATION_REQUIRED" if stored else "AMOUNT_MISMATCH"
+        )
+    if due_dates and terms["due_date"] not in due_dates:
+        raise DraftError(
+            "BILL_RECONCILIATION_REQUIRED" if stored else "DUE_DATE_MISMATCH"
+        )
+
+
 def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
     # Ignore the three field check digits and the general check digit in legacy codes.
     pattern = f"{code[:9]}_{code[10:20]}_{code[21:31]}__{code[33:]}"
@@ -60,6 +72,7 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
     bill = _bill(cur, company, code)
     if not bill:
         return None
+    _check_encoded_terms(code, bill, stored=True)
     identity = (company, bill["bill_id"])
     # Lock existing payments before checking for status changes or concurrent debits.
     cur.execute(
@@ -190,6 +203,17 @@ def _amount(value: str) -> int:
     return cents
 
 
+def _document(value: str) -> str:
+    if not re.fullmatch(
+        r"[0-9]{11}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}"
+        r"|[A-Za-z0-9]{12}[0-9]{2}"
+        r"|[A-Za-z0-9]{2}\.[A-Za-z0-9]{3}\.[A-Za-z0-9]{3}/[A-Za-z0-9]{4}-[0-9]{2}",
+        value,
+    ):
+        raise DraftError("INVALID_PAYEE_DOCUMENT")
+    return value.upper().translate(str.maketrans("", "", "./-"))
+
+
 def _terms(fields: Mapping[str, str], bill: dict | None, saved: bool) -> dict:
     terms = {}
     if not bill or "payee_name" in fields:
@@ -198,17 +222,7 @@ def _terms(fields: Mapping[str, str], bill: dict | None, saved: bool) -> dict:
             raise DraftError("INVALID_PAYEE_NAME")
         terms["payee_name"] = name
     if not bill or "payee_document" in fields:
-        document = _field(fields, "payee_document")
-        if not re.fullmatch(
-            r"[0-9]{11}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}"
-            r"|[A-Za-z0-9]{12}[0-9]{2}"
-            r"|[A-Za-z0-9]{2}\.[A-Za-z0-9]{3}\.[A-Za-z0-9]{3}/[A-Za-z0-9]{4}-[0-9]{2}",
-            document,
-        ):
-            raise DraftError("INVALID_PAYEE_DOCUMENT")
-        terms["payee_document"] = document.upper().translate(
-            str.maketrans("", "", "./-")
-        )
+        terms["payee_document"] = _document(_field(fields, "payee_document"))
     if not bill or "amount" in fields:
         terms["amount_centavos"] = _amount(_field(fields, "amount"))
     if not bill or "due_date" in fields:
@@ -220,8 +234,11 @@ def _terms(fields: Mapping[str, str], bill: dict | None, saved: bool) -> dict:
         if parsed.isoformat() != due:
             raise DraftError("INVALID_DUE_DATE")
         terms["due_date"] = parsed
-    if bill and any(bill[key] != value for key, value in terms.items()):
-        raise DraftError("DRAFT_CONFLICT" if saved else "BILL_CONFLICT")
+    if bill:
+        for key, value in terms.items():
+            stored = _document(bill[key]) if key == "payee_document" else bill[key]
+            if stored != value:
+                raise DraftError("DRAFT_CONFLICT" if saved else "BILL_CONFLICT")
     return terms
 
 
@@ -241,14 +258,14 @@ def save(
         details = _field(fields, "expense_details")
         if len(details) > 500:
             raise DraftError("INVALID_EXPENSE_DETAILS")
-        bill = draft.get("bill") or _available_bill(cur, company, code)
+        if payment_id:
+            bill = draft["bill"]
+            _check_encoded_terms(code, bill, stored=True)
+        else:
+            bill = _available_bill(cur, company, code)
         terms = _terms(fields, bill, bool(payment_id))
         if not bill:
-            amount, due_dates = boletos.encoded_terms(code)
-            if amount is not None and amount != terms["amount_centavos"]:
-                raise DraftError("AMOUNT_MISMATCH")
-            if due_dates and terms["due_date"] not in due_dates:
-                raise DraftError("DUE_DATE_MISMATCH")
+            _check_encoded_terms(code, terms, stored=False)
             bill = cur.execute(
                 """INSERT INTO public.bills (company_id, bill_id, type, source, payment_code,
                        canonical_payment_code, payee_name, payee_document, amount_centavos,
