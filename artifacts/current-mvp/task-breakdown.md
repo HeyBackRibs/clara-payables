@@ -1,0 +1,139 @@
+# Task Breakdown
+
+## Epic Overview
+
+An operator reviews one week of `boleto de cobrança` bills in one local Clara Conta workspace. The team authorizes one updated total, dispatches each boleto once and reconciles each result. The [PRD](prd.md) defines the English screens, transitions, mock requests and event fields.
+
+## Milestones & Vertical Slices
+
+| Slice | Tasks | Demonstration |
+| --- | --- | --- |
+| A · Workspace | 001–003 | Sign in, inspect funds and keep historical companies outside the workspace. |
+| B · Individual boleto | 004–007 | Capture a bill, verify its date and amount, authorize it and see one debit. |
+| C · Weekly run (P0) | 008–011 | Approve one batch, inspect partial results and recover unpaid items without duplicate debits. |
+| D · Scheduled and individual paths | 012–013 | Run a scheduled batch and test individual Pix separately. |
+| E · Release decisions | 014–017 | Reconcile reports, stop unsafe sends and rehearse the [launch plan](launch-plan.md). |
+
+## Tasks & Stories
+
+Each prerequisite names a task in this table. Use integer BRL centavos throughout, including formatting. All clocks use `America/Sao_Paulo`. The examples below specify deterministic fixtures, not observed results.
+
+| Task | Action · owner | Prerequisites | Requirements | Acceptance criteria |
+| --- | --- | --- | --- | --- |
+| TASK-001 | Seed and secure the workspace · Engineering | None | REQ-001, REQ-018 | Given one company, when users enter email, password and role at Login, then operator, approver and admin see only their company. Reject foreign company IDs on every read and write. Seed invoices, installments, weekly bills, utility and Pix exclusions, and Brazilian holidays. |
+| TASK-002 | Reconcile historical imports · Data | TASK-001 | REQ-001, REQ-011, REQ-017 | Given 40 historical companies, when the adapter maps all seven fixture headers, then accepted and quarantined rows reconcile to source counts and centavos. Preserve composite keys across colliding bill IDs. Quarantine unknown enums. Keep utility, mobile, DDA and two_approvers history read-only. Reject unsupported policy writes with UNSUPPORTED_APPROVAL_POLICY. Grant no sessions or operational payments. |
+| TASK-003 | Inspect funds and payments · Engineering | TASK-001 | REQ-002, REQ-003, REQ-007 | Given 20000 posted and 10210 held, when the user unmasks Available Balance, then Digital Account and Payments show R$ 97,90. Show Pay and append-only HOLD, RELEASE, DEBIT and REVERSAL rows with entry ID, payment ID, amount and timestamp. Sum PROCESSING plus SCHEDULED for Sent for Payment and PENDING_APPROVAL for Pending Approval. Verify Overview, Pending Approval and Drafts counts, payee name/document search and status, rail and due-date filters. |
+| TASK-004 | Capture one payable · Engineering | TASK-003 | REQ-004, REQ-005 | Given + New Payment, when an operator types or uploads the same formatted 47-digit boleto, then both sources resolve to one company obligation by canonical_payment_code. Keep draft_id and source, persist Save Draft and mark Cancel as CANCELED. Accept PDF/XML/PNG/JPG through 10 MB inclusive. Explain oversized, unsupported and extraction failures. Reject 48 digits with UNSUPPORTED_UTILITY_BILL and other invalid lengths with INVALID_PAYMENT_CODE. |
+| TASK-005 | Review a date-specific quote · Payments | TASK-004 | REQ-006, REQ-007, REQ-008, REQ-009 | Given 10001 principal, 200 fine and 3 daily interest, when the operator requests Pay Now or a permitted Schedule Date, then POST /mock-registry/boletos/quote returns 10001 on or before the due date and 10210 three calendar days late. Show payee, principal, one fine, 9 interest, effective date and Total Requested. At the calendar cutoff on a business day keep today. One second later or on a holiday, skip closed dates and re-quote the next business day. Missing dates block with CALENDAR_UNAVAILABLE. Quote timeout creates no hold or debit. |
+| TASK-006 | Authorize reviewed terms · Engineering | TASK-005 | REQ-010, REQ-011, REQ-012 | Given an Admin selects none or one_approver in Approval Settings, when the requester confirms a 5-digit OTP, then snapshot requester, rule and designated active company approver. Automatic approval needs no second code. Otherwise keep PENDING_APPROVAL until the designated non-requester reviews the drawer and confirms Approve and Pay with a separate OTP or selects Reject with a reason. Append policy and reassignment history. For absence, allow audited Admin reassignment to another eligible user or cancel and resubmit. Never allow self-approval. Apply the code tests below. |
+| TASK-007 | Pay one boleto once · Payments | TASK-006 | REQ-005, REQ-006, REQ-013, REQ-014, REQ-015, REQ-016 | Given valid authorization, when Pay Now runs, then recheck execution, code, date, payee, rail and amount before sending. Reject invalid or utility codes again. Claim the bill and reserve funds atomically before POST /mock-registry/boletos/pay. Bind idempotency_key to the canonical payload hash. Return stored progress or result on replay and reject changed payloads. On PAID convert HOLD to one DEBIT. On PAID to REVERSED append exactly one compensating REVERSAL even after replay. Show each movement and log each outcome. |
+| TASK-008 | Build the weekly selection · Engineering | TASK-006 | REQ-005, REQ-006, REQ-010, REQ-019 | Given Weekly Payment Run, when the operator selects a week, then show only eligible unpaid boletos due that week and explain exclusions. Reject utilities and Pix even for entitled partners. Save payment_batches membership and quote every member for the target date. Block Submit Batch on any missing quote or refusal. After correction or removal require Review again. Bind membership, item terms and total to one authorization. |
+| TASK-009 | Release an approved batch · Payments | TASK-007, TASK-008 | REQ-005, REQ-007, REQ-008, REQ-012, REQ-013, REQ-014, REQ-015, REQ-016, REQ-019 | Given quotes of 10210 and 9790, when the operator submits under either policy, then require one submission OTP. Require separate designated approval only under one_approver. Recheck all quotes and the master before release. Reserve 20000 in two holds or nothing. Bind batch_idempotency_key and each member key to their payload hashes. Immediately before every member send, recheck the master flag, rail, provider_calendar, inclusive cutoff, quote and authorized terms. Reject Pix and utilities. Assert one release, one send per member and 20000 paid on full success. Apply the race tests below. |
+| TASK-010 | Recover interrupted runs · Payments | TASK-009 | REQ-006, REQ-015, REQ-016, REQ-018, REQ-019 | Given a crash after reservation or lost pay response, when recovery starts, then retain durable holds and distinguish provably unsent work from uncertain sends. For uncertain items poll GET /mock-registry/boletos/status/{idempotency_key} with the original key only. Keep item and batch PROCESSING until resolution. A late PAID produces one debit even across repeated restarts. Show approved and paid totals, payee, amount, result and reason in Batch Detail. Derive SETTLED for all paid, PARTIALLY_SETTLED for mixed results and FAILED for none paid after resolution. |
+| TASK-011 | Retry definitive failures only · Payments | TASK-010 | REQ-006, REQ-013, REQ-015, REQ-016, REQ-019 | Given one 10210 success and one definitive 9790 refusal, when the operator opens Retry Failed Items, then retain the debit, release 9790 and offer only confirmed unpaid retryable failures. Exclude PAID, external and unresolved items. Create a new run with fresh keys and supersedes_payment_id links. Re-quote, reauthorize and reserve again. Concurrent retries produce one replacement dispatch. Apply the refusal cases below. |
+| TASK-012 | Run scheduled payments and batches · Payments | TASK-011 | REQ-008, REQ-009, REQ-014, REQ-015, REQ-019 | Given scheduling permission, when a scheduled run reaches 08:00, then recheck flags, calendar, authorization and quotes. Only a definitive PROVIDER_INTERNAL_ERROR permits one 12:00 retry. Immediately release that HOLD once and mark RETRY_SCHEDULED. At noon repeat checks and reuse authorization only for unchanged terms. In one database transaction, lock the original RETRY_SCHEDULED row, mark it FAILED and claim its PROCESSING replacement. Set supersedes_payment_id, assign a new idempotency_key and post a new HOLD in that transaction. Leave no unlocked gap under the partial unique constraint on (company_id, bill_id). Never release the original HOLD twice. Mark definitive exhaustion FAILED. With scheduling off, hide Schedule Date and pause existing schedules until operator reschedule or cancellation. |
+| TASK-013 | Gate individual Pix separately · Payments | TASK-007, TASK-012 | REQ-005, REQ-014 | Given an individual partner transfer, when entitlement disappears or the store fails, then block new, pending and scheduled Pix with PIX_RAIL_DISABLED. Require the master and current Pix entitlement for dispatch. Record pix_entitlement_verified_at_dispatch. Reconcile existing sends after revocation. Use only the local individual Pix adapter, never the boleto registry or a batch. |
+| TASK-014 | Reconcile adoption and economics · Product + Data | TASK-002, TASK-011 | REQ-003, REQ-017, REQ-019 | Given duplicate events, replacements, external settlements and reversals, when analysts replay the [instrumentation fixtures](instrumentation-spec.md), then Pilot adoption and Pilot economics match the checks below. Finance + Treasury reconcile daily snapshots and unique costs against the [P&L model](pnl-model.md). Separate operating contribution from full 90-day Net Contribution. |
+| TASK-015 | Stop unsafe execution · Payments on-call | TASK-013 | REQ-014, REQ-015, REQ-016, REQ-018 | Given a threshold breach, when Payment safety alerts, then apply the decision table below. Check the master before batch release and every individual, member and retry send. Pause unreserved PENDING_APPROVAL and SCHEDULED work without debit. For each provably unsent reservation, transition PROCESSING to FAILED with rejection_code EXECUTION_PAUSED_BY_FLAG and post exactly one RELEASE. Never cancel PROCESSING items. Keep uncertain sends in PROCESSING with their HOLD until GET /mock-registry/boletos/status/{idempotency_key} resolves them. Require terminal outcomes, zero centavo delta, passing regressions and Product plus Engineering sign-off before re-enabling. |
+| TASK-016 | Qualify the local run · Engineering Lead | TASK-014, TASK-015 | REQ-001, REQ-010, REQ-018, REQ-019 | Given Stage 0 with all flags off, when the team tests all three roles, then verify isolation and zero dispatches. Separately test centavos, cutoff, OTP, concurrency, drift, timeouts and crash recovery in isolated fixtures. Require zero duplicate debits and zero centavo delta. Before Stage 1, Product Design tests 8 operators and 4 approvers on rollover, overdue quotes, OTP and utility rejection. Require at least 90% unassisted completion and zero wrong-date approvals. |
+| TASK-017 | Rehearse weekly promotion · Product Lead | TASK-016 | REQ-017, REQ-018, REQ-019 | Given Stage 0 passes, when Stage 1 runs both policies, then reconcile every result across at least 50 eligible standard first attempts. Require at least 200 in Stage 2 plus correct outcomes for every separate fault case, scheduled batch and individual Pix check. In Stage 3 reconcile 13 weekly runs over 90 days against member events, batch totals, ledger, logs and seven CSV fixtures. Keep one workspace. |
+
+**Shared acceptance cases**
+
+| Tasks | Given | When | Then |
+| --- | --- | --- | --- |
+| 006, 008, 009 | A code binds user, payment or batch ID and authorized_terms_hash | Another user presents it, 120 seconds elapse, terms or membership change, or Admin reassigns | Reject stale or mismatched codes. Lock the payment or batch after three failures for 15 minutes or until Admin reset. |
+| 004–009 | Capture through dispatch | A boundary accepts or rejects a request | Persist the restricted decision record in the instrumentation hooks below, even without a payment ID or dispatch. |
+| 005–012 | Immutable bill ID, payee document, rail, amount and settlement date | Submission, approval, scheduled run, retry or the instant before every member send | Recheck the master flag, reject Pix and utilities in batches and verify the quote against authorized terms. Read provider_calendar again. Keep today through the business-day cutoff inclusive. Roll later or closed-day requests to the next business day. Block missing dates with CALENDAR_UNAVAILABLE. Invalidate stale authorization for all remaining sends. Preserve PAID debits and retain each uncertain send’s HOLD until reconciliation. |
+| 005–012 | Boleto 1 settles at cutoff | Boleto 2 reaches dispatch one second past cutoff | Keep debit 1. Do not send boleto 2. Mark its provably unsent PROCESSING attempt FAILED with AMOUNT_CHANGED and post one RELEASE for its HOLD. For this and any stale unsent member, require supersedes_payment_id, a fresh quote, new OTP and fresh distinct approval where applicable. |
+| 012, 017 | An 08:00 scheduled multi-boleto batch settles all but one member with definitive PROVIDER_INTERNAL_ERROR | Two noon workers compete for the same retry | Require recorded per-member reconciliation for Stage 2 exit. Prove the atomic claim transfer, one 12:00 replacement dispatch with fresh key and HOLD, unchanged terms and successful recovery. Count one logical member for the pair, keep the authorized total unchanged and attribute first-attempt failure to the original. Never resend settled members. |
+| 007, 009, 011 | Concurrent individual and batch requests, including different keys | Requests share a company bill ID or canonical code | Lock both identities across paths for active and settled items. Replay identical batch requests without new sends. Reject changed payloads under old keys. |
+| 007, 009 | A 20000 total and only 19999 available or remaining under the daily limit | Concurrent requests compete for funds | Check claims, aggregate balance and daily limit in one transaction. Return INSUFFICIENT_BALANCE or DAILY_LIMIT_EXCEEDED without partial holds or sends. Distinct bills cannot spend an existing hold. |
+| 007–012 | Registry returns EXPIRED_OR_CANCELED_BOLETO, INVALID_PAYEE_DATA, AMOUNT_CHANGED or ALREADY_PAID_ELSEWHERE | Quote or pay fails definitively | Show the refusal. Fail execution attempts and release any hold without debit. For external payment record bill_external_settlements with paid_from = other_bank. Never retry ambiguous PROVIDER_INTERNAL_ERROR or REGISTRY_TIMEOUT by resending. |
+| 007–013 | Any attempt or outcome | The operator reconciles the ledger | Append immutable reconciliation_logs with company, bill, payment, member batch_id, attempt ID and number, key, quote components, status, provider outcome, rejection, costs and timestamps. Preserve prior entries. |
+
+**Report and decision checks**
+
+| Task | Fixture or boundary | Expected decision |
+| --- | --- | --- |
+| 014 | Bills due in the rolling 90-day window | Count principal once per company and bill. Divide Clara Conta PAID principal excluding REVERSED by all principal and multiply by 100. Include external payments in Total Observed Share. Filter both sums by due-date eligibility for Eligible-Rail Share. |
+| 014 | Weekly settlement, draft and approval pairs | Compare distinct paying companies against 32 of 40 and unique draft submission conversion against 80%. Count each one_approver batch once. Sum business-window overlap only and compare the median against at most 8 business hours. Never substitute boleto cutoff for closing time. |
+| 014 | One operator abandons the modal before choosing a source. Another switches from typed to upload and submits. | Count two distinct draft_id starts and one submission (50%). Join the submitted bill to its source at submission. Track upload presence by draft separately. Never drop the abandoned start or double-count the switch. |
+| 014 | Daily 23:59 snapshots and repeated cost events | Use unique settled principal for settled_tpv_brl, daily balances for avg_float_balance_brl and verified attribution and spread for float_yield_revenue_brl. Sum variable_rail_and_registry_cogs_brl once per cost_event_id. Return INSUFFICIENT_DATA for missing required inputs or zero denominators. |
+| 015, 017 | First execution per company and bill across replacements | Exclude user-canceled drafts and ALREADY_PAID_ELSEWHERE. Apply late status to the original attempt_id and dispatch window. Never substitute retry success. Separate injected faults from standard traffic without removing genuine failures. |
+| 015, 017 | PRD thresholds: 95.0% promotion and 90.0% rollback | Pass the rate gate at 95.0% or higher. Hold below 95.0%, including 90.0%. Hold for missing evidence, any unresolved attempt, insufficient stage volume or any failed guardrail. |
+| 015 | Rolling 60 minutes by original dispatch time | Require 20 resolved eligible standard first attempts. Divide unreversed PAID by all resolved first attempts. A reversal removes a success, not an attempt. Exclude unsent reservations. Disable the master within 5 minutes below 90.0% at or above that floor. At 17/19 hold without rate rollback. |
+| 015 | 17 PAID + 3 PROCESSING versus 17 PAID + 3 definitive FAILED | With 17 resolved, block promotion and monitor timeouts without rate rollback. Show unresolved count, age and held centavos. Flag attempts beyond provider SLA separately. With 20 resolved at 85%, roll back within 5 minutes. |
+| 015 | A boundary accepts a 48-digit utility without dispatch | Increment utility_bill_leakage_count and roll back within 5 minutes. Missing boundary evidence returns INSUFFICIENT_DATA and blocks promotion. |
+| 015 | Stop drill: one PAID, one provably unsent reservation and one unknown send | Preserve one DEBIT. Verify FAILED and one RELEASE for the unsent member. Resolve the unknown via original-key status to definitive FAILED and release its HOLD. Close PARTIALLY_SETTLED with zero stranded reservations and zero duplicate sends. |
+| 015 | Early restart after rate rollback | Block restart while the rolling trigger remains active. Payments on-call verifies expiry or late confirmed settlements restoring at least 90.0% before re-enabling ap_payment_execution_enabled. Never hide or delete failures. Distinguish new breaches from resolved incidents. |
+| 015 | Any duplicate payout, accepted utility, batch Pix acceptance, unauthorized dispatch, cutoff accuracy below 100% or nonzero ledger-to-log centavo delta | Disable the master within 5 minutes regardless of volume. |
+
+## Dependencies & Critical Path
+
+Critical path: 001 → 003 → 004 → 005 → 006 → (007 and 008) → 009 → 010 → 011 → 012 → 013 → 015 → 016 → 017. Run 002 alongside 003. Start 014 after 002 and 011; join its reports with 015 before qualification. Use local fixtures for missing exports, never as pilot evidence.
+
+## Feature Flag & Instrumentation Hooks
+
+Default all flags to false. Apply company allowlists and global controls where the [PRD](prd.md) requires them. Ship each hook with its slice.
+
+| Slice and delivery tasks | Flags | Events |
+| --- | --- | --- |
+| A · TASK-001, TASK-003 | Initialize all three controls off | `ap_dashboard_viewed`, `ap_account_balance_snapshot` |
+| B · TASK-004, TASK-005 | `ap_scheduled_payments_enabled` | `ap_payment_draft_started`, `ap_bill_uploaded`, `ap_bill_validation_rejected`, `ap_registry_quote_fetched` |
+| B · TASK-006 | Inherit date permission | `ap_payment_submitted`, `ap_approval_policy_updated`, `ap_payment_approved`, `ap_payment_rejected` |
+| B · TASK-007 | `ap_payment_execution_enabled` | `ap_payment_execution_attempted`, `ap_payment_settled`, `ap_payment_failed`, `ap_payment_reversed`, `ap_reconciliation_logged` |
+| C · TASK-008, TASK-009 | `ap_payment_execution_enabled` | `ap_batch_created`, `ap_batch_approved`, `ap_batch_dispatched` |
+| C · TASK-010, TASK-011 | `ap_payment_execution_enabled` | `ap_payment_timeout_observed`, `ap_batch_completed` |
+| D · TASK-012, TASK-013 | `ap_payment_execution_enabled`, `ap_scheduled_payments_enabled`, `ap_pix_rail_enabled` | Reuse applicable submission, approval, execution and outcome events. |
+| E · TASK-014 through TASK-017 | `ap_payment_execution_enabled` | Verify all event properties and reconcile dashboards. |
+
+Include a UUID event ID, company ID and local ISO-8601 timestamp on every event. Include batch ID on every member event, including quotes and reconciliation. Emit `ap_payment_submitted` once per member at the same batch timestamp.
+
+In TASK-004 through TASK-009, persist restricted operational audit records at each capture, validation, authorization, selection and dispatch boundary. Record acceptance or rejection, normalized rail classification, decision timestamp, calendar version, requested and effective dates, and flag snapshot. Never store raw payment codes in these records. Mark unavailable fields explicitly for early refusals. TASK-015 checks coverage against boundary requests, not dispatches alone.
+
+In TASK-004, emit `ap_payment_draft_started` when the New Payment modal opens. Use event-only source = unselected before the operator chooses typed or upload. TASK-014 counts every distinct draft_id start in the denominator. Derive final typed or upload segments from linked `ap_bill_uploaded` and `ap_payment_submitted` records.
+
+## Requirement Traceability Matrix
+
+| Requirement | Delivering tasks |
+| --- | --- |
+| REQ-001 | TASK-001, TASK-002, TASK-016 |
+| REQ-002 | TASK-003 |
+| REQ-003 | TASK-003, TASK-014 |
+| REQ-004 | TASK-004 |
+| REQ-005 | TASK-004, TASK-007, TASK-008, TASK-009, TASK-013 |
+| REQ-006 | TASK-005, TASK-007, TASK-008, TASK-010, TASK-011 |
+| REQ-007 | TASK-003, TASK-005, TASK-009 |
+| REQ-008 | TASK-005, TASK-009, TASK-012 |
+| REQ-009 | TASK-005, TASK-012 |
+| REQ-010 | TASK-006, TASK-008, TASK-016 |
+| REQ-011 | TASK-002, TASK-006 |
+| REQ-012 | TASK-006, TASK-009 |
+| REQ-013 | TASK-007, TASK-009, TASK-011 |
+| REQ-014 | TASK-007, TASK-009, TASK-012, TASK-013, TASK-015 |
+| REQ-015 | TASK-007, TASK-009, TASK-010, TASK-011, TASK-012, TASK-015 |
+| REQ-016 | TASK-007, TASK-009, TASK-010, TASK-011, TASK-015 |
+| REQ-017 | TASK-002, TASK-014, TASK-017 |
+| REQ-018 | TASK-001, TASK-010, TASK-015, TASK-016, TASK-017 |
+| REQ-019 | TASK-008, TASK-009, TASK-010, TASK-011, TASK-012, TASK-014, TASK-016, TASK-017 |
+
+## Definition of Ready & Done
+
+- **Ready:** The owner identifies the user outcome, prerequisites, mock responses, clock, exact expected amounts, flags and events.
+- **Done:** Demonstrate the acceptance cases, including denied paths and every applicable PRD transition. Reject illegal transitions.
+- Test every payment path with deterministic domain tests and in-process HTTP contracts against a real local database.
+- Verify persisted outcomes, event fields, alerts, rollback and recovery. Never mock the business rule under test.
+
+## Out of Scope
+
+Exclude live payments, external OTP delivery, additional workspaces, mobile, DDA capture, email ingestion, TED, multi-tier approval and Pix batches. The [intake gates](intake-brief.md) block live execution. This backlog authorizes no spending.
+
+## Assumptions & Evidence Gaps
+
+- ASSUMPTION: Local extraction reads test metadata or barcodes. The 08:00 run and 12:00 retry describe mock behavior only.
+- EVIDENCE GAP: Seven CSV exports, actual headers, historical attempts, rates and timestamps await verification.
+- EVIDENCE GAP: Missing calendar hours require INSUFFICIENT_DATA for approval time until provider hours or verified equivalents arrive.
+- EVIDENCE GAP: Usability results, Treasury attribution, spread and vendor costs remain open under the [four risk checks](opportunity-assessment.md).
+
+*Last Updated: 2026-12-23*
