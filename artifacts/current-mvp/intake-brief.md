@@ -7,10 +7,28 @@
 - Repository guardrails in `.omp/AGENTS.md` mandate integer centavos (`BRL`), `America/Sao_Paulo` timestamps, `provider_calendar.csv` cut-offs, idempotency, feature flags, and immutable logs.
 
 ### Approved Mock Scope (Stakeholder Decisions)
-  - Model 40 pilot companies in a web-only Current MVP mock and defer the mobile app.
-  - Enable `boleto de cobrança` by default, reject 48-digit utility bills, and gate Pix via `ap_pix_rail_enabled`.
-  - Support typed and uploaded bills, immediate and scheduled payments, and 0 or 1 unique approver.
-  - Use English UI labels mirroring Clara web flows with deterministic local mocks for registry, Pix, calendar, and OTP.
+
+- Model 1 company workspace on Clara Conta with `operator`, `approver`, and `admin` roles. Use English web labels and defer mobile.
+- Keep `company_id` for the 7 future CSV exports covering 40 selected companies. Evaluate that business cohort over 90 days.
+- **P0 weekly boleto batch payment run**: Collect the week's `boleto de cobrança` bills. Dispatch the approved batch once for the updated total and show a result for each boleto.
+- Retain individual typed and uploaded bills, immediate and scheduled payments, and partner-gated individual Pix. Reject 48-digit utility bills everywhere.
+- Apply `none` or `one_approver` and 5-digit OTP. Forbid self-approval.
+- Default all flags to deny. `ap_payment_execution_enabled` controls batch and individual execution. `ap_scheduled_payments_enabled` controls scheduling. Only `ap_pix_rail_enabled` authorizes Pix.
+- Mock the outside boleto registry, Pix, calendar, and OTP locally. The registry returns the updated amount for a payment date, refuses the request, or fails.
+
+### Outside Boleto Registry & Batch Recovery
+
+| Mock request | Input and result |
+| --- | --- |
+| `POST /mock-registry/boletos/quote` | Send the boleto and payment date. Return `principal_centavos + fine_centavos + (days_late * daily_interest_centavos)` or a refusal or failure. |
+| `POST /mock-registry/boletos/pay` | Send the boleto, payment date, approved amount and per-boleto idempotency key. Return the payment result or error for that boleto. |
+| `GET /mock-registry/boletos/status/{idempotency_key}` | Look up the original payment result by key. Resolve uncertain outcomes before retrying. |
+
+- Simulate refusals deterministically: `ALREADY_PAID_ELSEWHERE`, `EXPIRED_OR_CANCELED_BOLETO`, `INVALID_PAYEE_DATA`, `AMOUNT_CHANGED`.
+- Inject `REGISTRY_TIMEOUT` and `PROVIDER_INTERNAL_ERROR` for individual boletos to exercise partial failures.
+- Record each batch in `payment_batches`. Enforce batch and per-boleto idempotency. Place all `HOLD`s atomically before dispatch.
+- Append immutable `reconciliation_logs` with `batch_id` for each batch item attempt. Never repay a `PAID` boleto.
+- Report `SETTLED`, `PARTIALLY_SETTLED`, or `FAILED` from final per-boleto results.
 
 ## Stakeholder Claims
 
@@ -21,8 +39,7 @@
 
 ## Assumptions & Evidence Gaps
 
-- ASSUMPTION: Current MVP models the launched individual-payment baseline before Wave 2 introduces weekly batch payment runs.
-- ASSUMPTION: Pilot companies average R$ 500,000 per month in supplier bills until actual `bills.csv` data arrives.
+- EVIDENCE GAP: Observed 90-day pilot bill TPV awaits `bills.csv`. Include unique bills with `bills.due_date` in the pilot window.
 - ASSUMPTION: Clara Conta pays 20% of CDI ([Clara Conta Digital](https://ajuda.clara.com/hc/pt-br/articles/22006122601491-Informa%C3%A7%C3%B5es-e-vantagens-da-Conta-Digital-da-Clara)) and retains an 8.0% annual net spread.
 - EVIDENCE GAP: Historical pilot configuration and baseline `clara_payables_share_of_wallet_pct` remain unknown until CSV exports arrive in `./data/`.
 - EVIDENCE GAP: Exact CSV column names, key formats, historical attempt semantics, and rejection code enums remain unverified.
@@ -31,8 +48,7 @@
 
 ## Contradictions
 
-- **Resolved — Weekly batch run vs. Current MVP individual payments**: `.omp/AGENTS.md` specifies a single-company weekly approved batch run. Current MVP instead mocks the launched 40-company individual-payment baseline. Wave 2 will introduce batch entities, batch idempotency, and partial-batch handling after CSV analysis.
-- **Resolved — Pix rail vs. `.omp/AGENTS.md`**: `.omp/AGENTS.md` restricts the batch run to `boleto de cobrança`. Current MVP enables `boleto de cobrança` by default, gates Pix behind `ap_pix_rail_enabled` for allowlisted partners, and rejects utility bills everywhere.
+- **Rail boundary**: Current MVP follows the single-company weekly boleto run in `.omp/AGENTS.md`. Reject Pix at batch ingestion and execution. Individual bill entry retains partner-gated Pix outside batches.
 - **Resolved — Provisional CSV columns vs. Current MVP UI**: Stakeholder notes describe `DDA`, `mobile`, and `two_approvers` in future CSVs. Current MVP UI covers web, typed/upload entry, and 0 or 1 approver. The provisional relational model retains those fields read-only.
 - **Resolved — Full commercial pack vs. concise memo rule**: `.omp/AGENTS.md` favors concise business-case memos. Stakeholder explicitly requested a full commercial documentation pack for Current MVP with clear `EVIDENCE GAP:` markers.
 
