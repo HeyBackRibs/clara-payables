@@ -79,17 +79,29 @@ def available_bill(
     _check_encoded_terms(code, bill, stored=True)
     identity = (company, bill["bill_id"])
     # Lock existing payments before checking for status changes or concurrent debits.
-    cur.execute(
-        "SELECT FROM public.payments WHERE company_id = %s AND bill_id = %s ORDER BY payment_id FOR UPDATE",
+    payments = cur.execute(
+        """SELECT payment_id, status, supersedes_payment_id FROM public.payments
+           WHERE company_id = %s AND bill_id = %s ORDER BY payment_id FOR UPDATE""",
         identity,
-    )
+    ).fetchall()
     if cur.execute(
         """SELECT 1 FROM public.payments p
            WHERE p.company_id = %s AND p.bill_id = %s
              AND ((p.payment_id IS DISTINCT FROM %s AND
                    (p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
                                  'RETRY_SCHEDULED', 'PAID', 'REVERSED')
+                    OR p.dispatch_state IN ('RESERVED_UNSENT', 'DISPATCHING', 'DISPATCH_SENT_UNKNOWN')
                     OR (p.status = 'DRAFT' AND p.submitted_at_sp IS NOT NULL)))
+                  OR p.settled_at_sp IS NOT NULL
+                  OR (p.status = 'FAILED' AND (
+                        p.dispatch_state IS DISTINCT FROM 'TERMINAL'
+                        OR p.rejection_code = 'ALREADY_PAID_ELSEWHERE'
+                        OR NOT EXISTS (
+                            SELECT FROM public.reconciliation_logs r
+                            JOIN public.ledger_entries l USING (company_id, payment_id)
+                            WHERE r.attempt_id = p.attempt_id AND r.payment_id = p.payment_id
+                              AND r.status = 'DEFINITIVE_FAILED' AND l.entry_type = 'RELEASE'
+                        )))
                   OR EXISTS (SELECT FROM public.ledger_entries l
                              WHERE l.company_id = p.company_id AND l.payment_id = p.payment_id
                                AND l.entry_type = 'DEBIT'))
@@ -100,6 +112,25 @@ def available_bill(
         (*identity, reviewing, *identity),
     ).fetchone():
         raise DraftError("BILL_UNAVAILABLE")
+
+    # A canceled or rejected replacement still owns its unique predecessor link.
+    predecessors = {}
+    reviewed_parent = None
+    for payment in payments:
+        parent = payment["supersedes_payment_id"]
+        if payment["payment_id"] == reviewing:
+            reviewed_parent = parent
+        elif payment["status"] == "FAILED" or (
+            parent is not None and payment["status"] in ("CANCELED", "REJECTED")
+        ):
+            predecessors[payment["payment_id"]] = parent
+    tips = predecessors.keys() - predecessors.values()
+    if predecessors and len(tips) != 1:
+        raise DraftError("BILL_UNAVAILABLE")
+    predecessor = tips.pop() if tips else None
+    if reviewing is not None and reviewed_parent != predecessor:
+        raise DraftError("BILL_UNAVAILABLE")
+    bill["supersedes_payment_id"] = predecessor
     return bill
 
 
@@ -144,8 +175,13 @@ def _owned(
     ):
         raise DraftError("DRAFT_CLOSED")
     if draft["payment_id"] is not None:
-        read_bill = available_bill if review else _bill
-        bill = read_bill(cur, company, draft["payment_code"])
+        bill = (
+            available_bill(
+                cur, company, draft["payment_code"], reviewing=draft["payment_id"]
+            )
+            if review
+            else _bill(cur, company, draft["payment_code"])
+        )
         if (
             not bill
             or not cur.execute(
@@ -335,8 +371,8 @@ def save(
             cur.execute(
                 """INSERT INTO public.payments (company_id, payment_id, bill_id, draft_id,
                        requester_user_id, idempotency_key, payload_hash, amount_centavos,
-                       rail, entry_channel, status)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', 'web', 'DRAFT')
+                       rail, entry_channel, status, supersedes_payment_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', 'web', 'DRAFT', %s)
                    ON CONFLICT (company_id, bill_id) WHERE status = 'DRAFT' DO NOTHING""",
                 (
                     company,
@@ -344,9 +380,10 @@ def save(
                     bill["bill_id"],
                     draft_id,
                     user,
-                    f"draft:{payment_id}",
+                    str(uuid4()),
                     hashlib.sha256(payload.encode()).hexdigest(),
                     bill["amount_centavos"],
+                    bill.get("supersedes_payment_id"),
                 ),
             )
             if not cur.rowcount:
