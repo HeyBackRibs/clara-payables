@@ -104,5 +104,4 @@ for d in "${candidate_dirs[@]}"; do
   if [[ "$d" != "." ]]; then run_py_checks "$d"; fi
 done
 
-fi
 echo "PASS ($mode)"
