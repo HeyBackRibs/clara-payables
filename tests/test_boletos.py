@@ -1,0 +1,169 @@
+from struct import pack
+from zlib import compress, crc32
+
+import pytest
+
+from payables.boletos import MAX_BYTES, canonical, extract
+
+DIGITS = "001" + "1234567890" * 4 + "9876"
+FORMATTED = f"{DIGITS[:5]}.{DIGITS[5:10]} {DIGITS[10:40]}-{DIGITS[40:]}"
+CODE = FORMATTED.encode()
+
+
+def test_canonical_preserves_leading_zeros() -> None:
+    assert canonical(FORMATTED) == canonical(DIGITS) == DIGITS
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        DIGITS[:-1],
+        DIGITS + "00",
+        DIGITS + "x",
+        DIGITS + "\t",
+        DIGITS + "\n",
+        DIGITS + "\u00a0",
+        "٠" + DIGITS[1:],
+        "０" + DIGITS[1:],
+        "²" + DIGITS[1:],
+        DIGITS[:10] + "/" + DIGITS[10:],
+        DIGITS + "1x",
+    ],
+)
+def test_invalid_code(raw: str) -> None:
+    with pytest.raises(ValueError, match="^INVALID_PAYMENT_CODE$"):
+        canonical(raw)
+
+
+@pytest.mark.parametrize(
+    ("rail", "raw", "error"),
+    [
+        ("boleto", FORMATTED + " 0", "UNSUPPORTED_UTILITY_BILL"),
+        ("utility_bill", DIGITS, "UNSUPPORTED_UTILITY_BILL"),
+        ("pix", "key", "PIX_RAIL_DISABLED"),
+        ("other", DIGITS, "INVALID_PAYMENT_CODE"),
+        ("", DIGITS, "INVALID_PAYMENT_CODE"),
+    ],
+)
+def test_disabled_and_unknown_rails(rail: str, raw: str, error: str) -> None:
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        canonical(raw, rail)
+
+
+def xml(*codes: bytes) -> bytes:
+    fields = b"".join(b"<payment_code>" + c + b"</payment_code>" for c in codes)
+    return b"<boleto>" + fields + b"</boleto>"
+
+
+def pdf(*codes: bytes) -> bytes:
+    document = b"%PDF-1.4\n" + b"".join(b"%payment_code=" + c + b"\n" for c in codes)
+    xref = b"xref\n0 4\n0000000000 65535 f \n"
+    for number, obj in enumerate(
+        [
+            b"/Type /Catalog /Pages 2 0 R",
+            b"/Type /Pages /Kids [3 0 R] /Count 1",
+            b"/Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >>",
+        ],
+        1,
+    ):
+        xref += b"%010d 00000 n \n" % len(document)
+        document += b"%d 0 obj\n<< %s >>\nendobj\n" % (number, obj)
+    return (
+        document
+        + xref
+        + b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n"
+        + str(len(document)).encode()
+        + b"\n%%EOF\n"
+    )
+
+
+def png(*codes: bytes) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+        + b"".join(chunk(b"tEXt", b"payment_code\0" + c) for c in codes)
+        + chunk(b"IDAT", compress(b"\0\0"))
+        + chunk(b"IEND", b"")
+    )
+
+
+def jpg(*codes: bytes) -> bytes:
+    def segment(marker: int, data: bytes) -> bytes:
+        return pack(">BBH", 255, marker, len(data) + 2) + data
+
+    # One gray pixel: DC difference zero, AC end-of-block, six padding bits.
+    table = b"\x01" + bytes(16)
+    return (
+        b"\xff\xd8"
+        + b"".join(segment(0xFE, b"payment_code=" + c) for c in codes)
+        + segment(0xDB, b"\0" + b"\x01" * 64)
+        + segment(0xC0, bytes([8, 0, 1, 0, 1, 1, 1, 0x11, 0]))
+        + segment(0xC4, b"\0" + table + b"\x10" + table)
+        + segment(0xDA, bytes([1, 1, 0, 0, 63, 0]))
+        + b"\x3f\xff\xd9"
+    )
+
+
+@pytest.mark.parametrize(
+    ("extension", "build"),
+    [
+        (".XmL", xml),
+        (".PDF", pdf),
+        (".pNg", png),
+        (".JPG", jpg),
+    ],
+)
+def test_only_one_explicit_field_in_matching_container(extension, build) -> None:
+    assert extract(build(CODE), extension) == FORMATTED
+    assert extract(build(CODE + b"0"), extension) == FORMATTED + "0"
+    for data in [
+        build(),
+        build(b""),
+        build(CODE, CODE),
+        build(CODE, b"other"),
+        build(CODE)[:-5],
+        build(CODE)[1:],
+        build(b"\xff"),
+        CODE,
+        build(CODE).replace(b"payment_code", b"random_field"),
+    ]:
+        with pytest.raises(ValueError, match="^EXTRACTION_FAILED$"):
+            extract(data, extension)
+    for other in [".xml", ".pdf", ".png", ".jpg"]:
+        if other != extension.lower():
+            with pytest.raises(ValueError, match="^EXTRACTION_FAILED$"):
+                extract(build(CODE), other)
+
+
+@pytest.mark.parametrize(
+    ("data", "extension"),
+    [
+        (b'<!DOCTYPE boleto [<!ENTITY x "123">]>' + xml(b"&x;"), ".xml"),
+        (xml(b"&#48;" + CODE), ".xml"),
+        (xml(b"<nested>" + CODE + b"</nested>"), ".xml"),
+        (png(CODE).replace(CODE, b"1" + CODE[1:]), ".png"),
+        (jpg(CODE)[:4] + b"\0\0" + jpg(CODE)[6:], ".jpg"),
+        (pdf(CODE).replace(b"xref\n0", b"junk\n0"), ".pdf"),
+    ],
+)
+def test_malformed_metadata(data: bytes, extension: str) -> None:
+    with pytest.raises(ValueError, match="^EXTRACTION_FAILED$"):
+        extract(data, extension)
+
+
+@pytest.mark.parametrize("extension", ["", "xml", ".jpeg", ".txt", ".xml.exe"])
+def test_unsupported_extension(extension: str) -> None:
+    with pytest.raises(ValueError, match="^UNSUPPORTED_FILE_TYPE$"):
+        extract(xml(CODE), extension)
+
+
+def test_decimal_ten_megabytes_inclusive() -> None:
+    data = xml(CODE).ljust(10_000_000)
+    assert len(data) == MAX_BYTES
+    assert extract(data, ".xml") == FORMATTED
+    with pytest.raises(ValueError, match="^FILE_TOO_LARGE$"):
+        extract(data + b" ", ".xml")
