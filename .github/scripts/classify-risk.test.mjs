@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -85,7 +85,7 @@ test('invalid manifests and non-SHA revisions fail closed', () => {
   }
 });
 
-test('real Git diff retains deleted critical paths, spaced names and binary files', t => {
+function repository(t) {
   const cwd = process.cwd();
   const dir = mkdtempSync(join(tmpdir(), 'clara-risk-'));
   t.after(() => {
@@ -96,20 +96,44 @@ test('real Git diff retains deleted critical paths, spaced names and binary file
   const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' };
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8', env }).trim();
   git('init', '--quiet');
-  function snapshot(parent) {
+  return function snapshot(parent) {
     git('add', '--all');
     return git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
       'commit-tree', git('write-tree'), '-m', 'snapshot', ...(parent ? ['-p', parent] : []));
-  }
+  };
+}
+
+test('real Git diff retains deleted critical paths and spaced names', t => {
+  const snapshot = repository(t);
   writeFileSync('payments.js', 'one\ntwo\n');
   const base = snapshot();
   assert.throws(() => changedFiles(base, base), /manifest/);
   renameSync('payments.js', 'plain text.md');
-  writeFileSync('image.svg', Buffer.from([0, 1]));
   const head = snapshot(base);
   const changes = changedFiles(base, head);
-  assert.deepEqual(changes, [file('image.svg', 0), file('payments.js', 2), file('plain text.md', 2)]);
+  assert.deepEqual(changes, [file('payments.js', 2), file('plain text.md', 2)]);
   check(changes, 'R3', 'complex');
   writeFileSync('line\nbreak.md', 'x');
   assert.throws(() => changedFiles(base, snapshot(head)), /path/);
+});
+
+test('Git binary markers require human review in mixed changes and on both sides of a rename', t => {
+  const snapshot = repository(t);
+  mkdirSync('payables/static', { recursive: true });
+  const css = 'payables/static/layout.css';
+  const js = 'payables/static/layout.js';
+  writeFileSync(css, 'body { margin: 0; }\n');
+  const base = snapshot();
+  writeFileSync(css, 'body { margin: 1px; }\n');
+  writeFileSync(js, '/*\0*/\ndocument.body.hidden = true;\n');
+  const head = snapshot(base);
+  const changes = changedFiles(base, head);
+  const binary = { path: js, lines: 0, binary: true };
+  assert.deepEqual(changes, [file(css, 2), binary]);
+  check(changes, 'R3', 'complex', { labels: ['risk-override:R1'] });
+
+  renameSync(js, 'notes.md');
+  const renamed = changedFiles(head, snapshot(head));
+  assert.deepEqual(renamed, [{ ...binary, path: 'notes.md' }, binary]);
+  for (const change of renamed) check([change], 'R3', 'complex');
 });

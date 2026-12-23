@@ -23,7 +23,9 @@ export function changedFiles(base, head) {
     const match = /^(?:(\d+)\t(\d+)|-\t-)\t([^\t]+)$/.exec(record);
     if (!match) throw new Error('Invalid Git numstat record');
     const [, added, removed, path] = match;
-    const change = { path, lines: added === undefined ? 0 : Number(added) + Number(removed) };
+    const change = added === undefined
+      ? { path, lines: 0, binary: true }
+      : { path, lines: Number(added) + Number(removed) };
     validate(change);
     return change;
   });
@@ -48,6 +50,7 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
   let docsOnly = true, data = false, ui = false, backend = false;
   for (const change of changes) {
     validate(change);
+    if (change.binary) reasons.add('risk:binary');
     total += change.lines;
     if (!Number.isSafeInteger(total)) throw new Error('Invalid total line count');
     const lower = change.path.toLowerCase();
