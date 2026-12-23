@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% if error %}Sign-in error{% else %}Sign in{% endif %}{% endblock %} · Clara Conta</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <p class="brand"><strong>Clara</strong> Conta</p>
+    <svg class="motif" viewBox="0 0 480 420" fill="none" aria-hidden="true">
+      {% for i in range(24) %}
+      <path d="M345 98 A152 152 0 1 0 345 322" transform="translate({{ i * 4 - 46 }} 0) rotate({{ i - 12 }} 240 210)"/>
+      {% endfor %}
+    </svg>
+    <p class="notice">Local demo only. No real payments.</p>
+  </header>
+  <main>
+    {% block content %}
+    <h1>Sign in</h1>
+    <p>Access your accounts payable workspace.</p>
+    <form method="post" action="/login"{% if error %} aria-describedby="error"{% endif %}>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if error %}<p id="error" role="alert">{{ error }}</p>{% endif %}
+      <label>Email
+        <input type="email" name="email" autocomplete="username" value="{{ email }}" required>
+      </label>
+      <label>Password
+        <input type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <label>Role
+        <select name="role" required>
+          {% for option in ('operator', 'approver', 'admin') %}
+          <option value="{{ option }}"{% if role == option %} selected{% endif %}>{{ option|capitalize }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+    <aside>
+      <h2>Local demo credentials</h2>
+      <dl>
+        <dt>Operator</dt><dd>operator@clara.test</dd>
+        <dt>Approver</dt><dd>approver@clara.test</dd>
+        <dt>Admin</dt><dd>admin@clara.test</dd>
+        <dt>Shared password</dt><dd><code>clara-demo</code></dd>
+      </dl>
+    </aside>
+    {% endblock %}
+  </main>
+</body>
+</html>

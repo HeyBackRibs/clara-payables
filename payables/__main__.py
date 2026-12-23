@@ -1,0 +1,44 @@
+import argparse
+import json
+from pathlib import Path
+
+import psycopg
+
+from .app import create_app
+from .db import connect, migrate
+from .history import import_history
+from .seed import seed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="python -m payables")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init")
+    commands.add_parser("import-history").add_argument("directory", type=Path)
+    commands.add_parser("serve").add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+
+    try:
+        with connect() as conn:
+            if args.command == "init":
+                migrate(conn)
+                seed(conn)
+            elif args.command == "import-history":
+                counts = import_history(conn, args.directory)
+    except psycopg.Error:
+        parser.error(
+            "Database operation failed. Check the local DATABASE_URL and schema."
+        )
+    except (ValueError, OSError):
+        parser.error("Check the local DATABASE_URL and input files.")
+
+    if args.command == "import-history":
+        print(json.dumps(counts, sort_keys=True))
+    elif args.command == "serve":
+        create_app().run(
+            host="127.0.0.1", port=args.port, debug=False, use_reloader=False
+        )
+
+
+if __name__ == "__main__":
+    main()

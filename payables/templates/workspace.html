@@ -1,0 +1,15 @@
+{% extends 'login.html' %}
+{% block title %}Company workspace{% endblock %}
+{% block content %}
+  <h1>{{ company_name }}</h1>
+  <p>Accounts payable workspace</p>
+  <dl>
+    <dt>Email</dt><dd>{{ email }}</dd>
+    <dt>Role</dt><dd>{{ role }}</dd>
+    <dt>Bills</dt><dd>{{ bill_count }}</dd>
+  </dl>
+  <form method="post" action="/logout">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Sign out</button>
+  </form>
+{% endblock %}
