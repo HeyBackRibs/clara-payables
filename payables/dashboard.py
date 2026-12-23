@@ -1,0 +1,131 @@
+from datetime import date, datetime
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+STATUSES = (
+    "DRAFT",
+    "PENDING_APPROVAL",
+    "SCHEDULED",
+    "PROCESSING",
+    "CANCELED",
+    "REJECTED",
+    "RETRY_SCHEDULED",
+    "PAID",
+    "FAILED",
+    "REVERSED",
+)
+_TAB_STATUS = {"overview": "", "pending": "PENDING_APPROVAL", "drafts": "DRAFT"}
+_DOCUMENT_FORMAT = str.maketrans("", "", " ./-")
+
+# Strip decomposed accents before lower(): the C locale only folds ASCII.
+_MATCHING = r"""
+    FROM public.payments p
+    JOIN public.bills b USING (company_id, bill_id)
+    LEFT JOIN public.installments i USING (company_id, installment_id)
+    LEFT JOIN public.invoices inv USING (company_id, invoice_id)
+    WHERE p.company_id = %(company)s
+      AND (%(status)s = '' OR p.status = %(status)s)
+      AND (%(rail)s = '' OR p.rail = %(rail)s)
+      AND (%(start)s::date IS NULL OR b.due_date >= %(start)s)
+      AND (%(end)s::date IS NULL OR b.due_date <= %(end)s)
+      AND (%(q)s = ''
+           OR strpos(
+               lower(regexp_replace(normalize(inv.payee_name, NFD), '[\u0300-\u036f]', '', 'g')),
+               nullif(lower(regexp_replace(normalize(%(q)s, NFD), '[\u0300-\u036f]', '', 'g')), '')
+           ) > 0
+           OR strpos(translate(b.payee_document, ' ./-', ''), %(digits)s) > 0)
+"""
+
+
+def payments(
+    conn: Connection,
+    company_id: str,
+    *,
+    tab: str,
+    q: str,
+    status: str,
+    rail: str,
+    due_from: date | None,
+    due_to: date | None,
+) -> dict:
+    digits = q.translate(_DOCUMENT_FORMAT)
+    params = {
+        "company": company_id,
+        "tab_status": _TAB_STATUS[tab],
+        "q": q,
+        "digits": digits if digits.isdecimal() else None,
+        "status": status,
+        "rail": rail,
+        "start": due_from,
+        "end": due_to,
+    }
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT sum(amount_centavos) FILTER (WHERE status IN ('PROCESSING', 'SCHEDULED')) AS sent,
+                   sum(amount_centavos) FILTER (WHERE status = 'PENDING_APPROVAL') AS pending,
+                   count(*) FILTER (WHERE status = 'PENDING_APPROVAL') AS pending_count
+            FROM public.payments WHERE company_id = %s
+            """,
+            (company_id,),
+        )
+        totals = cur.fetchone()
+        cur.execute(
+            """
+            SELECT count(*) AS overview,
+                   count(*) FILTER (WHERE p.status = 'PENDING_APPROVAL') AS pending,
+                   count(*) FILTER (WHERE p.status = 'DRAFT') AS drafts
+            """
+            + _MATCHING,
+            params,
+        )
+        counts = cur.fetchone()
+        if counts[tab]:
+            cur.execute(
+                """
+                SELECT p.payment_id, inv.payee_name, b.payee_document, b.source,
+                       p.rail, b.due_date, p.amount_centavos, p.status
+                """
+                + _MATCHING
+                + """
+                  AND (%(tab_status)s = '' OR p.status = %(tab_status)s)
+                ORDER BY b.due_date, p.payment_id
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+        else:
+            rows = []
+    return {
+        "payments": rows,
+        "counts": counts,
+        "sent": int(totals["sent"] or 0),
+        "pending": int(totals["pending"] or 0),
+        "pending_count": totals["pending_count"],
+    }
+
+
+def record_view(
+    conn: Connection, company_id: str, role: str, tab: str, pending_count: int
+) -> None:
+    event_id = uuid4()
+    conn.execute(
+        """
+        INSERT INTO public.outbox_events
+            (event_id, company_id, event_name, business_key, occurred_at_sp, payload)
+        VALUES (%s, %s, 'ap_dashboard_viewed', %s, %s, %s)
+        """,
+        (
+            event_id,
+            company_id,
+            f"{company_id}:{event_id}",
+            datetime.now(ZoneInfo("America/Sao_Paulo")),
+            Jsonb(
+                {"user_role": role, "active_tab": tab, "pending_count": pending_count}
+            ),
+        ),
+    )

@@ -176,9 +176,14 @@ def test_tenant_boundaries(client: FlaskClient, db: Connection) -> None:
                   due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document
            FROM bills WHERE company_id = 'clara-demo' AND type = 'boleto' LIMIT 1"""
     )
-    count = db.execute(
-        "SELECT count(*) FROM bills WHERE company_id = 'clara-demo' AND NOT is_historical_import"
-    ).fetchone()[0]
+    db.execute(
+        """INSERT INTO payments (payment_id, company_id, bill_id, idempotency_key,
+               payload_hash, requester_user_id, amount_centavos, rail, entry_channel, status)
+           SELECT 'other-payment', b.company_id, bill_id, 'other-key', 'other-terms',
+                  u.user_id, b.amount_centavos, 'boleto', 'web', 'DRAFT'
+           FROM bills b JOIN users u USING (company_id)
+           WHERE b.company_id = 'foreign'"""
+    )
     db.commit()
     form = _credentials(client)
     assert (
@@ -199,7 +204,7 @@ def test_tenant_boundaries(client: FlaskClient, db: Connection) -> None:
 
     with template_rendered.connected_to(capture, client.application):
         page = client.get("/")
-    assert rendered["bill_count"] == count
+    assert rendered["counts"] == {"overview": 0, "pending": 0, "drafts": 0}
     assert rendered["role"] == "operator"
     assert "Other company" not in page.text
     for company in ("foreign", "history-only"):
