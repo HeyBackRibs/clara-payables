@@ -1,8 +1,7 @@
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Barrier
-from time import monotonic
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -122,19 +121,6 @@ def _pending(client: FlaskClient) -> dict:
     path = f"/payments/{review['payment_id']}/confirm"
     assert _post(client, path, **submit)["status"] == "PENDING_APPROVAL"
     return review
-
-
-def _wait_for_blocked(db: Connection, request: Future, blocker: int) -> int:
-    deadline = monotonic() + 5
-    while True:
-        row = db.execute(
-            """SELECT pid FROM pg_locks
-               WHERE NOT granted AND %s = ANY(pg_blocking_pids(pid))""",
-            (blocker,),
-        ).fetchone()
-        if row:
-            return row[0]
-        assert not request.done() and monotonic() < deadline
 
 
 @pytest.mark.preflight
@@ -257,7 +243,7 @@ def test_distinct_approver_otp_and_concurrent_replay(
 
 @pytest.mark.preflight
 def test_final_approval_excludes_concurrent_rejection(
-    client: FlaskClient, db: Connection
+    client: FlaskClient, db: Connection, wait_for_blocked
 ) -> None:
     pending = _pending(client)
     payment = pending["payment_id"]
@@ -273,9 +259,9 @@ def test_final_approval_excludes_concurrent_rejection(
             first = pool.submit(
                 client.post, f"{path}/confirm", data={**CSRF, **approve}
             )
-            pid = _wait_for_blocked(db, first, db.info.backend_pid)
+            pid = wait_for_blocked(first, db.info.backend_pid)
             second = pool.submit(peer.post, f"{path}/reject", data=reject)
-            _wait_for_blocked(db, second, pid)
+            wait_for_blocked(second, pid)
         winner = first.result(timeout=5)
         loser = second.result(timeout=5)
     assert winner.status_code == 200
@@ -490,7 +476,12 @@ def test_fresh_quote_supersedes_code_and_old_policy_cannot_be_confirmed(
     [(NOW, 119, "OTP_EXPIRED"), (NOW.replace(hour=17), 0, "TERMS_CHANGED")],
 )
 def test_approval_rechecks_time_after_waiting_for_requester(
-    client: FlaskClient, db: Connection, now: datetime, age: int, error: str
+    client: FlaskClient,
+    db: Connection,
+    now: datetime,
+    age: int,
+    error: str,
+    wait_for_blocked,
 ) -> None:
     client.application.config["QUOTE_CLOCK"] = lambda: now
     pending = _pending(client)
@@ -502,7 +493,7 @@ def test_approval_rechecks_time_after_waiting_for_requester(
         with db.transaction():
             db.execute("SELECT 1 FROM users WHERE user_id = 'demo-001' FOR UPDATE")
             confirmation = pool.submit(client.post, path, data={**CSRF, **approve})
-            _wait_for_blocked(db, confirmation, db.info.backend_pid)
+            wait_for_blocked(confirmation, db.info.backend_pid)
             now += timedelta(seconds=1)
         response = confirmation.result(timeout=5)
     assert (response.status_code, response.json["error"]) == (409, error)
@@ -543,8 +534,8 @@ def test_late_approval_rollover_requires_cancel_and_fresh_terms(
 def test_scheduled_authorization_rechecks_flags_and_final_amount(
     client: FlaskClient, db: Connection
 ) -> None:
-    db.execute("UPDATE companies SET ap_scheduled_payments_enabled=true")
     db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=true")
+    db.execute("UPDATE companies SET ap_scheduled_payments_enabled=true")
     db.commit()
     review = _review(client, timing="schedule", settlement_date="2026-12-25")
     path = f"/payments/{review['payment_id']}"

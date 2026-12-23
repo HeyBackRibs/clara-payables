@@ -39,6 +39,22 @@ def connect(dsn: str | None = None) -> psycopg.Connection:
     return psycopg.connect(**params)
 
 
+def lock_flags(conn: psycopg.Connection, company: str) -> tuple[bool, bool]:
+    # Combined shutdown writes take the singleton before the company, too.
+    master = conn.execute(
+        """SELECT ap_payment_execution_enabled, ap_scheduled_payments_enabled
+           FROM public.global_flags FOR SHARE"""
+    ).fetchone()
+    allowed = conn.execute(
+        """SELECT ap_payment_execution_enabled, ap_scheduled_payments_enabled
+           FROM public.companies WHERE company_id=%s FOR UPDATE""",
+        (company,),
+    ).fetchone()
+    if not master or not allowed:
+        return False, False
+    return master[0] and allowed[0], master[1] and allowed[1]
+
+
 def migrate(conn: psycopg.Connection) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('payables.migrations'))")
     conn.execute(

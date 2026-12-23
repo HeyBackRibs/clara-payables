@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from time import monotonic
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -30,9 +29,9 @@ def _login(client: FlaskClient, role: str) -> None:
 def client(db: Connection, database_url: str) -> FlaskClient:
     seed(db)
     db.execute("""
+        UPDATE global_flags SET ap_payment_execution_enabled=true, ap_scheduled_payments_enabled=true;
         UPDATE companies SET approval_rule='none', approver_user_id=NULL,
             ap_payment_execution_enabled=true, ap_scheduled_payments_enabled=true;
-        UPDATE global_flags SET ap_payment_execution_enabled=true, ap_scheduled_payments_enabled=true;
     """)
     db.commit()
     app = create_app(database_url)
@@ -104,6 +103,7 @@ def test_distinct_bills_compete_for_remaining_centavos(
     funding: int,
     limit: int,
     error: str | None,
+    wait_for_blocked,
 ) -> None:
     # Spend or reserve one cent first. On Dec 24 the two seeded quotes total 10210 + 9790.
     small, form = _challenge(
@@ -151,17 +151,7 @@ def test_distinct_bills_compete_for_remaining_centavos(
                     browser.post, f"/payments/{pid}/confirm", data={**CSRF, **fields}
                 )
                 requests.append(pending)
-                deadline = monotonic() + 5
-                while not (
-                    row := db.execute(
-                        """
-                    SELECT pid FROM pg_locks WHERE NOT granted AND %s = ANY(pg_blocking_pids(pid))
-                """,
-                        (blocker,),
-                    ).fetchone()
-                ):
-                    assert not pending.done() and monotonic() < deadline
-                blocker = row[0]
+                blocker = wait_for_blocked(pending, blocker)
         winner, contender = (request.result(timeout=5) for request in requests)
     assert (winner.status_code, winner.json["status"]) == (200, "PROCESSING")
     holds = [(first, 10210)]
@@ -205,6 +195,65 @@ def test_distinct_bills_compete_for_remaining_centavos(
     assert balance(db, "clara-demo")["available_balance_centavos"] == funding - 1 - sum(
         amount for _, amount in holds
     )
+
+
+@pytest.mark.parametrize("middle", ["CANCELED", "REJECTED", "FAILED"])
+def test_retry_chain_counts_only_acquired_claims(
+    client: FlaskClient, db: Connection, middle: str
+) -> None:
+    def submit(expected: str) -> str:
+        pid, form = _challenge(client, FIRST)
+        assert _post(client, f"/payments/{pid}/confirm", **form)["status"] == expected
+        return pid
+
+    db.execute("""
+        INSERT INTO mock_payment_outcomes (company_id, bill_id, outcome)
+        VALUES ('clara-demo', 'bill-1', 'PROVIDER_INTERNAL_ERROR')
+    """)
+    db.commit()
+    first = submit("FAILED")
+    failed = [first]
+    if middle == "FAILED":
+        second = submit("FAILED")
+        failed.append(second)
+    else:
+        _login(client, "admin")
+        _post(
+            client,
+            "/approval-settings",
+            approval_rule="one_approver",
+            approver_user_id=DEMO_USERS["approver"][0],
+        )
+        _login(client, "operator")
+        second = submit("PENDING_APPROVAL")
+        if middle == "CANCELED":
+            decision = _post(client, f"/payments/{second}/cancel")
+        else:
+            _login(client, "approver")
+            decision = _post(client, f"/payments/{second}/reject", reason="WRONG_PAYEE")
+        assert decision["status"] == middle
+        _login(client, "admin")
+        _post(client, "/approval-settings", approval_rule="none")
+        _login(client, "operator")
+
+    db.execute("DELETE FROM mock_payment_outcomes WHERE bill_id='bill-1'")
+    db.commit()
+    paid = submit("PAID")
+    assert dict(
+        db.execute("SELECT payment_id, supersedes_payment_id FROM payments").fetchall()
+    ) == {first: None, second: first, paid: second}
+    assert db.execute("""
+        SELECT attempt_number, payment_id FROM reconciliation_logs
+        WHERE status='CLAIM_ACQUIRED' ORDER BY attempt_number
+    """).fetchall() == list(enumerate([*failed, paid], start=1))
+    entries = db.execute("""
+        SELECT payment_id, entry_type, amount_centavos FROM ledger_entries
+        WHERE entry_type <> 'FUNDING'
+    """).fetchall()
+    expected = [(pid, "HOLD", 10210) for pid in [*failed, paid]]
+    expected.extend((pid, "RELEASE", 10210) for pid in failed)
+    expected.append((paid, "DEBIT", 10210))
+    assert sorted(entries) == sorted(expected)
 
 
 def _assert_unsent(db: Connection) -> None:

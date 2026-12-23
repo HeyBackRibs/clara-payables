@@ -194,6 +194,7 @@ def capture(
     draft_id: str | None,
     action: str,
     upload: Upload | None,
+    schedule_enabled: bool,
 ):
     """Commit denials as evidence, never the rejected operation's writes."""
     rail = "unselected"
@@ -291,19 +292,13 @@ def capture(
             elif action == "quote":
                 if code != draft["payment_code"]:
                     raise drafts.DraftError("DRAFT_CONFLICT")
-                flags = conn.execute(
-                    """SELECT g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
-                       FROM public.global_flags g CROSS JOIN public.companies c
-                       WHERE c.company_id = %s FOR SHARE OF g""",
-                    (company,),
-                ).fetchone()
                 now = current_app.config["QUOTE_CLOCK"]()
                 if now.utcoffset() is None:
                     now = None
                     raise drafts.DraftError("CALENDAR_UNAVAILABLE")
                 now = now.astimezone(calendar.SP)
                 requested, scheduled = _requested_date(now.date())
-                if scheduled and not (flags and flags[0]):
+                if scheduled and not schedule_enabled:
                     raise drafts.DraftError("SCHEDULING_DISABLED")
                 try:
                     effective, version = calendar.resolve(conn, requested, now)

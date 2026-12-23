@@ -13,7 +13,7 @@ from .boletos import MAX_BYTES
 from .calendar import SP
 from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
-from .db import connect
+from .db import connect, lock_flags
 from .reservation import Claim
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
@@ -276,13 +276,11 @@ def create_app(dsn: str | None = None) -> Flask:
             if can_upload:
                 upload = read_upload()
         with connect(dsn) as conn:
-            # Acquire the company lock before any foreign key can take a key-share lock.
-            conn.execute(
-                "SELECT FROM public.companies WHERE company_id = %s FOR UPDATE",
-                (_COMPANY,),
-            )
+            _, schedule_enabled = lock_flags(conn, _COMPANY)
             require_operator(conn)
-            return capture(conn, _COMPANY, user, draft_id, action, upload)
+            return capture(
+                conn, _COMPANY, user, draft_id, action, upload, schedule_enabled
+            )
 
     @app.route(
         "/approval-settings",

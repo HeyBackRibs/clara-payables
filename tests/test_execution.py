@@ -10,7 +10,7 @@ from flask import session
 from flask.testing import FlaskClient
 from psycopg import Connection, errors
 
-from payables import approvals, dispatch, reservation
+from payables import approvals, balances, dispatch, reservation
 from payables.adapter import local_registry
 from payables.app import create_app
 from payables.db import connect
@@ -94,11 +94,15 @@ def client(db: Connection, database_url: str):
         assert all(secret not in row for secret in private)
 
 
-@pytest.fixture
-def auto(client: FlaskClient) -> FlaskClient:
+def _disable_approval(client: FlaskClient) -> None:
     _sign_in(client, "admin")
     _post(client, "/approval-settings", approval_rule="none")
     _sign_in(client, "operator")
+
+
+@pytest.fixture
+def auto(client: FlaskClient) -> FlaskClient:
+    _disable_approval(client)
     return client
 
 
@@ -160,6 +164,7 @@ def _evidence(
     *,
     failure=None,
     uncertain=None,
+    unknown_count=2,
     reversed_payment=False,
     number=1,
 ) -> None:
@@ -195,8 +200,7 @@ def _evidence(
         "ap_payment_failed" if failure else "ap_payment_settled",
     ]
     if uncertain:
-        # Both the initial response and the first status lookup were unresolved.
-        statuses.extend(["UNKNOWN_TIMEOUT", "UNKNOWN_TIMEOUT"])
+        statuses.extend(["UNKNOWN_TIMEOUT"] * unknown_count)
         if uncertain == "REGISTRY_TIMEOUT":
             events.append("ap_payment_timeout_observed")
     if reversed_payment:
@@ -205,7 +209,7 @@ def _evidence(
     rows = db.execute(
         """
         SELECT log_id, status, attempt_number, principal_centavos, fine_centavos, interest_centavos,
-               registry_quote_centavos, provider_outcome, rejection_code
+               registry_quote_centavos, provider_outcome, rejection_code, settled_at_sp
         FROM reconciliation_logs WHERE payment_id = %s
     """,
         (pid,),
@@ -213,7 +217,19 @@ def _evidence(
     assert Counter(row[1] for row in rows) == Counter(statuses)
     opaque = sha256(key.encode()).hexdigest()
     logged = {}
-    for log_id, status, n, principal, fine, interest, total, provider, error in rows:
+    for row in rows:
+        (
+            log_id,
+            status,
+            n,
+            principal,
+            fine,
+            interest,
+            total,
+            provider,
+            error,
+            paid_at,
+        ) = row
         assert (n, principal, fine, interest, total) == (number, 10001, 200, 9, 10210)
         if status == "UNKNOWN_TIMEOUT":
             assert provider == (
@@ -223,6 +239,9 @@ def _evidence(
             )
         elif status == "DEFINITIVE_FAILED":
             assert (provider, error) == ("FAILED", failure)
+        elif status in ("CONFIRMED_PAID", "REVERSED"):
+            assert paid_at == settled
+            assert provider == ("PAID" if status == "CONFIRMED_PAID" else "REVERSED")
         logged[f"clara-demo:{log_id}"] = status
     emitted = db.execute(
         """
@@ -440,18 +459,92 @@ def test_reconcile_original_key_while_disabled(
     _evidence(db, pid, uncertain=uncertain, failure=failure)
 
 
-def _reserve(auto, dsn):
+def test_concurrent_reconcile_late_reversal_after_payee_change(auto, db):
+    _outcome(db, "REGISTRY_TIMEOUT")
+    review = _review(auto)
+    pid = review["payment_id"]
+    assert (
+        _post(auto, f"/payments/{pid}/confirm", **_challenge(auto, review))["status"]
+        == "PROCESSING"
+    )
+    (key,) = db.execute(
+        """SELECT idempotency_key FROM payments JOIN adapter_acceptance
+           USING (company_id, idempotency_key)
+           WHERE payment_id = %s AND dispatch_state = 'DISPATCH_SENT_UNKNOWN'
+             AND decision = 'ACCEPTED'""",
+        (pid,),
+    ).fetchone()
+    db.execute(
+        "UPDATE bills SET payee_document='00000000000003' WHERE bill_id='bill-1'"
+    )
+    _update(db, pid, "PAID")
+    _update(db, pid, "REVERSED")
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(hours=1)
+    path = f"/payments/{pid}/reconcile"
+    barrier = Barrier(2, timeout=5)
+
+    def reconcile():
+        peer = auto.application.test_client()
+        _sign_in(peer, "operator")
+        barrier.wait()
+        return _post(peer, path)
+
+    expected = {"payment_id": pid, "status": "REVERSED"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(reconcile) for _ in range(2)]
+        assert [future.result(timeout=10) for future in futures] == [expected, expected]
+    assert _post(auto, path) == expected
+    _evidence(
+        db, pid, uncertain="REGISTRY_TIMEOUT", unknown_count=1, reversed_payment=True
+    )
+    assert balances.balance(db, "clara-demo") == {
+        "posted_balance_centavos": 20000,
+        "active_holds_centavos": 0,
+        "available_balance_centavos": 20000,
+    }
+    assert db.execute(
+        """SELECT p.status, p.settled_at_sp, b.payee_document, q.payee_document,
+                  a.mock_request->'payload'
+           FROM payments p JOIN adapter_acceptance a USING (company_id, idempotency_key)
+           JOIN bills b USING (company_id, bill_id)
+           JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
+           WHERE p.payment_id=%s AND p.idempotency_key=%s""",
+        (pid, key),
+    ).fetchall() == [
+        (
+            "REVERSED",
+            NOW,
+            "00000000000003",
+            "00000000000002",
+            {
+                "idempotency_key": key,
+                "canonical_payment_code": CODE,
+                "payee_document": "00000000000002",
+                "settlement_date": "2026-12-24",
+                "amount_centavos": 10210,
+            },
+        )
+    ]
+
+
+def _reserve(auto, dsn, *, designated=False):
     # Stop at the commit boundary, before the Flask route would call send().
     review = _review(auto)
     pid = review["payment_id"]
     challenge = _challenge(auto, review)
+    role = "operator"
+    if designated:
+        submitted = _post(auto, f"/payments/{pid}/confirm", **challenge)
+        assert submitted["status"] == "PENDING_APPROVAL"
+        role = "approver"
+        approver = auto.application.test_client()
+        _sign_in(approver, role)
+        challenge = _challenge(approver, review, "approve")
     with auto.application.test_request_context(
         method="POST", data={**CSRF, **challenge}
     ):
-        user, email = DEMO_USERS["operator"]
-        session.update(
-            company_id="clara-demo", user_id=user, email=email, role="operator"
-        )
+        user, email = DEMO_USERS[role]
+        session.update(company_id="clara-demo", user_id=user, email=email, role=role)
         with connect(dsn) as conn:
             claim = approvals.handle(conn, "clara-demo", "confirm", pid)
         assert isinstance(claim, reservation.Claim)
@@ -519,15 +612,27 @@ def test_adapter_replay_after_lost_acknowledgment(auto, db, database_url):
         ("drift", "AMOUNT_CHANGED"),
         ("pause", "EXECUTION_PAUSED_BY_FLAG"),
         ("missing", "CALENDAR_UNAVAILABLE"),
+        ("approver", "INVALID_APPROVER"),
     ],
 )
-def test_owner_cannot_send_after_stop(auto, db, database_url, started, stop, reason):
+def test_owner_cannot_send_after_stop(client, db, database_url, started, stop, reason):
     cutoff = NOW.replace(hour=17)
-    auto.application.config["QUOTE_CLOCK"] = lambda: cutoff
-    claim = _reserve(auto, database_url)
-    payload = _start(auto, database_url, claim) if started else None
+    client.application.config["QUOTE_CLOCK"] = lambda: cutoff
+    if stop != "approver":
+        _disable_approval(client)
+    claim = _reserve(client, database_url, designated=stop == "approver")
+    payload = _start(client, database_url, claim) if started else None
     path = f"/payments/{claim.payment_id}/reconcile"
-    if stop == "pause":
+    if stop == "approver":
+        if not started:
+            reserved = dispatch.lock(db, "clara-demo", claim.payment_id)
+            assert reserved["dispatch_state"] == "RESERVED_UNSENT"
+            payload = reservation.payload(reserved)
+        db.execute(
+            "UPDATE users SET role='operator' WHERE company_id='clara-demo' AND user_id=%s",
+            (DEMO_USERS["approver"][0],),
+        )
+    elif stop == "pause":
         db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
     elif stop == "drift":
         db.execute("UPDATE bills SET fine_centavos=201 WHERE bill_id='bill-1'")
@@ -535,31 +640,34 @@ def test_owner_cannot_send_after_stop(auto, db, database_url, started, stop, rea
         db.execute("DELETE FROM provider_calendar WHERE business_date='2026-12-24'")
     db.commit()
     if stop == "expiry":
-        assert _post(auto, path)["status"] == "PROCESSING"
+        assert _post(client, path)["status"] == "PROCESSING"
         assert db.execute(
             "SELECT entry_type FROM ledger_entries WHERE payment_id IS NOT NULL"
         ).fetchall() == [("HOLD",)]
-        auto.application.config["QUOTE_CLOCK"] = lambda: cutoff + timedelta(seconds=30)
-        assert _post(auto, path)["status"] == "FAILED"
+        client.application.config["QUOTE_CLOCK"] = lambda: (
+            cutoff + timedelta(seconds=30)
+        )
+        assert _post(client, path)["status"] == "FAILED"
     elif stop == "cutoff":
-        auto.application.config["QUOTE_CLOCK"] = lambda: cutoff + timedelta(seconds=1)
+        client.application.config["QUOTE_CLOCK"] = lambda: cutoff + timedelta(seconds=1)
     registry = local_registry(
-        database_url, "clara-demo", auto.application.config["QUOTE_CLOCK"]
+        database_url, "clara-demo", client.application.config["QUOTE_CLOCK"]
     )
-    if started:
+    if not started:
+        with client.application.app_context():
+            assert (
+                dispatch.send(database_url, registry, "clara-demo", claim)["status"]
+                == "FAILED"
+            )
+    if payload:
         rejected = registry.post(
             "/mock-registry/boletos/pay",
             json=payload,
             headers={"X-Dispatch-Owner": claim.owner},
         )
+        assert rejected.status_code == 409
         assert rejected.json == {"error": "DISPATCH_FENCED_UNSENT"}
-    else:
-        with auto.application.app_context():
-            assert (
-                dispatch.send(database_url, registry, "clara-demo", claim)["status"]
-                == "FAILED"
-            )
-    assert _post(auto, path) == {
+    assert _post(client, path) == {
         "payment_id": claim.payment_id,
         "status": "FAILED",
         "rejection_code": reason,
@@ -576,6 +684,64 @@ def test_owner_cannot_send_after_stop(auto, db, database_url, started, stop, rea
     """).fetchall() == [(10211 if stop == "drift" else 10210,)]
     assert not db.execute(
         "SELECT FROM outbox_events WHERE event_name='ap_payment_execution_attempted'"
+    ).fetchone()
+
+
+@pytest.mark.parametrize(
+    "wait_on,seconds,reason",
+    [
+        ("outcome", 31, "DISPATCH_FENCED_UNSENT"),
+        ("outcome", 1, "AMOUNT_CHANGED"),
+        ("quote", 1, "AMOUNT_CHANGED"),
+        ("acceptance", 31, "DISPATCH_FENCED_UNSENT"),
+        ("shutdown", 0, "EXECUTION_PAUSED_BY_FLAG"),
+    ],
+)
+def test_adapter_rechecks_after_wait(
+    auto, db, database_url, wait_for_blocked, wait_on, seconds, reason
+):
+    now = NOW.replace(hour=17)
+    auto.application.config["QUOTE_CLOCK"] = lambda: now
+    claim = _reserve(auto, database_url)
+    payload = _start(auto, database_url, claim)
+    registry = local_registry(database_url, "clara-demo", lambda: now)
+    block = {
+        "outcome": "LOCK TABLE mock_payment_outcomes IN ACCESS EXCLUSIVE MODE",
+        "quote": "LOCK TABLE mock_quote_failures IN ACCESS EXCLUSIVE MODE",
+        "acceptance": "LOCK TABLE adapter_acceptance IN ACCESS EXCLUSIVE MODE",
+        "shutdown": "UPDATE global_flags SET ap_payment_execution_enabled=false",
+    }
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.transaction():
+            db.execute("SET LOCAL lock_timeout='2s'")
+            db.execute(block[wait_on])
+            pending = pool.submit(
+                registry.post,
+                "/mock-registry/boletos/pay",
+                json=payload,
+                headers={"X-Dispatch-Owner": claim.owner},
+            )
+            wait_for_blocked(pending, db.info.backend_pid)
+            if wait_on == "shutdown":
+                db.execute("UPDATE companies SET ap_payment_execution_enabled=false")
+            now += timedelta(seconds=seconds)
+        response = pending.result(timeout=5)
+    assert (response.status_code, response.json) == (
+        409,
+        {"error": "DISPATCH_FENCED_UNSENT"},
+    )
+    assert db.execute(
+        "SELECT decision, decided_at_sp FROM adapter_acceptance"
+    ).fetchall() == [("FENCED_UNSENT", now)]
+    assert db.execute(
+        "SELECT status, rejection_code, attempted_at_sp FROM payments"
+    ).fetchall() == [("FAILED", reason, None)]
+    assert db.execute("""
+        SELECT entry_type, amount_centavos, available_balance_after_centavos FROM ledger_entries
+        WHERE payment_id IS NOT NULL ORDER BY entry_type
+    """).fetchall() == [("HOLD", 10210, 9790), ("RELEASE", 10210, 20000)]
+    assert not db.execute(
+        "SELECT 1 FROM outbox_events WHERE event_name='ap_payment_execution_attempted'"
     ).fetchone()
 
 

@@ -5,19 +5,14 @@ from urllib.parse import quote
 
 from . import authorization, reservation, settlement
 from .capture import _audit
-from .db import connect
+from .db import connect, lock_flags
 from .decisions import DecisionError, decision_time
 
 
 def lock(conn, company, pid):
-    conn.execute("SELECT FROM companies WHERE company_id=%s FOR UPDATE", (company,))
+    execution_enabled, _ = lock_flags(conn, company)
     p = authorization.payment(conn, company, pid)
-    flag = conn.execute(
-        """SELECT g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled
-           FROM global_flags g CROSS JOIN companies c WHERE company_id=%s FOR SHARE OF g""",
-        (company,),
-    ).fetchone()
-    p["execution_enabled"] = bool(flag and flag[0])
+    p["execution_enabled"] = execution_enabled
     return p
 
 
@@ -89,13 +84,17 @@ def check(conn, p, action):
         if not authorization.matching_quote(p, fresh):
             changed = fresh
             raise DecisionError("AMOUNT_CHANGED")
+        # Quote persistence can wait on locks. Neither the lease nor the cutoff stops.
+        now = decision_time()
+        if now >= p["dispatch_lease_expires_at_sp"]:
+            raise DecisionError("DISPATCH_FENCED_UNSENT")
+        authorization.check_terms(conn, p, action, bill, now, dates)
     except DecisionError as exc:
         now = decision_time()
         reason = "AMOUNT_CHANGED" if str(exc) == "TERMS_CHANGED" else str(exc)
         audit(conn, p, action, now, reason, **dates)
         return None, fence(conn, p, now, reason, changed)
-    audit(conn, p, action, now, **dates)
-    return now, None
+    return now, dates
 
 
 def start(conn, company, claim):
@@ -105,9 +104,9 @@ def start(conn, company, claim):
         or p["dispatch_owner_id"] != claim.owner
     ):
         return None, result(p)
-    now, stopped = check(conn, p, "dispatch")
-    if stopped:
-        return None, stopped
+    now, decision = check(conn, p, "dispatch")
+    if now is None:
+        return None, decision
     updated = conn.execute(
         """UPDATE payments SET dispatch_state='DISPATCHING'
            WHERE company_id=%s AND payment_id=%s AND dispatch_state='RESERVED_UNSENT'
@@ -116,6 +115,7 @@ def start(conn, company, claim):
     )
     if not updated.rowcount:
         return None, result(p)
+    audit(conn, p, "dispatch", now, **decision)
     settlement.observe(conn, p, now, "DISPATCH_STARTED")
     return reservation.payload(p), None
 

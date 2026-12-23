@@ -83,14 +83,16 @@ def _pay(conn, company, data, owner):
         return {"error": error}, 409
     if p["dispatch_state"] != "DISPATCHING" or p["attempted_at_sp"]:
         return _status(conn, company, key)
-    now, stopped = dispatch.check(conn, p, "pay")
-    if stopped:
-        return {"error": "DISPATCH_FENCED_UNSENT"}, 409
     fault = conn.execute(
         "SELECT outcome FROM mock_payment_outcomes WHERE company_id=%s AND bill_id=%s",
         (company, p["bill_id"]),
     ).fetchone()
     mock = {"payload": data, "outcome": fault[0] if fault else "PAID"}
+    # Acquire the insert's table lock before taking the final decision timestamp.
+    conn.execute("LOCK TABLE adapter_acceptance IN ROW EXCLUSIVE MODE")
+    now, decision = dispatch.check(conn, p, "pay")
+    if now is None:
+        return {"error": "DISPATCH_FENCED_UNSENT"}, 409
     accepted = conn.execute(
         """INSERT INTO adapter_acceptance (idempotency_key, company_id, decision, decided_at_sp,
                   dispatched_at_sp, mock_request) VALUES (%s,%s,'ACCEPTED',%s,%s,%s)
@@ -98,6 +100,7 @@ def _pay(conn, company, data, owner):
         (key, company, now, now, Jsonb(mock)),
     )
     if accepted.rowcount:
+        dispatch.audit(conn, p, "pay", now, **decision)
         conn.execute(
             "UPDATE payments SET attempted_at_sp=%s WHERE company_id=%s AND payment_id=%s",
             (now, company, p["payment_id"]),

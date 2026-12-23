@@ -168,9 +168,14 @@ On a **disposable** demo database only, enable both flags before requesting
 a confirmation code. This does not enable scheduling, batches or Pix.
 
 ```sql
+BEGIN;
 UPDATE global_flags SET ap_payment_execution_enabled = true;
 UPDATE companies SET ap_payment_execution_enabled = true WHERE company_id = 'clara-demo';
+COMMIT;
 ```
+
+To stop all new sends, switch off the global flag alone. If changing both
+flags in one transaction, always update `global_flags` before `companies`.
 
 Follow the approval steps above. The last confirmation reserves the exact
 reviewed total. Open the payee in **Overview** for the result and check

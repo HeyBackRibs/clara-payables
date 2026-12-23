@@ -4,6 +4,7 @@ from flask import abort, request, session
 
 from . import authorization, otp, policy
 from .capture import _MESSAGES, _audit, _event
+from .db import lock_flags
 from .decisions import DecisionError, decision_time
 
 _FIELDS = {
@@ -98,7 +99,7 @@ def _decide(conn, p, user, op, form, now):
 
 def handle(conn, company, operation, payment_id):
     user, role = session["user_id"], session["role"]
-    conn.execute("SELECT FROM companies WHERE company_id=%s FOR UPDATE", (company,))
+    execution_enabled, schedule_enabled = lock_flags(conn, company)
     if not conn.execute(
         """SELECT 1 FROM users WHERE company_id=%s AND user_id=%s AND role=%s AND email=%s
            AND active FOR SHARE""",
@@ -132,21 +133,14 @@ def handle(conn, company, operation, payment_id):
             if not authorization.permitted(p, user, role, mode):
                 raise DecisionError("FORBIDDEN", 403)
             audit.update(requested=p["requested"], effective=p["settlement"])
-        flags = conn.execute(
-            """SELECT g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled,
-                      g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled
-               FROM global_flags g CROSS JOIN companies c WHERE c.company_id=%s FOR SHARE OF g""",
-            (company,),
-        ).fetchone()
-        if p:
-            p["execution_enabled"] = bool(flags and flags[1])
+            p["execution_enabled"] = execution_enabled
         if operation == "reconcile":
             if not p["attempt_number"] or not p["review_quote_id"] or p["scheduled"]:
                 raise DecisionError("NO_ATTEMPT")
             result = p["idempotency_key"]
         elif operation in ("code", "confirm"):
             result = authorization.authorize(
-                conn, p, user, operation, form, bool(flags and flags[0]), audit
+                conn, p, user, operation, form, schedule_enabled, audit
             )
         elif not writing:
             now = decision_time()
