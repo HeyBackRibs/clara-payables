@@ -59,6 +59,78 @@ test('only a substantive rereview closing the same high blocker can supersede th
   assert.deepEqual(gateEvidence([request, comment, approval], context).rows, [comment]);
 });
 
+const critical = { id: 'CODEX-002', severity: 'critical', location: { path: 'src/pay.js', start_line: 12 } };
+const resolved = {
+  prior_finding_ref: critical.id, status: 'RESOLVED', thread_id: 'PRRT_002',
+  automation_eligible: true, blocks_automation: false,
+};
+const prior = {
+  prior_finding_ref: 'CODEX-003 (src/pay.js:41, r1)', status: 'STILL OPEN', thread_id: 'PRRT_003',
+  automation_eligible: false, blocks_automation: true,
+};
+const second = { ...comment, state: 'CHANGES_REQUESTED', body: stampReview(body([], [critical]), proof) };
+const rereview = entries => ({
+  ...comment, id: 4, submitted_at: '2026-01-01T00:00:04Z', body: stampReview(body(entries), proof),
+});
+
+test('a clean comment must account for both same-head requests before independent approval can release R3', () => {
+  const human = { ...approval, id: 5, submitted_at: '2026-01-01T00:00:05Z' };
+  const partial = rereview([resolved]);
+  assert.deepEqual(gateEvidence([second, request, partial, human], context), { rows: [request, second, partial] });
+  const complete = rereview([resolved, closed]);
+  assert.deepEqual(gateEvidence([request, second, complete, human], context),
+    { rows: [complete], reconciledReviewId: complete.id });
+});
+
+test('verified intermediate dispositions survive later rounds but plain comments do not clear a veto', () => {
+  const final = rereview([resolved]);
+  const intermediate = { ...second, body: stampReview(body([closed], [critical]), proof) };
+  const released = { rows: [final], reconciledReviewId: final.id };
+  assert.deepEqual(gateEvidence([request, intermediate, final], context), released);
+  const later = { ...second, id: 3, submitted_at: approval.submitted_at };
+  assert.deepEqual(gateEvidence([request, comment, later, final], context), released);
+  for (const unverified of ['Looks good', body([closed]), stampReview(body([closed]), { ...proof, risk: 'R2' })]) {
+    const rows = [request, { ...comment, body: unverified }, later, final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+});
+
+test('blocking prior entries require explicit terminal coverage even without new ledger findings', () => {
+  const earlier = { ...request, body: stampReview(body([prior]), proof) };
+  const disposition = { ...prior, status: 'SUPERSEDED', blocks_automation: false };
+  for (const entries of [[resolved], [resolved, { ...prior, blocks_automation: false }]]) {
+    const rows = [earlier, second, rereview(entries)];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+  const final = rereview([resolved, disposition]);
+  assert.deepEqual(gateEvidence([earlier, second, final], context), { rows: [final], reconciledReviewId: final.id });
+});
+
+test('a reused finding ID cannot share a bare disposition or inherit an earlier closure', () => {
+  const reused = { ...critical, id: blocker.id };
+  for (const entries of [[], [closed]]) {
+    const repeated = { ...second, body: stampReview(body(entries, [reused]), proof) };
+    for (const final of [rereview([]), rereview([closed])]) {
+      const rows = [request, repeated, final];
+      assert.deepEqual(gateEvidence(rows, context), { rows });
+    }
+  }
+});
+
+test('malformed and conflicting earlier evidence cannot be discarded by a later clean review', () => {
+  const final = rereview([resolved, closed]);
+  for (const invalid of [
+    body([], []), body([], [blocker, blocker]), body([], [blocker, { id: 'other' }]),
+    body([{ ...resolved, blocks_automation: true }], [blocker]),
+    body([{ ...resolved, automation_eligible: 'false' }], [blocker]),
+    body([resolved, { ...resolved, status: 'STILL OPEN', automation_eligible: false }], [blocker]),
+    body([], [blocker]).replace(/base64:[^ ]+/, 'base64:AAAA'),
+  ]) {
+    const rows = [{ ...request, body: stampReview(invalid, proof) }, final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+});
+
 test('evaluate-gate and independent review release only a validated same-head R3 closure', t => {
   const { HEADGATECTL_BIN, HEADGATE_RUNTIME, HEADGATE_REQUIRE_GATE_BINARY, PATH } = process.env;
   const bin = [HEADGATECTL_BIN, HEADGATE_RUNTIME && `${HEADGATE_RUNTIME}/tools/headgatectl/target/release/headgatectl`]
