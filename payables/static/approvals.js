@@ -160,8 +160,8 @@
     }
     add('Approval', describe(terms.approval_rule, terms.approver_email));
     add('Principal', brl(terms.principal_centavos));
-    add('Fine', brl(terms.fine_centavos));
-    add('Interest', brl(terms.interest_centavos));
+    add('Fine', terms.fine_centavos === null ? 'Not recorded' : brl(terms.fine_centavos));
+    add('Interest', terms.interest_centavos === null ? 'Not recorded' : brl(terms.interest_centavos));
     add('Total', brl(terms.amount_centavos));
   }
 
@@ -172,9 +172,10 @@
     find('decision-status').textContent = label(payment.status);
     find('attachment-note').hidden = payment.source !== 'upload';
     find('lock-note').hidden = !payment.locked;
+    find('missing-review').hidden = !pending || !!payment.quote_id;
     if (find('decision-actions')) {
       find('decision-actions').hidden = !pending;
-      find('approve-payment').disabled = payment.locked;
+      find('approve-payment').disabled = payment.locked || !payment.quote_id;
       find('reject-payment').reset();
     }
     if (find('cancel-payment')) find('cancel-payment').hidden = !['PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED'].includes(payment.status);

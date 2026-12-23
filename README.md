@@ -211,6 +211,9 @@ psql -X -v ON_ERROR_STOP=1 -d "$DATABASE_URL" -f fixtures/dashboard.sql
 This adds seven synthetic payments, including one unsent reservation for
 R$ 102,10 against R$ 200,00 of funding. Both views show R$ 97,90 available.
 Execution stays disabled. Do not load this example into a working database.
+The sample's pending requests predate quote capture. They can be rejected
+or canceled, but cannot be approved without an original reviewed quote.
+To approve one, cancel it as the requester and submit a fresh review.
 
 Payments views record `ap_dashboard_viewed` locally. For daily balance
 snapshots, schedule `uv run python -m payables snapshot` from this directory

@@ -45,6 +45,7 @@
     <p id="attachment-note" hidden>Extracted details only. The uploaded file was not retained.</p>
     <p class="notice">Execution is paused. No money will be sent.</p>
     <p id="lock-note" hidden>Confirmation is locked for 15 minutes or until an admin resets it.</p>
+    <p id="missing-review" hidden>No original quote is available. The requester must cancel this payment and submit a new review before approval.</p>
     {% if role == 'operator' %}
       <button type="button" class="control" id="cancel-payment">Cancel payment</button>
     {% elif role == 'approver' %}
