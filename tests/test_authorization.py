@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Barrier
@@ -124,6 +124,20 @@ def _pending(client: FlaskClient) -> dict:
     return review
 
 
+def _wait_for_blocked(db: Connection, request: Future, blocker: int) -> int:
+    deadline = monotonic() + 5
+    while True:
+        row = db.execute(
+            """SELECT pid FROM pg_locks
+               WHERE NOT granted AND %s = ANY(pg_blocking_pids(pid))""",
+            (blocker,),
+        ).fetchone()
+        if row:
+            return row[0]
+        assert not request.done() and monotonic() < deadline
+
+
+@pytest.mark.preflight
 def test_distinct_approver_otp_and_concurrent_replay(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -240,6 +254,55 @@ def test_distinct_approver_otp_and_concurrent_replay(
             assert f'"{challenge["code"]}"' not in row
 
 
+@pytest.mark.preflight
+def test_final_approval_excludes_concurrent_rejection(
+    client: FlaskClient, db: Connection
+) -> None:
+    pending = _pending(client)
+    payment = pending["payment_id"]
+    path = f"/payments/{payment}"
+    peer = client.application.test_client()
+    _sign_in(client, "approver")
+    _sign_in(peer, "approver")
+    approve = _challenge(client, pending, "approve")
+    reject = {**CSRF, "reason": "WRONG_PAYEE"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with db.transaction():
+            db.execute("SELECT FROM companies WHERE company_id='clara-demo' FOR UPDATE")
+            first = pool.submit(
+                client.post, f"{path}/confirm", data={**CSRF, **approve}
+            )
+            pid = _wait_for_blocked(db, first, db.info.backend_pid)
+            second = pool.submit(peer.post, f"{path}/reject", data=reject)
+            _wait_for_blocked(db, second, pid)
+        winner = first.result(timeout=5)
+        loser = second.result(timeout=5)
+    assert winner.status_code == 200
+    assert winner.json == {"payment_id": payment, "status": "AUTHORIZED"}
+    assert (loser.status_code, loser.json["error"]) == (409, "NOT_PENDING_APPROVAL")
+
+    client.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(minutes=5)
+    assert _post(client, f"{path}/confirm", **approve) == winner.json
+    stale = client.post(f"{path}/confirm", data={**CSRF, **approve, "code": "invalid"})
+    assert (stale.status_code, stale.json["error"]) == (409, "STALE_OTP")
+    assert db.execute("""
+        SELECT payment_id, status, approved_by_user_id, approved_at_sp,
+               authorized_at_sp, rejection_code FROM payments
+    """).fetchall() == [(payment, "PENDING_APPROVAL", "demo-002", NOW, NOW, None)]
+    assert db.execute("""
+        SELECT payment_id, user_id, challenge_id::text, decided_at_sp
+        FROM authorization_receipts WHERE action='approve'
+    """).fetchall() == [(payment, "demo-002", approve["challenge_id"], NOW)]
+    assert _events(db, "ap_payment_approved") == [
+        {
+            "payment_id": payment,
+            "approver_user_id": "demo-002",
+            "approval_latency_ms": 0,
+        }
+    ]
+    assert _events(db, "ap_payment_rejected") == []
+
+
 def test_only_admin_sets_policy_and_none_authorizes_once(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -278,6 +341,7 @@ def test_only_admin_sets_policy_and_none_authorizes_once(
     assert _events(db, "ap_payment_approved") == []
 
 
+@pytest.mark.preflight
 def test_pending_snapshot_only_changes_on_audited_reassignment(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -419,6 +483,7 @@ def test_fresh_quote_supersedes_code_and_old_policy_cannot_be_confirmed(
     assert _events(db, "ap_payment_submitted") == []
 
 
+@pytest.mark.preflight
 @pytest.mark.parametrize(
     "now, age, error",
     [(NOW, 119, "OTP_EXPIRED"), (NOW.replace(hour=17), 0, "TERMS_CHANGED")],
@@ -436,12 +501,7 @@ def test_approval_rechecks_time_after_waiting_for_requester(
         with db.transaction():
             db.execute("SELECT 1 FROM users WHERE user_id = 'demo-001' FOR UPDATE")
             confirmation = pool.submit(client.post, path, data={**CSRF, **approve})
-            deadline = monotonic() + 5
-            while not db.execute("""
-                SELECT 1 FROM pg_locks
-                WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-            """).fetchone():
-                assert not confirmation.done() and monotonic() < deadline
+            _wait_for_blocked(db, confirmation, db.info.backend_pid)
             now += timedelta(seconds=1)
         response = confirmation.result(timeout=5)
     assert (response.status_code, response.json["error"]) == (409, error)
@@ -527,6 +587,7 @@ def test_scheduled_authorization_rechecks_flags_and_final_amount(
     ).fetchall() == [("demo-001", 10222), ("demo-001", 10222), ("demo-002", 10222)]
 
 
+@pytest.mark.preflight
 def test_requote_denies_changed_charges_even_if_previous_total_matches(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -609,6 +670,7 @@ def test_authorized_payment_is_not_pending_or_a_new_draft(
     assert _post(client, f"{path}/cancel")["status"] == "CANCELED"
 
 
+@pytest.mark.preflight
 def test_pending_rejection_requires_a_reason_without_otp(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -624,7 +686,20 @@ def test_pending_rejection_requires_a_reason_without_otp(
         )
     assert _events(db, "ap_payment_rejected") == []
     assert _post(client, path, reason="WRONG_PAYEE")["status"] == "REJECTED"
+    # A rejected request cannot be decided again or canceled by the requester.
+    rejected = client.post(path, data={**CSRF, "reason": "OTHER"})
+    assert (rejected.status_code, rejected.json["error"]) == (
+        409,
+        "NOT_PENDING_APPROVAL",
+    )
+    approve = client.post(
+        f"/payments/{payment}/code",
+        data={**CSRF, "action": "approve", "quote_id": review["quote_id"]},
+    )
+    assert (approve.status_code, approve.json["error"]) == (409, "NOT_PENDING_APPROVAL")
     _sign_in(client, "operator")
+    canceled = client.post(f"/payments/{payment}/cancel", data=CSRF)
+    assert (canceled.status_code, canceled.json["error"]) == (409, "NOT_CANCELABLE")
     client.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(days=1)
     fresh = _pending(client)
     assert fresh["draft_id"] != review["draft_id"]

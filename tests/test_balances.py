@@ -133,6 +133,7 @@ def test_snapshot_once_per_company_and_local_day(db: Connection) -> None:
     assert snapshot(db, COMPANY, now + timedelta(days=1))
 
 
+@pytest.mark.preflight
 def test_snapshot_includes_entries_through_its_timestamp(db: Connection) -> None:
     now = datetime(2026, 12, 22, 2, 59, tzinfo=UTC)
     tomorrow = now + timedelta(days=1)

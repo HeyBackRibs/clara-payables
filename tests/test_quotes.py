@@ -211,6 +211,7 @@ def test_mock_rolls_settlement_not_printed_due_date(
     _assert_review_only(db)
 
 
+@pytest.mark.preflight
 def test_rollover_reprices_after_cutoff_and_never_rounds_large_amounts(
     client: FlaskClient, db: Connection, saved: dict
 ) -> None:
@@ -277,6 +278,7 @@ def test_client_cannot_override_registry_terms_or_decision_clock(
     _assert_review_only(db)
 
 
+@pytest.mark.preflight
 def test_schedule_requires_both_flags_and_a_future_local_date(
     client: FlaskClient, db: Connection, saved: dict
 ) -> None:
@@ -412,6 +414,7 @@ def test_registry_failures_record_each_call_but_only_one_external_settlement(
     _assert_review_only(db)
 
 
+@pytest.mark.preflight
 def test_concurrent_reviews_record_external_payment_once(
     client: FlaskClient, db: Connection, saved: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -497,6 +500,7 @@ def test_only_owner_can_review_and_link_legacy_payment_draft(
     _assert_review_only(db)
 
 
+@pytest.mark.preflight
 def test_manual_bill_requires_explicit_charges_when_overdue(
     client: FlaskClient, db: Connection
 ) -> None:

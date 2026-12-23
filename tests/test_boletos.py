@@ -6,6 +6,8 @@ import pytest
 
 from payables.boletos import MAX_BYTES, canonical, encoded_terms, extract
 
+pytestmark = pytest.mark.preflight
+
 DIGITS = "00190000330000000000000000000000116700000001999"
 FORMATTED = f"{DIGITS[:5]}.{DIGITS[5:10]} {DIGITS[10:40]}-{DIGITS[40:]}"
 CODE = FORMATTED.encode()

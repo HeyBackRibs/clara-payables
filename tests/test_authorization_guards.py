@@ -125,6 +125,7 @@ def _still_pending(db: Connection, payment_id: str, *, issued: bool = False) -> 
     ).fetchone()
 
 
+@pytest.mark.preflight
 @pytest.mark.parametrize("issued", [False, True])
 def test_hold_blocks_cancel_reject_and_approval(
     review, db: Connection, issued: bool
@@ -224,6 +225,7 @@ def test_same_amount_and_due_date_cannot_substitute_a_different_boleto(
     ).fetchone()
 
 
+@pytest.mark.preflight
 def test_legacy_pending_payment_requires_review_quote(
     client: FlaskClient, db: Connection
 ) -> None:
@@ -256,6 +258,7 @@ def test_legacy_pending_payment_requires_review_quote(
     """).fetchone()
 
 
+@pytest.mark.preflight
 def test_foreign_session_cannot_use_matching_demo_identities(
     review, db: Connection
 ) -> None:
@@ -287,6 +290,59 @@ def test_foreign_session_cannot_use_matching_demo_identities(
     """).fetchone() == ("one_approver", DEMO_USERS["approver"][0])
     assert not db.execute("SELECT 1 FROM approval_policy_audit_logs").fetchone()
     _still_pending(db, payment["payment_id"])
+
+
+@pytest.mark.preflight
+def test_confirm_timeout_consumes_code_and_fresh_retry_submits_once(
+    review, db: Connection
+) -> None:
+    client, path, _ = review
+    payment_id = path.rsplit("/", 1)[1]
+    old = _issue(review)
+    db.execute(
+        "INSERT INTO mock_quote_failures VALUES ('clara-demo', 'bill-1', 'REGISTRY_TIMEOUT')"
+    )
+    db.commit()
+    _at(client, 1)
+    _reject(_confirm(review, old), 409, "REGISTRY_TIMEOUT")
+    _still_draft(db)
+    assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
+    assert db.execute(
+        """SELECT action FROM boundary_audit_logs
+           WHERE payment_id = %s AND NOT accepted AND rejection_code = 'REGISTRY_TIMEOUT'
+           ORDER BY action""",
+        (payment_id,),
+    ).fetchall() == [("quote",), ("submit_confirm",)]
+    assert db.execute(
+        """SELECT rejection_code, quote_centavos FROM registry_quotes
+           WHERE payment_id = %s AND quoted_at_sp = %s""",
+        (payment_id, START + timedelta(seconds=1)),
+    ).fetchall() == [("REGISTRY_TIMEOUT", None)]
+
+    db.execute("DELETE FROM mock_quote_failures WHERE bill_id = 'bill-1'")
+    db.commit()
+    _at(client, 2)
+    _reject(_confirm(review, old), 409, "STALE_OTP")
+    fresh = _issue(review)
+    expected = {"payment_id": payment_id, "status": "PENDING_APPROVAL"}
+    assert _confirm(review, fresh).json == expected
+    _at(client, 3)
+    assert _confirm(review, fresh).json == expected
+    _still_pending(db, payment_id)
+    assert db.execute("""
+        SELECT payment_id, amount_centavos, submitted_at_sp FROM payments
+    """).fetchall() == [(payment_id, 10001, START + timedelta(seconds=2))]
+    assert db.execute("""
+        SELECT payment_id, action, challenge_id::text FROM authorization_receipts
+    """).fetchall() == [(payment_id, "submit", fresh["challenge_id"])]
+    assert db.execute("""
+        SELECT quote_centavos FROM registry_quotes ORDER BY quoted_at_sp
+    """).fetchall() == [(10001,), (None,), (10001,)]
+    assert db.execute("""
+        SELECT event_name, count(*) FROM outbox_events
+        WHERE event_name IN ('ap_payment_submitted', 'ap_registry_quote_fetched')
+        GROUP BY event_name ORDER BY event_name
+    """).fetchall() == [("ap_payment_submitted", 1), ("ap_registry_quote_fetched", 2)]
 
 
 def test_code_expires_at_120_seconds(review, db: Connection) -> None:

@@ -6,6 +6,8 @@ from psycopg import Connection
 from payables.calendar import SP, resolve
 from payables.seed import seed
 
+pytestmark = pytest.mark.preflight
+
 
 def test_local_decision_date_and_inclusive_cutoff(db: Connection) -> None:
     seed(db)
