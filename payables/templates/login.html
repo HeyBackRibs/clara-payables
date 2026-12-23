@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% if error %}Sign-in error{% else %}Sign in{% endif %}{% endblock %} · Clara Conta</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <p class="brand"><strong>Clara</strong> Conta</p>
+    <svg class="motif" viewBox="0 0 480 420" fill="none" aria-hidden="true">
+      {% for i in range(24) %}
+      <path d="M345 98 A152 152 0 1 0 345 322" transform="translate({{ i * 4 - 46 }} 0) rotate({{ i - 12 }} 240 210)"/>
+      {% endfor %}
+    </svg>
+    <p class="notice">Local demo only. No real payments.</p>
+  </header>
+  <main>
+    {% block content %}
+    <h1>Sign in</h1>
+    <p>Access your accounts payable workspace.</p>
+    <form method="post" action="/login"{% if error %} aria-describedby="error"{% endif %}>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if error %}<p id="error" role="alert">{{ error }}</p>{% endif %}
+      <label>Role
+        <select name="role" required>
+          <option value="">Select a role</option>
+          {% for option in demo_users %}
+          <option value="{{ option }}"{% if role == option %} selected{% endif %}>{{ option|capitalize }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Email
+        <input type="email" name="email" autocomplete="username" value="{{ email }}" required>
+      </label>
+      <label>Password
+        <input type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit">Sign in</button>
+    </form>
+    <aside>
+      <h2>Local demo credentials</h2>
+      <dl>
+        {% for option, (_, demo_email) in demo_users.items() %}
+        <dt>{{ option|capitalize }}</dt><dd id="demo-email-{{ option }}">{{ demo_email }}</dd>
+        {% endfor %}
+        <dt>Shared password</dt><dd><code id="demo-password">{{ demo_password }}</code></dd>
+      </dl>
+    </aside>
+    <script>
+      document.querySelector('select[name="role"]').addEventListener('change', ({ target }) => {
+        const fields = target.form.elements;
+        const role = target.value;
+        fields.email.value = role ? document.getElementById(`demo-email-${role}`).textContent : '';
+        fields.password.value = role ? document.getElementById('demo-password').textContent : '';
+      });
+    </script>
+    {% endblock %}
+  </main>
+</body>
+</html>

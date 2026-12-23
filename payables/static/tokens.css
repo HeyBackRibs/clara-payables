@@ -1,0 +1,21 @@
+:root {
+  --color-paper: oklch(100% 0 0);
+  --color-ink: oklch(23% 0.071 263);
+  --color-muted: oklch(44% 0.037 260);
+  --color-rule: oklch(89% 0.016 260);
+  --color-border: oklch(63% 0.038 260);
+  --color-accent: oklch(49% 0.225 263);
+  --color-hover: oklch(42% 0.19 263);
+  --color-line: oklch(71% 0.154 258);
+  --color-light: oklch(88% 0.045 260);
+  --color-error: oklch(45% 0.17 24);
+  --font-display: 'Helvetica Neue', Arial, sans-serif;
+  --font-body: system-ui, sans-serif;
+  --font-code: ui-monospace, monospace;
+  --space-xs: 0.25rem;
+  --space-sm: 0.5rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --space-xl: 2rem;
+  --radius-control: 0.5rem;
+}

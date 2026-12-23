@@ -1,0 +1,3 @@
+type,payment_code,rejection_code
+utility_bill,836000000000000000000000000000000000000000000001,UNSUPPORTED_UTILITY_BILL
+pix,supplier@clara.test,PIX_RAIL_DISABLED

@@ -1,0 +1,66 @@
+import os
+from ipaddress import ip_address
+from pathlib import Path
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+
+class LegacyWorkspaceError(Exception):
+    """Recorded migrations predate the public-only workspace."""
+
+
+def connect(dsn: str | None = None) -> psycopg.Connection:
+    if dsn is None:
+        dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise ValueError("DATABASE_URL is required")
+    params = conninfo_to_dict(dsn)
+    if not params.get("dbname"):
+        raise ValueError("DATABASE_URL must name a database")
+
+    # libpq can redirect even a socket DSN via a service or hostaddr override.
+    if "service" in params or os.getenv("PGSERVICE") or os.getenv("PGHOSTADDR"):
+        raise ValueError("Use a direct local PostgreSQL connection")
+    host = params.get("host") or os.getenv("PGHOST", "")
+    if "," in host or "," in params.get("hostaddr", ""):
+        raise ValueError("Use one local PostgreSQL host")
+    if host == "localhost":
+        params["host"] = "127.0.0.1"
+    elif host and not host.startswith("/") and not ip_address(host).is_loopback:
+        raise ValueError("Only local PostgreSQL connections are allowed")
+    if params.get("hostaddr") and not ip_address(params["hostaddr"]).is_loopback:
+        raise ValueError("Only local PostgreSQL connections are allowed")
+
+    params["options"] = (
+        "-c search_path=public -c timezone=America/Sao_Paulo "
+        "-c default_transaction_isolation=read\\ committed"
+    )
+    return psycopg.connect(**params)
+
+
+def migrate(conn: psycopg.Connection) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('payables.migrations'))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS public.schema_migrations (version text PRIMARY KEY)"
+    )
+    applied = {
+        row[0] for row in conn.execute("SELECT version FROM public.schema_migrations")
+    }
+    if "002_payments.sql" in applied and conn.execute(
+        "SELECT to_regclass('public.companies') IS NULL"
+        " OR to_regclass('public.payments') IS NULL"
+        " OR to_regprocedure('public.reject_mutation()') IS NULL"
+    ).fetchone() == (True,):
+        raise LegacyWorkspaceError(
+            "Recorded workspace migrations are missing objects in public. "
+            "Stop the service, back up the database and see README.md before "
+            "running scripts/recover-legacy-workspace.sql as the original role."
+        )
+    directory = Path(__file__).resolve().parents[1] / "sql"
+    for path in sorted(directory.glob("*.sql")):
+        if path.name not in applied:
+            conn.execute(path.read_text(encoding="utf-8"))
+            conn.execute(
+                "INSERT INTO public.schema_migrations VALUES (%s)", (path.name,)
+            )
