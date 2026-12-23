@@ -5,7 +5,7 @@ from pathlib import Path
 import psycopg
 
 from .app import create_app
-from .db import connect, migrate
+from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
 from .seed import seed
 
@@ -25,6 +25,8 @@ def main() -> None:
                 seed(conn)
             elif args.command == "import-history":
                 counts = import_history(conn, args.directory)
+    except LegacyWorkspaceError as exc:
+        parser.error(str(exc))
     except psycopg.Error:
         parser.error(
             "Database operation failed. Check the local DATABASE_URL and schema."

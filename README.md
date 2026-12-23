@@ -28,6 +28,24 @@ fields before submitting the form to sign in.
 | approver | `approver@clara.test` |
 | admin | `admin@clara.test` |
 
+## Recover an older workspace
+
+If `init` reports missing objects in `public`, stop the service and back up the
+database first. Use this repair only if `public.schema_migrations` records
+exactly migrations 001–003 and the workspace tables are in the schema named
+after the original PostgreSQL role. Connect as that role to the same local
+database using `DATABASE_URL`, then run:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d "$DATABASE_URL" -f scripts/recover-legacy-workspace.sql &&
+    uv run python -m payables init
+```
+
+The script moves the workspace tables and `reject_mutation()` to `public` in
+one transaction, leaving `history` and migration records untouched. If an
+object is missing or conflicts, the move rolls back. Stop there and inspect
+the schemas before retrying; do not clear the migration records.
+
 ## Import history (optional)
 
 After `init`, run `uv run python -m payables import-history DIRECTORY` with

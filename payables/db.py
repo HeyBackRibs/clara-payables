@@ -6,6 +6,10 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 
+class LegacyWorkspaceError(Exception):
+    """Recorded migrations predate the public-only workspace."""
+
+
 def connect(dsn: str | None = None) -> psycopg.Connection:
     if dsn is None:
         dsn = os.environ.get("DATABASE_URL")
