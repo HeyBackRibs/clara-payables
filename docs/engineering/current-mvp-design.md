@@ -61,7 +61,9 @@ Count one current member per authorized `(company_id, batch_id, bill_id)` follow
 
 ## Contract 2 — Transaction boundaries and concurrency guarantees
 
-Use `READ COMMITTED`. All writers, including recovery, lock `FOR UPDATE` in this order: `companies(company_id)` → `bills(company_id, bill_id)` → `payment_batches` by batch ID → `payments` by payment ID. Sort IDs within each set. Re-read eligibility and totals after locking. The company lock serializes reservations, limit checks and ledger changes even for distinct bills. Never hold row locks over HTTP. Fetch quotes first, then compare the locked inputs and decision time to the quoted snapshot; discard stale results. Commit each mutation, audit, log and corresponding outbox records together. Commit denials as evidence without committing forbidden effects.
+Use `READ COMMITTED`. For decisions that read flags, including batch release and recovery, start with [`lock_flags`](../../payables/db.py): lock the `global_flags` singleton `FOR SHARE` before `companies(company_id)` `FOR UPDATE`. Writers changing both flags must also update the global row first. A global stop needs only the singleton.
+
+After the company lock, take `FOR UPDATE` locks in this order: `bills` by bill ID → `payment_batches` by batch ID → `payments` by payment ID. Scope each set to the company and sort IDs within it. Re-read eligibility and totals after locking. The company lock serializes reservations, limit checks and ledger changes even for distinct bills. Never hold row locks over HTTP. Fetch quotes first, then compare the locked inputs and decision time to the quoted snapshot; discard stale results. Commit each mutation, audit, log and corresponding outbox records together. Commit denials as evidence without committing forbidden effects.
 
 | Database constraint | Guarantee |
 | --- | --- |
