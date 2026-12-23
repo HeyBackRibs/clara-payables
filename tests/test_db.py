@@ -103,29 +103,73 @@ def test_init_and_login_ignore_user_schema(_cluster: psycopg.Connection) -> None
         _cluster.execute("DROP DATABASE payables_shadow WITH (FORCE)")
 
 
-def test_upgrade_legacy_draft_allows_recapture(db: psycopg.Connection) -> None:
+@pytest.mark.parametrize(
+    ("old_id", "linked"),
+    [
+        (None, False),
+        ("legacy/8", False),
+        (".", False),
+        ("..", False),
+        pytest.param("existing-id", False, id="duplicate-legacy"),
+        pytest.param("existing-id", True, id="linked-collision"),
+    ],
+)
+def test_upgrade_legacy_draft_allows_recapture(
+    db: psycopg.Connection, database_url: str, old_id: str | None, linked: bool
+) -> None:
     seed(db)
     company, user = "clara-demo", "demo-001"
-    db.execute("""
+    db.execute(
+        """
         INSERT INTO payments (company_id, payment_id, bill_id, draft_id, requester_user_id,
                               idempotency_key, payload_hash, amount_centavos,
                               rail, entry_channel, status)
-        VALUES ('clara-demo', 'legacy', 'bill-1', NULL, 'demo-001',
+        VALUES ('clara-demo', 'legacy', 'bill-1', %s, 'demo-001',
                 'legacy-key', 'legacy-hash', 10001, 'boleto', 'web', 'DRAFT'),
                ('clara-demo', 'usable', 'bill-2', 'existing-id', 'demo-001',
                 'usable-key', 'usable-hash', 9790, 'boleto', 'web', 'DRAFT'),
-               ('clara-demo', 'closed', 'bill-1', NULL, 'demo-001',
+               ('clara-demo', 'closed', 'bill-1', %s, 'demo-001',
                 'closed-key', 'closed-hash', 10001, 'boleto', 'web', 'CANCELED')
-    """)
-    migration = Path(__file__).resolve().parents[1] / "sql" / "010_legacy_draft_ids.sql"
-    db.execute(migration.read_text(encoding="utf-8"))
-    (legacy_id,) = db.execute(
-        "SELECT draft_id FROM payments WHERE payment_id = 'legacy'"
-    ).fetchone()
+        """,
+        (old_id, old_id),
+    )
+    if linked:
+        db.execute("""
+            INSERT INTO payment_drafts (company_id, draft_id, requester_user_id,
+                                        payment_id, source, canonical_payment_code)
+            SELECT company_id, 'existing-id', 'demo-001', 'usable', source, canonical_payment_code
+            FROM bills WHERE bill_id = 'bill-2'
+        """)
+    sql = Path(__file__).resolve().parents[1] / "sql"
+    for name in ("010_legacy_draft_ids.sql", "011_legacy_draft_routes.sql"):
+        db.execute((sql / name).read_text(encoding="utf-8"))
+    ids = dict(db.execute("SELECT payment_id, draft_id FROM payments").fetchall())
+    db.commit()
+    legacy_id = ids["legacy"]
     assert UUID(legacy_id).version == 4
-    opened = drafts.load(db, company, user, legacy_id)
+    if old_id == "existing-id" and not linked:
+        assert UUID(ids["usable"]).version == 4
+        assert ids["usable"] != legacy_id
+    else:
+        assert ids["usable"] == "existing-id"
+
+    client = create_app(database_url).test_client()
+    with client.session_transaction() as session:
+        session.update(
+            company_id=company,
+            user_id=user,
+            email="operator@clara.test",
+            role="operator",
+            csrf_token="upgrade-token",
+        )
+    path = f"/drafts/{legacy_id}"
+    response = client.get(path)
+    assert response.status_code == 200
+    opened = response.json
     assert opened["payment_id"] == "legacy"
-    drafts.cancel(db, company, user, legacy_id, saved=True)
+    canceled = client.post(f"{path}/cancel", data={"csrf_token": "upgrade-token"})
+    assert canceled.status_code == 200
+    assert client.get(f"/drafts/{ids['usable']}").json["payment_id"] == "usable"
 
     replacement = drafts.start(db, company, user)
     code = opened["payment_code"]
@@ -135,8 +179,8 @@ def test_upgrade_legacy_draft_allows_recapture(db: psycopg.Connection) -> None:
     rows = db.execute("SELECT payment_id, draft_id, status FROM payments").fetchall()
     assert set(rows) == {
         ("legacy", legacy_id, "CANCELED"),
-        ("usable", "existing-id", "DRAFT"),
-        ("closed", None, "CANCELED"),
+        ("usable", ids["usable"], "DRAFT"),
+        ("closed", old_id, "CANCELED"),
         (saved["payment_id"], replacement, "DRAFT"),
     }
 
