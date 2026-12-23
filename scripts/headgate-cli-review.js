@@ -309,14 +309,9 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
 async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spawnAsync }) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-claude-'));
   try {
-    const args = [
-      '-p', '--output-format', 'json', '--no-session-persistence', '--safe-mode', '--restricted',
-      '--strict-mcp-config', '--tools', '', '--model', model, '--effort', normalizeEffort(effort),
-    ];
-    const res = await spawn('claude', args, {
-      cwd, input: prompt, timeout: timeoutMs,
-      // Only Claude uses the account's subscription. os.homedir() would return the runner's HOME.
-      env: { ...buildSubprocessEnv(env), HOME: os.userInfo().homedir },
+    const session = path.join(__dirname, 'mac-runner', 'claude-session.sh');
+    const res = await spawn('/bin/bash', [session, 'review', model, normalizeEffort(effort)], {
+      cwd, input: prompt, timeout: timeoutMs, env: buildSubprocessEnv(env),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     if (res.error) throw res.error;

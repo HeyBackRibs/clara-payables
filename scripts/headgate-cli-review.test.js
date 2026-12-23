@@ -9,6 +9,7 @@ const { spawnSync } = require('node:child_process');
 
 const cli = require('./headgate-cli-review.js');
 const repository = 'example/payables';
+const claudeSession = path.join(__dirname, 'mac-runner', 'claude-session.sh');
 
 const runnerEnv = {
   HOME: '/private/tmp/headgate-runner', CLAUDE_CONFIG_DIR: '/private/tmp/other-claude', CODEX_HOME: 'other',
@@ -17,17 +18,18 @@ const runnerEnv = {
 };
 
 function assertReviewerEnv(env, cmd) {
-  assert.equal(env.HOME, cmd === 'claude' ? os.userInfo().homedir : runnerEnv.HOME);
+  assert.equal(env.HOME, runnerEnv.HOME);
   for (const key of Object.keys(runnerEnv)) {
     if (key !== 'HOME') assert.ok(!Object.hasOwn(env, key), `${cmd} inherited ${key}`);
   }
 }
 
-function assertClaudeSafeguards(args) {
-  assert.equal(args[args.indexOf('--tools') + 1], '');
-  for (const flag of ['-p', '--restricted', '--safe-mode', '--strict-mcp-config', '--no-session-persistence']) {
-    assert.ok(args.includes(flag));
-  }
+function assertClaudeSession(args, opts, model, effort) {
+  assert.deepEqual(args, [claudeSession, 'review', model, effort]);
+  assert.deepEqual(opts.env, { HOME: runnerEnv.HOME, CI: '1', NO_COLOR: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+  assert.notEqual(opts.cwd, process.cwd());
+  assert.equal(fs.statSync(opts.cwd).mode & 0o077, 0);
+  assert.deepEqual(fs.readdirSync(opts.cwd), []);
 }
 
 function claudeResult(result, model = 'claude-sonnet-5-6', overrides = {}) {
@@ -256,15 +258,9 @@ test('Claude Code runs Sonnet 5.6 with low effort for trivial and medium for fas
       logWarning: () => {},
       submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
       spawn: (cmd, args, opts) => {
-        assert.equal(cmd, 'claude');
-        assertReviewerEnv(opts.env, cmd);
-        assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-6');
-        assert.equal(args[args.indexOf('--effort') + 1], effort);
-        assertClaudeSafeguards(args);
-        assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+        assert.equal(cmd, '/bin/bash');
+        assertClaudeSession(args, opts, 'claude-sonnet-5-6', effort);
         dir = opts.cwd;
-        assert.notEqual(dir, process.cwd());
-        assert.deepEqual(fs.readdirSync(dir), []);
         assert.ok(opts.input.includes(`PROMPT ${repository}#24\ndiff --git a/README.md b/README.md`));
         assert.ok(!args.includes(opts.input));
         return claudeResult(makeApproveMd());
@@ -308,12 +304,12 @@ test('Claude Code rejects a successful verdict from a different model without fa
     expected, ...makeCleanReconFixtures(expected), complexity: 'trivial', context: 'diff',
     env: { RISK_TIER: 'R0' }, helpers: makeStubHelpers(),
     log: () => {}, logWarning: () => {}, submitReview: () => {},
-    spawn: (cmd) => {
-      seen.push(cmd);
+    spawn: (cmd, args) => {
+      seen.push([cmd, ...args]);
       return claudeResult(makeApproveMd(), 'claude-opus-5-6');
     },
   });
-  assert.deepEqual(seen, ['claude']);
+  assert.deepEqual(seen, [['/bin/bash', claudeSession, 'review', 'claude-sonnet-5-6', 'low']]);
   assert.equal(res.degraded, true);
   assert.equal(res.event, 'REQUEST_CHANGES');
 });
@@ -367,7 +363,7 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
     logWarning: () => {},
     submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
     spawn: async (cmd, args, opts) => {
-      seenInvocations.push({ cmd, args, env: opts.env });
+      seenInvocations.push({ cmd, env: opts.env });
       if (cmd === 'codex') {
         assertFastCodex(args, 'ultra');
         const outFile = args[args.indexOf('-o') + 1];
@@ -378,9 +374,8 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
         );
         return { status: 0, stdout: '', stderr: '' };
       }
-      if (cmd === 'claude') {
-        assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-6');
-        assert.equal(args[args.indexOf('--effort') + 1], 'xhigh');
+      if (cmd === '/bin/bash') {
+        assertClaudeSession(args, opts, 'claude-opus-5-6', 'xhigh');
         return claudeResult(
           '## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: src/parser.cpp\n- Line: 88\n- Severity: high\n- Category: security\n- Evidence: unchecked length\n- Consequence: overflow\n- Fix: bounds check\n',
           'claude-opus-5-6',
@@ -394,12 +389,9 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
   assert.equal(res.event, 'REQUEST_CHANGES');
   assert.deepEqual(
     seenInvocations.map((x) => x.cmd).sort(),
-    ['claude', 'codex'],
+    ['/bin/bash', 'codex'],
   );
-  for (const { cmd, args, env } of seenInvocations) {
-    assertReviewerEnv(env, cmd);
-    if (cmd === 'claude') assertClaudeSafeguards(args);
-  }
+  for (const { cmd, env } of seenInvocations) assertReviewerEnv(env, cmd);
   assert.equal(submitted.length, 1);
 
   const body = submitted[0].payload.body;
@@ -432,7 +424,7 @@ test('complex fails closed if Codex fails even when Claude Code succeeds', async
     submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
     spawn: async (cmd) => {
       if (cmd === 'codex') return { status: 1, stdout: '', stderr: 'usage limit reached' };
-      if (cmd === 'claude') return claudeResult(makeApproveMd(), 'claude-opus-5-6');
+      if (cmd === '/bin/bash') return claudeResult(makeApproveMd(), 'claude-opus-5-6');
       throw new Error(`unexpected cmd ${cmd}`);
     },
   });
@@ -466,7 +458,7 @@ test('complex fails closed on a Claude Code error envelope even when Codex succe
         fs.writeFileSync(args[args.indexOf('-o') + 1], '## Verdict: APPROVE\n\n## Findings\n\nNo findings.\n', 'utf8');
         return { status: 0, stdout: '', stderr: '' };
       }
-      if (cmd === 'claude') {
+      if (cmd === '/bin/bash') {
         return claudeResult(makeApproveMd(), 'claude-opus-5-6', { is_error: true });
       }
       throw new Error(`unexpected cmd ${cmd}`);
@@ -609,7 +601,7 @@ test('integrates cleanly with real HeadGate run-fast-review.js for complex dual-
         );
         return { status: 0, stdout: '', stderr: '' };
       }
-      if (cmd === 'claude') {
+      if (cmd === '/bin/bash') {
         return claudeResult(
           '## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: src/parser.cpp\n- Line: 42\n- Severity: high\n- Category: security\n- Evidence: missing bounds check\n- Consequence: buffer overflow\n- Fix: validate length before copy\n',
           'claude-opus-5-6',
@@ -754,7 +746,8 @@ async function runComplexReview({ expected, priorContext, findingRegistry, codex
         fs.writeFileSync(args[args.indexOf('-o') + 1], codexResp, 'utf8');
         return { status: 0, stdout: '', stderr: '' };
       }
-      assert.equal(cmd, 'claude');
+      assert.equal(cmd, '/bin/bash');
+      assert.deepEqual(args, [claudeSession, 'review', 'claude-opus-5-6', 'xhigh']);
       return claudeResult(claudeResp, 'claude-opus-5-6');
     },
   });
@@ -852,7 +845,7 @@ test('convergence discards a successful reviewer when its required peer returns 
       return claudeResult(makeApproveMd(), 'claude-opus-5-6', { subtype: 'error_max_turns' });
     },
   });
-  assert.deepEqual(seen.sort(), ['claude', 'codex']);
+  assert.deepEqual(seen.sort(), ['/bin/bash', 'codex']);
   assert.equal(res.status, 'INCONCLUSIVE');
   assert.equal(res.failures.length, 1);
   assert.match(res.failures[0], /Claude Code/);

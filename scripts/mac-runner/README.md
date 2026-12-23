@@ -12,7 +12,9 @@ bash scripts/mac-runner/install-host.sh
 gh api repos/HeyBackRibs/clara-payables/actions/runners --jq '.runners[] | {name,status,busy}'
 ```
 
-Only Claude Code’s login check and review process use the signed-in macOS account’s home, with no `CLAUDE_CONFIG_DIR` override. No Claude credentials are copied. If the check fails, verify `claude auth status` from your normal Mac terminal and use your Claude.ai subscription, not Console billing. Reviews run from a temporary directory with tools, customizations, MCP servers and session persistence disabled. The runner, Codex, Antigravity and GitHub commands retain the private runner home.
+Stay signed in to the macOS desktop as the runner user. The native runner keeps its separate audit session. Only Claude Code login checks and reviews run through a short-lived LaunchAgent in that user’s GUI session, using the user’s real `HOME` without a `CLAUDE_CONFIG_DIR` override. Everything else uses the runner’s private `HOME`.
+
+No Claude credentials are copied. If the check fails, verify `claude auth status` from your normal Mac terminal and use your Claude.ai subscription, not Console billing. Reviews run from a temporary directory with tools, customizations, MCP servers and session persistence disabled. The helper removes the LaunchAgent and its temporary files after each invocation.
 
 The launcher clears inherited environment variables. The Codex auth link and Antigravity login are private to the local machine. Never commit or upload them. Keep the Mac logged in, awake and online. From `~/.local/share/clara-payables-runner/runner`, run `./svc.sh status`, `./svc.sh stop` or `./svc.sh start`. Stop only when idle. To retire it, uninstall the stopped service and remove only `clara-payables-mac` in Clara’s Actions settings.
 

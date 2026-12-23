@@ -7,6 +7,7 @@ fail() { echo "$*" >&2; exit 1; }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] || fail 'Run as the signed-in user on Apple Silicon macOS.'
 
 user=$(id -un)
+session="$(cd "$(dirname "$0")" && pwd)/claude-session.sh"
 run_cli() {
   /usr/bin/env -i HOME="$runner_home" PATH="$runner_path" USER="$user" LOGNAME="$user" LANG=en_US.UTF-8 \
     AGY_CLI_DISABLE_AUTO_UPDATE=true "$@" </dev/null
@@ -15,13 +16,10 @@ check_codex() {
   run_cli codex login status 2>&1 | grep -F 'Logged in using ChatGPT' >/dev/null || fail 'Codex requires a ChatGPT subscription login.'
 }
 check_claude() {
-  local claude_home
-  claude_home=$(run_cli node -p 'require("node:os").userInfo().homedir')
-  [[ ! -L "$claude_home/.claude" && ! -L "$claude_home/.claude.json" ]] || fail 'Refusing symlinked Claude Code configuration.'
-  run_cli HOME="$claude_home" claude --safe-mode --strict-mcp-config auth status --json 2>/dev/null | /usr/bin/jq -e '
+  run_cli /bin/bash "$session" auth | /usr/bin/jq -e '
     .loggedIn == true and .authMethod == "claude.ai" and .apiProvider == "firstParty"
     and (.apiKeySource == null or .apiKeySource == "none")
-  ' >/dev/null 2>&1 || fail 'Claude Code requires a Claude.ai subscription. Run claude auth login as the signed-in macOS user with the default home and configuration.'
+  ' >/dev/null 2>&1 || fail 'Claude Code requires an active macOS GUI session and Claude.ai subscription login.'
 }
 if [[ $# == 2 && $1 == --check ]]; then
   runner_home="$HOME"
