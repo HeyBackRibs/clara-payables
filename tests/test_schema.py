@@ -245,7 +245,7 @@ RECONCILE = (
 
 @pytest.mark.preflight
 def test_partial_batch_resolves_only_the_matching_hold_and_claim(
-    db: Connection,
+    db: Connection, premature_resolutions: str
 ) -> None:
     db.execute("""
         UPDATE payment_batches SET item_count = 2, total_centavos = 375, status = 'PROCESSING'
@@ -312,6 +312,18 @@ def test_partial_batch_resolves_only_the_matching_hold_and_claim(
         "p-bill",
     )
     rejects(db, errors.CheckViolation, fail)
+    # Prove the test-side invariant detects an early posting, not just a duplicate.
+    for movement, available in (("RELEASE", 725), ("DEBIT", 625)):
+        with db.transaction(force_rollback=True):
+            db.execute(
+                """INSERT INTO ledger_entries VALUES
+                   ('early', 'a', 'p-bill', %s, 100, %s, '2026-06-01 07:06-03')""",
+                (movement, available),
+            )
+            assert db.execute(premature_resolutions).fetchall() == [
+                ("a", "p-bill", "DISPATCH_SENT_UNKNOWN", movement, 100)
+            ]
+    assert db.execute(premature_resolutions).fetchall() == []
     assert balance(db, "a") == {
         "posted_balance_centavos": 725,
         "active_holds_centavos": 100,

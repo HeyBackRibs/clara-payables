@@ -77,6 +77,17 @@ def database_url(
 
 
 @pytest.fixture
-def db(database_url: str) -> Iterator[psycopg.Connection]:
+def premature_resolutions() -> str:
+    return """
+        SELECT company_id, payment_id, p.dispatch_state, l.entry_type, l.amount_centavos
+        FROM payments p JOIN ledger_entries l USING (company_id, payment_id)
+        WHERE p.dispatch_state IN ('RESERVED_UNSENT', 'DISPATCHING', 'DISPATCH_SENT_UNKNOWN')
+          AND l.entry_type IN ('DEBIT', 'RELEASE')
+    """
+
+
+@pytest.fixture
+def db(database_url: str, premature_resolutions: str) -> Iterator[psycopg.Connection]:
     with connect(database_url) as conn:
         yield conn
+        assert conn.execute(premature_resolutions).fetchall() == []

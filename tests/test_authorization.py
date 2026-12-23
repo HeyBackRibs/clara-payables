@@ -685,8 +685,21 @@ def test_pending_rejection_requires_a_reason_without_otp(
             "INVALID_REJECTION_REASON",
         )
     assert _events(db, "ap_payment_rejected") == []
+    peer = client.application.test_client()
+    _sign_in(peer, "approver")
+    challenge = _challenge(peer, review, "approve")
     assert _post(client, path, reason="WRONG_PAYEE")["status"] == "REJECTED"
     # A rejected request cannot be decided again or canceled by the requester.
+    confirm = peer.post(f"/payments/{payment}/confirm", data={**CSRF, **challenge})
+    assert (confirm.status_code, confirm.json["error"]) == (409, "NOT_PENDING_APPROVAL")
+    assert not db.execute(
+        "SELECT 1 FROM authorization_receipts WHERE action='approve'"
+    ).fetchone()
+    assert not db.execute(
+        """SELECT 1 FROM payment_otp WHERE company_id='clara-demo'
+           AND payment_id=%s AND challenge_id IS NOT NULL""",
+        (payment,),
+    ).fetchone()
     rejected = client.post(path, data={**CSRF, "reason": "OTHER"})
     assert (rejected.status_code, rejected.json["error"]) == (
         409,
