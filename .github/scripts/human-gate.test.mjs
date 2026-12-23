@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { commitIdentities, contributors, decideGate } from './human-gate.mjs';
 
-const head = 'abc';
+const head = 'a'.repeat(40);
 const at = second => `2026-01-01T00:00:0${second}Z`;
 const gate = {
   user: { login: 'headgate-code-reviewer[bot]', type: 'Bot' },
@@ -115,8 +115,22 @@ test('R3 fails closed when commit identities or branch history are incomplete', 
     [force, push, { ...creation, before: 'old' }],
   ]) assert.equal(contributors(commits, rows, head), null);
   for (const missing of [null, undefined]) {
-    assert.equal(decide([gate, approval], { contributors: missing }).state, 'failure');
+    assert.deepEqual(decide([gate, approval], { contributors: missing }),
+      { state: 'failure', description: 'Cannot verify R3 contributor identities' });
   }
+});
+
+test('R3 asks non-owners for approval when there is no independent candidate to verify', () => {
+  const review = { ...gate, state: 'COMMENTED' };
+  const waiting = { state: 'failure', description: 'R3 requires independent approval after HeadGate on the current head' };
+  for (const reviews of [
+    [], [comment], [{ ...approval, commit_id: 'old' }], [{ ...approval, submitted_at: at(1) }],
+    [{ ...approval, user: { type: 'User', login: 'author' } }],
+    [{ ...approval, performed_via_github_app: { id: 42 } }], [{ ...approval, body: 'HeadGate approved this PR.' }],
+    [approval, { ...request, state: 'DISMISSED' }],
+  ]) assert.deepEqual(decide([review, ...reviews], { contributors: null }), waiting);
+  assert.deepEqual(decide([review, request], { contributors: null }),
+    { state: 'failure', description: 'Reviewer requested changes' });
 });
 
 test('only a reconciled same-head R3 rereview and later independent approval clear an App veto', () => {
@@ -140,6 +154,55 @@ test('only a reconciled same-head R3 rereview and later independent approval cle
 test('dismissing the App approval revokes a previously passing lower-risk gate', () => {
   assert.equal(decide([gate], lowerRisk).state, 'success');
   assert.equal(decide([{ ...gate, state: 'DISMISSED' }], lowerRisk).state, 'failure');
+});
+
+const ownerReview = { ...gate, id: 2, state: 'COMMENTED' };
+const ownerApproval = { id: 42, login: 'HeyBackRibs', head, created_at: at(3) };
+const owner = { author: 'heybackribs', ownerApproval };
+
+test('the owner author may sign a clean R3 hold without being independent of the commits', () => {
+  for (const contributors of [null, new Set(['heybackribs'])]) {
+    assert.deepEqual(decide([ownerReview], { ...owner, contributors, canApprove: login => login === ownerApproval.login }),
+      { state: 'success', description: 'HeadGate and owner R3 sign-off passed' });
+  }
+  const awaiting = { author: owner.author };
+  const pending = decide([ownerReview], awaiting);
+  assert.equal(pending.state, 'failure');
+  assert.ok(pending.description.endsWith(`/headgate approve ${head}`));
+  assert.ok(pending.description.length <= 140);
+  const untraced = { ...awaiting, contributors: null };
+  assert.deepEqual(decide([ownerReview], untraced), pending);
+  assert.deepEqual(decide([ownerReview, request], untraced), { state: 'failure', description: 'Reviewer requested changes' });
+  assert.deepEqual(decide([ownerReview, approval], untraced),
+    { state: 'failure', description: 'Cannot verify R3 contributor identities' });
+  assert.doesNotMatch(decide([ownerReview]).description, /headgate approve/);
+  assert.deepEqual(decide([ownerReview, approval], awaiting),
+    { state: 'success', description: 'HeadGate and independent R3 review passed' });
+});
+
+test('owner sign-off requires a valid comment on this head after the latest review and live write permission', () => {
+  for (const fields of [
+    { id: undefined }, { id: 0 }, { id: '42' }, { login: 'Other' }, { head: 'b'.repeat(40) },
+    { created_at: undefined }, { created_at: 'invalid' }, { created_at: at(1) }, { created_at: at(2) },
+  ]) assert.equal(decide([ownerReview], { ...owner, ownerApproval: { ...ownerApproval, ...fields } }).state, 'failure');
+  for (const options of [
+    { author: 'Other' }, { author: 'Other', ownerApproval: { ...ownerApproval, login: 'Other' } },
+    { canApprove: () => false }, { bot: clean }, { bot: { state: 'failure', reason: 'headgate_active_blockers' } },
+  ]) assert.equal(decide([ownerReview], { ...owner, ...options }).state, 'failure');
+  assert.equal(decide([gate], owner).state, 'failure');
+  assert.equal(decide([ownerReview, { ...ownerReview, id: 3, submitted_at: at(4) }], owner).state, 'failure');
+});
+
+test('owner sign-off never clears human vetoes or unreconciled HeadGate requests', () => {
+  const blocked = { ...gate, id: 1, state: 'CHANGES_REQUESTED', submitted_at: at(1) };
+  const proof = { ...owner, reconciledReviewId: ownerReview.id, contributors: null };
+  assert.equal(decide([blocked, ownerReview], owner).state, 'failure');
+  assert.equal(decide([blocked, gate, ownerReview], owner).state, 'failure');
+  assert.equal(decide([blocked, ownerReview], proof).state, 'success');
+  for (const veto of [request, { ...request, commit_id: 'old', submitted_at: at(1) }]) {
+    assert.deepEqual(decide([blocked, ownerReview, veto], proof),
+      { state: 'failure', description: 'Reviewer requested changes' });
+  }
 });
 
 test('only a clean R3 decision plus subsequent independent approval passes', () => {

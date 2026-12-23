@@ -3,9 +3,9 @@ import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeF
 import { join } from 'node:path';
 import cli from '../../scripts/headgate-cli-review.js';
 import { changedFiles, classify } from './classify-risk.mjs';
-import { commitIdentities, contributors, decideGate } from './human-gate.mjs';
+import { commitIdentities, contributors, decideGate, isIndependentCandidate } from './human-gate.mjs';
 import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
-import { allowed, api, openPulls, overrides, pages, reviewPolicy, reviewRows, snapshot } from './replay-targets.mjs';
+import { allowed, api, graphql, openPulls, overrides, pages, reviewPolicy, reviewRows, snapshot } from './replay-targets.mjs';
 
 const { GITHUB_REPOSITORY: repo, PR_NUMBER: number, REVIEW_MODE: mode, RUNNER_TEMP: temp,
   HEADGATE_RUNTIME: runtime, APP_TOKEN: app, GITHUB_EVENT_NAME: event } = process.env;
@@ -20,9 +20,6 @@ const exec = (cmd, args, opts = {}) => execFileSync(cmd, args, {
 const git = (...args) => exec('git', args).trimEnd();
 const pr = () => JSON.parse(api(`pulls/${number}`));
 const load = name => JSON.parse(readFileSync(join(ctx, name), 'utf8'));
-const graphql = (query, variables) => JSON.parse(exec('gh', ['api', 'graphql', '--input', '-'], {
-  input: JSON.stringify({ query, variables }),
-}));
 const source = pr();
 const head = source.head.sha;
 const trusted = git('rev-parse', 'HEAD');
@@ -152,7 +149,8 @@ function finalize(risk) {
   appendFileSync(process.env.GITHUB_OUTPUT, 'ledger_ok=true\n');
   const bot = ctl('evaluate-gate', { REVIEWS_JSON: JSON.stringify(evidence.rows) });
   let writers = null;
-  if (risk === 'R3' && bot.reason === 'r3_requires_human_review') {
+  if (risk === 'R3' && bot.reason === 'r3_requires_human_review' &&
+      reviews.some(r => isIndependentCandidate(r, head, source.user.login))) {
     const commits = commitIdentities(repo, number, graphql);
     if (commits && commits.length === source.commits) {
       const ref = encodeURIComponent(`refs/heads/${source.head.ref}`);
@@ -160,7 +158,7 @@ function finalize(risk) {
     }
   }
   const decision = decideGate({ risk, bot, reviews, head, author: source.user.login, canApprove: evaluated.canApprove,
-    contributors: writers, reconciledReviewId: evidence.reconciledReviewId });
+    ownerApproval: evaluated.ownerApproval, contributors: writers, reconciledReviewId: evidence.reconciledReviewId });
   status(decision.state, decision.description, evaluated);
 }
 

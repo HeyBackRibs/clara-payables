@@ -6,7 +6,8 @@ additional_rules: |
   - Require exact integer centavos or Decimal, including fines, daily interest and totals. Use the provider calendar and America/Sao_Paulo, never local time or inferred cutoffs.
   - Admit only boleto de cobrança to a payment run. Reject Pix and utility bills at both ingestion and execution. Revalidate the registry quote and authorized terms at dispatch.
   - Check tenant boundaries, distinct approver identity, no self-approval, default-off execution flags and durable per-attempt evidence. A timeout is not proof of non-payment. Block duplicate debits across batches, concurrent retries and restarts.
-  - Require deterministic behavioral tests for money movement. Never suggest live credentials, real transfers or automatic merges. R3 requires independent human review.
+  - Require deterministic behavioral tests for money movement. Never suggest live credentials, real transfers or automatic merges.
+  - R3 requires both models to clear the current commit, then explicit human approval. In this private repository the owner may sign off their own PR for that commit. This exception never applies to payment approvals.
 features:
   security: required
   correctness: on
