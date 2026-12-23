@@ -38,7 +38,7 @@ _MATCHING = r"""
                lower(regexp_replace(normalize(coalesce(inv.payee_name, b.payee_name), NFD), '[\u0300-\u036f]', '', 'g')),
                nullif(lower(regexp_replace(normalize(%(q)s, NFD), '[\u0300-\u036f]', '', 'g')), '')
            ) > 0
-           OR strpos(translate(b.payee_document, ' ./-', ''), %(digits)s) > 0)
+           OR strpos(upper(translate(b.payee_document, ' ./-', '')), %(document)s) > 0)
 """
 
 
@@ -53,12 +53,14 @@ def payments(
     due_from: date | None,
     due_to: date | None,
 ) -> dict:
-    digits = q.translate(_DOCUMENT_FORMAT)
+    document = q.translate(_DOCUMENT_FORMAT)
     params = {
         "company": company_id,
         "tab_status": _TAB_STATUS[tab],
         "q": q,
-        "digits": digits if digits.isdecimal() else None,
+        "document": document.upper()
+        if document.isascii() and document.isalnum()
+        else None,
         "status": status,
         "rail": rail,
         "start": due_from,

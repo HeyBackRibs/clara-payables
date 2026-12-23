@@ -225,6 +225,41 @@ def test_tabs_search_and_inclusive_filters(client: FlaskClient, db: Connection) 
     results({"scheduled", "late", "draft"}, due_from="2026-12-22")
 
 
+def test_alphanumeric_cnpj_search_and_display(
+    client: FlaskClient, db: Connection
+) -> None:
+    db.execute("""
+        INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+            canonical_payment_code, due_date, amount_centavos, fine_centavos,
+            daily_interest_centavos, payee_document)
+        VALUES ('clara-demo', 'alpha', 'boleto', 'typed', repeat('6', 47),
+            repeat('6', 47), '2026-12-22', 543, 0, 0, '12ABC34501DE35');
+        INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+        VALUES ('clara-demo', 'alpha', 'alpha', 'demo-001', 'alpha', 'terms',
+            543, 'boleto', 'web', 'DRAFT');
+    """)
+    db.commit()
+    for query in ("12.aBc.345/01de-35", "12abc34501de35", "c.345/01d", "abc"):
+        page = _page(client, q=query)
+        assert [row["payment_id"] for row in page["payments"]] == ["alpha"]
+        assert "12.ABC.345/01DE-35" in page["html"]
+    assert not _page(client, q="ab%")["payments"]
+
+
+def test_document_filter_preserves_noncanonical_values(client: FlaskClient) -> None:
+    document = client.application.jinja_env.filters["document"]
+    assert document("12345678901") == "123.456.789-01"
+    assert document("12345678000195") == "12.345.678/0001-95"
+    for value in (
+        "12.ABC.345/01DE-35",
+        "12ABC34501DE3X",
+        "12ÁBC34501DE35",
+        "1234567890A",
+    ):
+        assert document(value) == value
+
+
 def test_only_valid_payments_views_emit_events(
     client: FlaskClient, db: Connection
 ) -> None:

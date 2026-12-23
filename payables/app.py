@@ -1,3 +1,4 @@
+import re
 import secrets
 from datetime import date
 
@@ -31,11 +32,10 @@ def _brl(centavos: int) -> str:
 
 
 def _document(value: str) -> str:
-    if value.isascii() and value.isdigit():
-        if len(value) == 14:
-            return f"{value[:2]}.{value[2:5]}.{value[5:8]}/{value[8:12]}-{value[12:]}"
-        if len(value) == 11:
-            return f"{value[:3]}.{value[3:6]}.{value[6:9]}-{value[9:]}"
+    if re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", value):
+        return f"{value[:2]}.{value[2:5]}.{value[5:8]}/{value[8:12]}-{value[12:]}"
+    if re.fullmatch(r"[0-9]{11}", value):
+        return f"{value[:3]}.{value[3:6]}.{value[6:9]}-{value[9:]}"
     return value
 
 

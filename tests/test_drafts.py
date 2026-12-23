@@ -33,12 +33,16 @@ def test_cancel_before_capture_creates_no_obligation(
 ) -> None:
     with pytest.raises(DraftError, match="DRAFT_NOT_SAVED"):
         cancel(db, COMPANY, USER, draft, saved=True)
-    assert cancel(db, COMPANY, USER, draft, saved=False) == {
+    discarded = cancel(db, COMPANY, USER, draft, saved=False)
+    assert discarded == {
         "draft_id": draft,
         "status": "CANCELED",
         "payment_id": None,
     }
     db.commit()
+    assert cancel(db, COMPANY, USER, draft, saved=False) == discarded
+    with pytest.raises(DraftError, match="DRAFT_NOT_SAVED"):
+        cancel(db, COMPANY, USER, draft, saved=True)
     with pytest.raises(DraftError, match="DRAFT_CLOSED"):
         lookup(db, COMPANY, USER, draft, NEW, "typed")
     assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
@@ -87,7 +91,21 @@ def test_new_bill_validation_and_replay_after_cancel(
     for amount in ("0", "-1", "1.001", "1e2", "92233720368547758.08"):
         with pytest.raises(DraftError, match="INVALID_AMOUNT"):
             save(db, COMPANY, USER, draft, NEW, {**FIELDS, "amount": amount})
-    for document in ("123", "0" * 10 + "１", "0000000000000A"):
+    for name in ("Gráfica\rIpê", "Gráfica\nIpê"):
+        with pytest.raises(DraftError, match="INVALID_PAYEE_NAME"):
+            save(db, COMPANY, USER, draft, NEW, {**FIELDS, "payee_name": name})
+    for document in (
+        "123",
+        "0" * 10 + "１",
+        "0000000000000A",
+        "123456789A0",
+        "123.456.78A-00",
+        "12ABC34501DEA5",
+        "12.ABC.345/01DE-3X",
+        "12.ABC.345-01DE/35",
+        "12ABC34501Dı35",
+        "12ABC34501DE３5",
+    ):
         with pytest.raises(DraftError, match="INVALID_PAYEE_DOCUMENT"):
             save(db, COMPANY, USER, draft, NEW, {**FIELDS, "payee_document": document})
     assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
@@ -100,11 +118,20 @@ def test_new_bill_validation_and_replay_after_cancel(
         SELECT p.payment_id, p.status, p.amount_centavos, b.amount_centavos
         FROM payments p JOIN bills b USING (company_id, bill_id)
     """).fetchall() == [(saved["payment_id"], "DRAFT", 1999, 1999)]
-    assert (
-        cancel(db, COMPANY, USER, draft, saved=True)["payment_id"]
-        == saved["payment_id"]
-    )
+    canceled = cancel(db, COMPANY, USER, draft, saved=True)
+    assert canceled == {
+        "draft_id": draft,
+        "status": "CANCELED",
+        "payment_id": saved["payment_id"],
+    }
     db.commit()
+    version = db.execute("SELECT xmin FROM payments").fetchone()
+    assert cancel(db, COMPANY, USER, draft, saved=True) == canceled
+    assert db.execute("SELECT xmin FROM payments").fetchone() == version
+    with pytest.raises(DraftError, match="DRAFT_SAVED"):
+        cancel(db, COMPANY, USER, draft, saved=False)
+    with pytest.raises(DraftError, match="DRAFT_CLOSED"):
+        load(db, COMPANY, USER, draft)
     with pytest.raises(DraftError, match="DRAFT_CLOSED"):
         save(db, COMPANY, USER, draft, NEW, FIELDS)
     assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
@@ -113,6 +140,49 @@ def test_new_bill_validation_and_replay_after_cancel(
     replacement = start(db, COMPANY, USER)
     lookup(db, COMPANY, USER, replacement, NEW, "upload")
     assert save(db, COMPANY, USER, replacement, NEW, {})["bill_id"] == saved["bill_id"]
+
+
+def test_cancel_replay_requires_canceled_payment(db: Connection, draft: str) -> None:
+    lookup(db, COMPANY, USER, draft, SEEDED, "typed")
+    save(db, COMPANY, USER, draft, SEEDED, {})
+    db.execute(
+        "UPDATE payment_drafts SET status = 'CANCELED' WHERE draft_id = %s", (draft,)
+    )
+    with pytest.raises(DraftError, match="DRAFT_CLOSED"):
+        cancel(db, COMPANY, USER, draft, saved=True)
+    assert db.execute("SELECT status FROM payments").fetchone() == ("DRAFT",)
+
+
+@pytest.mark.parametrize(
+    ("document", "canonical"),
+    [
+        ("12.abc.345/01de-35", "12ABC34501DE35"),
+        ("12ABC34501DE35", "12ABC34501DE35"),
+        ("12.345.678/0001-90", "12345678000190"),
+        ("123.456.789-00", "12345678900"),
+    ],
+)
+def test_payee_document_normalization(
+    db: Connection, draft: str, document: str, canonical: str
+) -> None:
+    lookup(db, COMPANY, USER, draft, NEW, "typed")
+    saved = save(db, COMPANY, USER, draft, NEW, {**FIELDS, "payee_document": document})
+    assert load(db, COMPANY, USER, draft)["bill"]["payee_document"] == canonical
+    assert save(db, COMPANY, USER, draft, NEW, {"payee_document": canonical}) == saved
+
+
+def test_recapture_legacy_multiline_name(db: Connection, draft: str) -> None:
+    lookup(db, COMPANY, USER, draft, NEW, "typed")
+    saved = save(db, COMPANY, USER, draft, NEW, FIELDS)
+    cancel(db, COMPANY, USER, draft, saved=True)
+    db.execute(
+        "UPDATE bills SET payee_name = %s WHERE bill_id = %s",
+        ("Gráfica\nIpê", saved["bill_id"]),
+    )
+    replacement = start(db, COMPANY, USER)
+    lookup(db, COMPANY, USER, replacement, NEW, "upload")
+    assert save(db, COMPANY, USER, replacement, NEW, {})["bill_id"] == saved["bill_id"]
+    assert load(db, COMPANY, USER, replacement)["bill"]["payee_name"] == "Gráfica\nIpê"
 
 
 @pytest.mark.parametrize("source", ["typed", "upload"])
@@ -286,6 +356,10 @@ def test_draft_is_private_to_company_and_operator(db: Connection, draft: str) ->
         with pytest.raises(DraftError, match="DRAFT_NOT_FOUND"):
             cancel(db, company, user, draft, saved=True)
     assert db.execute("SELECT status FROM payments").fetchall() == [("DRAFT",)]
+    cancel(db, COMPANY, USER, draft, saved=True)
+    for company, user in actors:
+        with pytest.raises(DraftError, match="DRAFT_NOT_FOUND"):
+            cancel(db, company, user, draft, saved=True)
 
 
 def test_save_rolls_back_with_caller(db: Connection, draft: str) -> None:

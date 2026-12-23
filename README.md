@@ -47,11 +47,15 @@ Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose
 
 The demo checks the currency and all four check digits. Existing obligations
 supply their saved details. For a new code, enter the payee name and CPF or
-CNPJ. The code fills in the principal when present. Enter the printed due
-date: the same factor can refer to two dates, 9,000 days apart, because
-the numbering restarted on 22 February 2025. Either matching date is valid.
-Copy any missing amount from the document. Add optional expense details,
-then choose **Save Draft**.
+CNPJ. A CNPJ can include letters in the first twelve positions; the last
+two characters must be digits. The code fills in the principal when present.
+Enter the printed due date: the same factor can refer to two dates, 9,000
+days apart, because the numbering restarted on 22 February 2025. Either
+matching date is valid.
+Copy any missing amount from the document. Check the payee, principal and
+due date before choosing **Save Draft**. These details stay with the bill
+even if you cancel the draft. You can change the expense details on a new
+draft, but you cannot correct an existing bill by recapturing its code.
 Open a saved draft from its payee name in **Drafts** to inspect or cancel
 it. Canceling a saved draft leaves a canceled record in Overview. Only its
 operator can manage it. Closing the editor never cancels a saved draft,
@@ -71,7 +75,7 @@ registry. Use synthetic files only. The file is not retained.
 | Format | Test metadata |
 | --- | --- |
 | XML | `<boleto><payment_code>…</payment_code></boleto>` in UTF-8 |
-| PDF | `%payment_code=…` on the line after the PDF 1.x header, classic cross-reference table |
+| PDF | `%payment_code=…` on the line after the PDF 1.0–1.7 header. Use sequential generation-zero objects with single-line dictionaries and one classic cross-reference table. No streams or incremental updates. See the [test file builder](tests/test_boletos.py). |
 | PNG | `tEXt` chunk with keyword `payment_code` |
 | JPG | Baseline JPEG with one `COM` segment containing `payment_code=…` before the scan |
 

@@ -323,9 +323,13 @@ def test_unsaved_draft_requires_discard(
     discard = client.post(f"{path}/discard", data=CSRF)
     assert discard.status_code == 200
     assert discard.json == {"draft_id": draft, "status": "CANCELED"}
+    # The browser retries dismissal if the first acknowledgment never arrived.
+    retry = client.post(f"{path}/discard", data=CSRF)
+    assert retry.status_code == 200
+    assert retry.json == discard.json
     assert db.execute("""
         SELECT draft_id, payment_id FROM boundary_audit_logs WHERE action = 'discard' AND accepted
-    """).fetchall() == [(draft, None)]
+    """).fetchall() == [(draft, None), (draft, None)]
     assert not db.execute("SELECT 1 FROM payments").fetchone()
 
 

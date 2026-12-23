@@ -84,7 +84,9 @@ def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
     return bill
 
 
-def _owned(cur: Cursor, company: str, user: str, draft_id: str) -> dict:
+def _owned(
+    cur: Cursor, company: str, user: str, draft_id: str, *, allow_canceled: bool = False
+) -> dict:
     if not draft_id or "\x00" in draft_id:
         raise DraftError("DRAFT_NOT_FOUND")
     _lock_company(cur.connection, company)
@@ -111,18 +113,20 @@ def _owned(cur: Cursor, company: str, user: str, draft_id: str) -> dict:
         ).fetchone()
     if not draft:
         raise DraftError("DRAFT_NOT_FOUND")
-    if draft["status"] != "DRAFT":
+    if draft["status"] != "DRAFT" and not (
+        allow_canceled and draft["status"] == "CANCELED"
+    ):
         raise DraftError("DRAFT_CLOSED")
-    if draft["payment_id"]:
+    if draft["payment_id"] is not None:
         bill = _bill(cur, company, draft["payment_code"])
         if (
             not bill
             or not cur.execute(
                 """SELECT 1 FROM public.payments
                WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
-                 AND payment_id = %s AND bill_id = %s AND status = 'DRAFT'
+                 AND payment_id = %s AND bill_id = %s AND status = %s
                  AND batch_id IS NULL AND submitted_at_sp IS NULL FOR UPDATE""",
-                (*identity, draft["payment_id"], bill["bill_id"]),
+                (*identity, draft["payment_id"], bill["bill_id"], draft["status"]),
             ).fetchone()
         ):
             raise DraftError("DRAFT_CLOSED")
@@ -190,18 +194,21 @@ def _terms(fields: Mapping[str, str], bill: dict | None, saved: bool) -> dict:
     terms = {}
     if not bill or "payee_name" in fields:
         name = _field(fields, "payee_name")
-        if not name or len(name) > 160:
+        if not name or len(name) > 160 or "\r" in name or "\n" in name:
             raise DraftError("INVALID_PAYEE_NAME")
         terms["payee_name"] = name
     if not bill or "payee_document" in fields:
         document = _field(fields, "payee_document")
         if not re.fullmatch(
-            r"[0-9]{11}|[0-9]{14}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}"
-            r"|[0-9]{2}\.[0-9]{3}\.[0-9]{3}/[0-9]{4}-[0-9]{2}",
+            r"[0-9]{11}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}"
+            r"|[A-Za-z0-9]{12}[0-9]{2}"
+            r"|[A-Za-z0-9]{2}\.[A-Za-z0-9]{3}\.[A-Za-z0-9]{3}/[A-Za-z0-9]{4}-[0-9]{2}",
             document,
         ):
             raise DraftError("INVALID_PAYEE_DOCUMENT")
-        terms["payee_document"] = document.translate(str.maketrans("", "", "./-"))
+        terms["payee_document"] = document.upper().translate(
+            str.maketrans("", "", "./-")
+        )
     if not bill or "amount" in fields:
         terms["amount_centavos"] = _amount(_field(fields, "amount"))
     if not bill or "due_date" in fields:
@@ -309,9 +316,16 @@ def cancel(
     conn: Connection, company: str, user: str, draft_id: str, *, saved: bool
 ) -> dict:
     with conn.cursor(row_factory=dict_row) as cur:
-        draft = _owned(cur, company, user, draft_id)
+        draft = _owned(cur, company, user, draft_id, allow_canceled=True)
         if saved != (draft["payment_id"] is not None):
             raise DraftError("DRAFT_NOT_SAVED" if saved else "DRAFT_SAVED")
+        result = {
+            "draft_id": draft_id,
+            "status": "CANCELED",
+            "payment_id": draft["payment_id"],
+        }
+        if draft["status"] == "CANCELED":
+            return result
         if saved:
             cur.execute(
                 """UPDATE public.payments SET status = 'CANCELED'
@@ -334,8 +348,4 @@ def cancel(
                 draft["payment_code"],
             ),
         )
-        return {
-            "draft_id": draft_id,
-            "status": "CANCELED",
-            "payment_id": draft["payment_id"],
-        }
+        return result

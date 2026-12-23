@@ -36,7 +36,7 @@
         <fieldset id="bill-fields" disabled>
           <legend>Payment details</legend>
           <label>Payee name<input name="payee_name" required maxlength="160"></label>
-          <label>CNPJ or CPF<input name="payee_document" required maxlength="18" inputmode="numeric"></label>
+          <label>CNPJ or CPF<input name="payee_document" required maxlength="18" autocapitalize="characters" spellcheck="false"></label>
           <label>Amount (R$)<input name="amount" required placeholder="0,00" maxlength="20" inputmode="decimal" pattern="[0-9]{1,17}([.,][0-9]{1,2})?"></label>
           <label>Due date<input name="due_date" type="date" required max="9999-12-31"></label>
         </fieldset>

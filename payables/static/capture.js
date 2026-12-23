@@ -96,10 +96,10 @@
     if (result.bill) {
       fields.due_date.value = result.bill.due_date;
       fields.payee_document.value = result.bill.payee_document;
-      fields.payee_name.value = result.bill.payee_name || '';
+      fields.payee_name.value = (result.bill.payee_name || '').replace(/[\r\n]+/g, ' ');
       status.textContent = saved ? `Saved draft · ${result.source === 'upload' ? 'Uploaded' : 'Typed'}` : 'Boleto found in this workspace.';
     } else {
-      status.textContent = 'New boleto. Enter the payee and the due date printed on the document.';
+      status.textContent = 'Check the payee, amount and printed due date. Saving locks these details, even if you cancel the draft later.';
     }
     if (saved) fields.expense_details.value = result.expense_details;
     bill.disabled = false;
@@ -168,7 +168,8 @@
     event.preventDefault();
     if (saved || save.disabled) return;
     const values = Object.fromEntries(new FormData(form));
-    if (fields.payee_name.readOnly && !values.payee_name) delete values.payee_name;
+    // A single-line input cannot round-trip a legacy multiline supplier name.
+    if (fields.payee_name.readOnly) delete values.payee_name;
     run(async () => {
       await request(path('save'), values);
       location.assign('/?tab=drafts');
