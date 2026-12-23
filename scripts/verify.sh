@@ -87,7 +87,8 @@ run_py_checks() {
 if [[ "$mode" == "--changed" ]]; then
   PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} -m preflight" run_py_checks .
 else
-  run_py_checks .
+  # A later subproject must not overwrite the application JUnit report.
+  PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} ${PAYABLES_PYTEST_ADDOPTS:-}" run_py_checks .
 fi
 if ((ran == 0)); then
   echo "FAIL: application tests unavailable; run uv sync --locked --python 3.12" >&2

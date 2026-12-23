@@ -36,7 +36,7 @@ jobs:
           echo "$pg_bin" >> "$GITHUB_PATH"
       - name: Check Python, JavaScript, financial invariants and all application tests
         env:
-          PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
+          PAYABLES_PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
         run: |
           ./scripts/verify.sh --full
           .venv/bin/python - "$RUNNER_TEMP/pytest.xml" <<'PY'
