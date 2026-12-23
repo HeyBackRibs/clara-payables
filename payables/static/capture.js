@@ -11,10 +11,15 @@
   const status = find('capture-status');
   const error = find('capture-error');
   const save = find('save-draft');
+  const review = find('review-draft');
+  const reviewForm = find('review-form');
+  const timing = find('timing');
+  const date = find('settlement-date');
+  const quote = find('quote');
   const cancel = find('cancel-draft');
   const close = find('close-editor');
   const check = find('check-code');
-  let draftId, saved, busy;
+  let draftId, saved, savedHere, busy;
 
   async function request(path, data) {
     const options = { method: 'GET' };
@@ -39,15 +44,15 @@
 
   const path = action => `/drafts/${encodeURIComponent(draftId)}${action ? '/' + action : ''}`;
 
-  async function run(task) {
+  async function run(task, ...args) {
     if (busy) return;
     busy = true;
-    error.hidden = true;
+    clearQuote();
     form.setAttribute('aria-busy', 'true');
     find('capture-fields').disabled = find('choose-file').disabled = true;
-    close.disabled = cancel.disabled = save.disabled = true;
+    close.disabled = cancel.disabled = save.disabled = review.disabled = true;
     try {
-      await task();
+      await task(...args);
     } catch (problem) {
       if (problem.cause === 'DRAFT_SAVED') {
         location.assign('/?tab=drafts');
@@ -59,26 +64,78 @@
       busy = false;
       form.setAttribute('aria-busy', 'false');
       find('capture-fields').disabled = find('choose-file').disabled = cancel.disabled = !draftId;
-      save.disabled = !draftId || bill.disabled;
+      save.disabled = review.disabled = !draftId || bill.disabled;
+      if (!quote.hidden) review.textContent = 'Refresh quote';
+      else review.textContent = saved ? 'Review' : 'Save & review';
       close.disabled = false;
     }
   }
 
+  function brl(centavos) {
+    const digits = centavos.padStart(3, '0');
+    const reais = digits.slice(0, -2).replace(/^0+(?=\d)/, '').replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return `R$ ${reais},${digits.slice(-2)}`;
+  }
+
   function updateTotal() {
     const amount = fields.amount.value.trim().match(/^([0-9]{1,17})(?:[.,]([0-9]{1,2}))?$/);
-    find('draft-total').textContent = amount
-      ? `R$ ${amount[1].replace(/^0+(?=\d)/, '').replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${(amount[2] || '').padEnd(2, '0')}`
-      : '—';
+    find('draft-total').textContent = amount ? brl(amount[1] + (amount[2] || '').padEnd(2, '0')) : '—';
   }
+
+  function clearQuote() {
+    error.hidden = quote.hidden = true;
+    find('bill-details').hidden = false;
+    review.textContent = saved ? 'Review' : 'Save & review';
+    find('total-label').textContent = 'Principal';
+    updateTotal();
+  }
+
+  function changeTiming() {
+    if (date) date.disabled = find('schedule-field').hidden = timing.value !== 'schedule';
+    clearQuote();
+  }
+
+  timing.addEventListener('input', changeTiming);
+  timing.addEventListener('change', changeTiming);
+  date?.addEventListener('input', clearQuote);
+  date?.addEventListener('change', clearQuote);
+
+  const formatDate = iso => iso.split('-').reverse().join('/');
+
+  function displayQuote(result) {
+    find('quote-payee').textContent = `${result.payee_name || 'Payee not listed'} · ${result.payee_document}`;
+    find('quote-due').textContent = formatDate(result.due_date);
+    find('quote-date').textContent = formatDate(result.settlement_date);
+    const rollover = find('quote-rollover');
+    rollover.hidden = !result.cutoff_rolled;
+    rollover.textContent = result.cutoff_rolled
+      ? `${formatDate(result.requested_date)} was ${result.is_scheduled ? 'a closed day' : 'outside the provider’s payment window'}. The quote uses the next business day in São Paulo.`
+      : '';
+    find('quote-principal').textContent = brl(result.principal_centavos);
+    find('quote-fine').textContent = brl(result.fine_centavos);
+    find('quote-interest').textContent = brl(result.interest_centavos);
+    find('quote-rate').textContent = `${result.days_late} ${result.days_late === 1 ? 'day' : 'days'} late × ${brl(result.daily_interest_centavos)} per day`;
+    find('total-label').textContent = 'Total Requested';
+    find('draft-total').textContent = brl(result.quote_centavos);
+    find('bill-details').hidden = true;
+    quote.hidden = false;
+    quote.focus({ preventScroll: true });
+    dialog.querySelector('.editor-body').scrollTop = 0;
+  }
+
+  find('show-bill').addEventListener('click', () => {
+    clearQuote();
+    dialog.querySelector('.editor-body').scrollTop = 0;
+    timing.focus({ preventScroll: true });
+  });
 
   function resetBill() {
     for (const input of bill.elements) input.value = '';
-    bill.disabled = save.disabled = true;
+    bill.disabled = save.disabled = review.disabled = true;
     check.disabled = false;
     status.textContent = '';
     find('file-label').textContent = '';
-    error.hidden = true;
-    updateTotal();
+    clearQuote();
   }
 
   function display(result) {
@@ -106,15 +163,22 @@
     updateTotal();
   }
 
-  async function openEditor(id) {
-    form.reset();
-    resetBill();
-    draftId = null;
-    saved = !!id;
+  function setSaved(value) {
+    saved = value;
     dialog.classList.toggle('saved', saved);
     find('editor-title').textContent = saved ? 'Payment draft' : 'New Payment';
     save.hidden = check.hidden = identifier.readOnly = fields.expense_details.readOnly = saved;
     cancel.textContent = saved ? 'Cancel draft' : 'Cancel';
+  }
+
+  async function openEditor(id) {
+    form.reset();
+    reviewForm.reset();
+    changeTiming();
+    resetBill();
+    draftId = null;
+    savedHere = false;
+    setSaved(!!id);
     status.textContent = 'Opening draft…';
     dialog.showModal();
     dialog.querySelector('.editor-body').scrollTop = 0;
@@ -164,16 +228,43 @@
     upload(event.dataTransfer.files);
   });
 
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    if (saved || save.disabled) return;
+  function draftValues() {
     const values = Object.fromEntries(new FormData(form));
     // A single-line input cannot round-trip a legacy multiline supplier name.
     if (fields.payee_name.readOnly) delete values.payee_name;
+    return values;
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (saved || save.disabled) return;
+    const values = draftValues();
     run(async () => {
       await request(path('save'), values);
       location.assign('/?tab=drafts');
     });
+  });
+
+  async function reviewQuote(values, terms) {
+    review.textContent = 'Checking…';
+    if (!saved) {
+      await request(path('save'), values);
+      savedHere = true;
+      setSaved(true);
+      for (const input of bill.elements) input.readOnly = true;
+      status.textContent = 'Saved draft';
+    }
+    const result = await request('/mock-registry/boletos/quote', {
+      draft_id: draftId, canonical_payment_code: identifier.value, rail: fields.rail.value, ...terms
+    });
+    if (terms.timing !== timing.value || (terms.timing === 'schedule' && terms.settlement_date !== date.value)) return;
+    displayQuote(result);
+  }
+
+  reviewForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (review.disabled || (!saved && !form.reportValidity())) return;
+    run(reviewQuote, saved ? null : draftValues(), Object.fromEntries(new FormData(reviewForm)));
   });
 
   const discard = () => run(async () => {
@@ -186,7 +277,8 @@
   });
   function dismiss() {
     if (busy) return;
-    if (saved || !draftId) dialog.close();
+    if (savedHere) location.assign('/?tab=drafts');
+    else if (saved || !draftId) dialog.close();
     else discard();
   }
   close.addEventListener('click', dismiss);

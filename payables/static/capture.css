@@ -26,6 +26,15 @@
 #payment-editor #payment-code { font-family: var(--font-code); resize: none; }
 #bill-fields { padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; }
 #bill-fields legend { padding: 0; font-weight: 650; font-size: 1rem; margin-bottom: var(--space-sm); }
+#bill-details { display: contents; }
+.preview-note { color: var(--color-muted); font-size: 0.875rem; }
+.quote-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-sm); }
+#quote-rollover { background: var(--color-blue-wash); padding: 0.75rem; border-radius: var(--radius-control); }
+#quote { display: grid; gap: var(--space-sm); border-top: 1px solid var(--color-rule); padding-top: var(--space-md); }
+#quote dl { display: grid; grid-template-columns: 1fr 1.5fr; gap: var(--space-sm); }
+#quote dt { min-height: 0; align-self: start; }
+#quote dd { font: inherit; font-weight: 600; text-align: right; letter-spacing: normal; }
+#quote-rate { color: var(--color-muted); text-align: right; }
 #payment-editor :is(input:disabled, input[readonly], textarea[readonly]) { background: var(--color-soft); }
 #payment-editor button:disabled { cursor: not-allowed; opacity: 0.55; }
 #capture-form[aria-busy="true"] button { cursor: progress; }
@@ -49,7 +58,7 @@
 @media (max-width: 32rem) {
   #bill-fields { grid-template-columns: minmax(0, 1fr); }
   .editor-actions div { flex-basis: 100%; }
-  .editor-actions button { flex: 1; }
+  .editor-actions button { flex: 1 0 auto; }
   .identifier { flex-direction: column; }
   #payment-editor #payment-code { min-height: 5.75rem; }
 }

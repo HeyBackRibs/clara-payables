@@ -1,6 +1,6 @@
 import re
 import secrets
-from datetime import date
+from datetime import date, datetime, timedelta
 
 from flask import Flask, Response, abort, redirect, render_template, request, session
 from flask.typing import ResponseReturnValue
@@ -8,6 +8,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from .balances import balance, entries
 from .boletos import MAX_BYTES
+from .calendar import SP
 from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
 from .db import connect
@@ -90,6 +91,7 @@ def create_app(dsn: str | None = None) -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Strict",
         MAX_CONTENT_LENGTH=16_384,
+        QUOTE_CLOCK=lambda: datetime.now(SP),
     )
 
     @app.after_request
@@ -182,7 +184,10 @@ def create_app(dsn: str | None = None) -> Flask:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             member = conn.execute(
                 """
-                SELECT c.name, u.email, u.role, c.approval_rule
+                SELECT c.name, u.email, u.role, c.approval_rule,
+                       c.ap_scheduled_payments_enabled AND EXISTS (
+                           SELECT FROM public.global_flags WHERE ap_scheduled_payments_enabled
+                       )
                 FROM public.users u JOIN public.companies c USING (company_id)
                 WHERE u.company_id = %s AND u.user_id = %s AND u.role = %s
                   AND u.email = %s AND u.active
@@ -192,7 +197,7 @@ def create_app(dsn: str | None = None) -> Flask:
             if not member:
                 session.clear()
                 return redirect("/login")
-            name, email, role, rule = member
+            name, email, role, rule, schedule_enabled = member
             values = balance(conn, _COMPANY)
             if account:
                 values["entries"] = entries(conn, _COMPANY)
@@ -217,16 +222,28 @@ def create_app(dsn: str | None = None) -> Flask:
                 email=email,
                 role=role,
                 approval_rule=rule,
+                schedule_enabled=schedule_enabled,
+                earliest_schedule=(
+                    app.config["QUOTE_CLOCK"]().astimezone(SP).date()
+                    + timedelta(days=1)
+                    if schedule_enabled
+                    else None
+                ),
                 account=account,
                 **values,
             )
 
+    @app.post(
+        "/mock-registry/boletos/quote", defaults={"draft_id": None, "action": "quote"}
+    )
     @app.post("/drafts", defaults={"draft_id": None, "action": "start"})
     @app.get("/drafts/<draft_id>", defaults={"action": "load"})
     @app.post("/drafts/<draft_id>/<any(lookup,upload,save,discard,cancel):action>")
     def draft(draft_id: str | None, action: str) -> ResponseReturnValue:
         if session.get("role") != "operator":
             abort(403)
+        if action == "quote":
+            draft_id = request.form.get("draft_id", "")
         if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
             abort(404)
         user = session["user_id"]
