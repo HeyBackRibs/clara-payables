@@ -15,6 +15,7 @@
 - **Ponytail:** Keep Ponytail in `lite` (or `off` inside payment core). Never trim financial edge-case tests, idempotency guards, or reconciliation logs.
 
 ## Before requesting payment review
+- **TASK-007 is blocked** until PostgreSQL enforces the [ledger evidence prerequisite](../artifacts/current-mvp/task-breakdown.md#definition-of-ready--done) and its real-database regressions pass on `main`. A test-only diagnostic is not enforcement. Do not implement payment execution before this gate and Engineering Lead sign-off.
 - For each changed transition, use the [engineering contract](../docs/engineering/current-mvp-design.md). Exercise the allowed edge, a forbidden edge, an identical retry after a lost response, and a changed payload or actor. Assert persisted state, exact ledger delta and event/receipt counts, including evidence on denial.
 - Where operations compete, use independent PostgreSQL sessions and bounded synchronization, not sleeps. Test a hold, revocation, expiry or cutoff **between** review and confirmation. For mixed results, keep the paid sibling intact, release only definitive failures, and retain the unknown member's claim and hold until original-key reconciliation.
 - Check existing SQL constraints/triggers, Flask `before_request`, service guards and tests before adding another safeguard. Cite the enforcing path and regression in the PR; distinguish schema guarantees from application checks. Update `.headgate.yml` context if a cited guarantee changes.
