@@ -210,6 +210,7 @@ def test_distinct_approver_otp_and_concurrent_replay(
         "approval_rule": "one_approver",
         "rejection_code": None,
         "is_scheduled": False,
+        "execution_enabled": False,
         "locked": False,
     }
     approve = _challenge(client, drawer, "approve")

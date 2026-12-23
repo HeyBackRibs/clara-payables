@@ -12,6 +12,7 @@ _FIELDS = {
     "confirm": {"action", "challenge_id", "code"},
     "invalidate": {"challenge_id"},
     "cancel": set(),
+    "reconcile": set(),
     "reset": set(),
     "reject": {"reason"},
     "reassign": {"approver_user_id"},
@@ -33,6 +34,10 @@ _ERRORS = {
     "NOT_PENDING_APPROVAL": "This payment is no longer waiting for approval.",
     "NOT_CANCELABLE": "This payment cannot be canceled.",
     "PAYMENT_RESERVED": "Funds are reserved or dispatch has started. This payment cannot be changed.",
+    "INSUFFICIENT_BALANCE": "Not enough available funds. Check the account balance and try again.",
+    "DAILY_LIMIT_EXCEEDED": "This payment exceeds the remaining daily limit.",
+    "IDEMPOTENCY_PAYLOAD_CONFLICT": "This request does not match the original payment.",
+    "NO_ATTEMPT": "This payment has no execution to check.",
 }
 
 
@@ -128,11 +133,18 @@ def handle(conn, company, operation, payment_id):
                 raise DecisionError("FORBIDDEN", 403)
             audit.update(requested=p["requested"], effective=p["settlement"])
         flags = conn.execute(
-            """SELECT g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
+            """SELECT g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled,
+                      g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled
                FROM global_flags g CROSS JOIN companies c WHERE c.company_id=%s FOR SHARE OF g""",
             (company,),
         ).fetchone()
-        if operation in ("code", "confirm"):
+        if p:
+            p["execution_enabled"] = bool(flags and flags[1])
+        if operation == "reconcile":
+            if not p["attempt_number"] or not p["review_quote_id"] or p["scheduled"]:
+                raise DecisionError("NO_ATTEMPT")
+            result = p["idempotency_key"]
+        elif operation in ("code", "confirm"):
             result = authorization.authorize(
                 conn, p, user, operation, form, bool(flags and flags[0]), audit
             )

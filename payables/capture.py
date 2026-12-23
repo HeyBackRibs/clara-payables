@@ -110,6 +110,8 @@ def _audit(
         boundary = "validation"
     elif action in ("start", "save", "cancel", "discard"):
         boundary = "capture"
+    elif action in ("reserve", "dispatch", "pay", "reconcile"):
+        boundary = "execution"
     else:
         boundary = "authorization"
     conn.execute(

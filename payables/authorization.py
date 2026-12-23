@@ -1,11 +1,11 @@
-"""Single-boleto authorization. No reservation or provider payment is made here."""
+"""Final immediate authorization and the funds reservation share one commit."""
 
 from datetime import timedelta
 from hashlib import sha256
 
 from psycopg.rows import dict_row
 
-from . import boletos, calendar, drafts, otp, policy, registry
+from . import boletos, calendar, drafts, otp, policy, registry, reservation
 from .capture import _audit, _event, _quote_event
 from .decisions import DecisionError, decision_time
 
@@ -22,6 +22,8 @@ def payment(conn, company, payment_id):
     with conn.cursor(row_factory=dict_row) as cur:
         return cur.execute(
             """SELECT p.*, b.canonical_payment_code, q.rejection_code AS quote_error,
+                      (SELECT attempt_number FROM reconciliation_logs r
+                       WHERE r.attempt_id=p.attempt_id AND r.status='CLAIM_ACQUIRED') AS attempt_number,
                       coalesce(i.payee_name, b.payee_name) AS payee_name,
                       coalesce(d.source, b.source) AS source, d.expense_details,
                       d.canonical_payment_code AS reviewed_code,
@@ -78,6 +80,7 @@ def details(p, now):
         "approval_rule": p["rule"],
         "rejection_code": p["rejection_code"],
         "is_scheduled": p["scheduled"],
+        "execution_enabled": p["execution_enabled"],
         "locked": bool(p["locked_until_sp"] and p["locked_until_sp"] > now),
     }
 
@@ -95,7 +98,7 @@ def permitted(p, user, role, operation):
         return owner
     if operation in ("reassign", "reset"):
         return role == "admin"
-    if operation == "approval":
+    if operation in ("approval", "reconcile"):
         return (owner or approver or role == "admin") and p[
             "submitted_at_sp"
         ] is not None
@@ -139,6 +142,10 @@ def _lock_review(conn, p, action, scheduled_enabled):
     require_unreserved(conn, p)
     if p["scheduled"] and not scheduled_enabled:
         raise DecisionError("SCHEDULING_DISABLED")
+    return eligible_bill(conn, p)
+
+
+def eligible_bill(conn, p):
     if p["approver"] == p["requester_user_id"]:
         raise DecisionError("SELF_APPROVAL", 403)
     if p["rule"] == "one_approver":
@@ -162,9 +169,7 @@ def _lock_review(conn, p, action, scheduled_enabled):
     return bill
 
 
-def _review(conn, p, action, bill, now, audit):
-    if p["locked_until_sp"] and p["locked_until_sp"] > now:
-        raise DecisionError("OTP_LOCKED", 423)
+def check_terms(conn, p, action, bill, now, audit):
     if p["submitted_at_sp"] and p["submitted_at_sp"] > now:
         raise DecisionError("TERMS_CHANGED")
     try:
@@ -192,14 +197,14 @@ def _review(conn, p, action, bill, now, audit):
         )
     )
     digest = sha256(terms.encode()).hexdigest()
-    if action == "approve" and (
+    if action != "submit" and (
         digest != p["authorized_terms_hash"] or p["total"] != p["amount_centavos"]
     ):
         raise DecisionError("TERMS_CHANGED")
     return digest
 
 
-def _requote(conn, p, bill, user, now, version):
+def requote(conn, p, bill, user, now, version):
     company = p["company_id"]
     draft = {"bill": bill, "payment_id": p["payment_id"]}
     result = registry.quote(
@@ -224,18 +229,21 @@ def _requote(conn, p, bill, user, now, version):
     if error:
         raise DecisionError(error)
     _quote_event(conn, company, p["draft_id"], result, now)
-    if (
+    return result
+
+
+def matching_quote(p, result):
+    return (
         result["quote_centavos"],
         result["fine_centavos"],
         result["interest_centavos"],
-    ) != (p["total"], p["fine"], p["interest"]):
-        raise DecisionError("TERMS_CHANGED")
+    ) == (p["total"], p["fine"], p["interest"])
 
 
 def _record(conn, p, action, digest, now):
     company, pid = p["company_id"], p["payment_id"]
     final = action == "approve" or p["rule"] == "none"
-    # Immediate authorization is paused, not a reservation or a scheduled transfer.
+    # An enabled Pay Now advances to PROCESSING with its hold before commit.
     if final:
         status = "SCHEDULED" if p["scheduled"] else p["status"]
     else:
@@ -320,7 +328,13 @@ def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
         if prior:
             if str(prior[0]) != challenge or not otp.matches(prior[0], code, prior[1]):
                 raise DecisionError("STALE_OTP")
-            return {"payment_id": pid, "status": p["display_status"]}
+            result = {"payment_id": pid, "status": p["display_status"]}
+            if p["attempt_id"]:
+                if p["payload_hash"] != reservation.fingerprint(p):
+                    raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
+                if p["rejection_code"]:
+                    result["rejection_code"] = p["rejection_code"]
+            return result
     if operation == "code" and (form.get("quote_id") or None) != (
         str(p["review_quote_id"]) if p["review_quote_id"] else None
     ):
@@ -329,14 +343,20 @@ def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
         bill = _lock_review(conn, p, action, scheduled_enabled)
         # Waiting for a membership or payment lock can cross expiry or cutoff.
         audit["at"] = now = decision_time()
-        digest = _review(conn, p, action, bill, now, audit)
+        if p["locked_until_sp"] and p["locked_until_sp"] > now:
+            raise DecisionError("OTP_LOCKED", 423)
+        digest = check_terms(conn, p, action, bill, now, audit)
     except DecisionError:
         if operation == "confirm":
             otp.invalidate(conn, company, pid, user, challenge)
         raise
+    immediate = not p["scheduled"] and (action == "approve" or p["rule"] == "none")
+    # A code shown for rehearsal must never authorize a send after a flag change.
+    execute = immediate and p["execution_enabled"]
+    intent = f"pay:{digest}" if execute else digest
     if operation == "code":
         issued = otp.issue(
-            conn, company, pid, user, action, p["review_quote_id"], digest, now
+            conn, company, pid, user, action, p["review_quote_id"], intent, now
         )
         return {**details(p, now), **issued}
     proof = otp.verify(
@@ -348,14 +368,41 @@ def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
         challenge,
         code,
         p["review_quote_id"],
-        digest,
+        intent,
         now,
     )
-    _requote(conn, p, bill, user, now, audit["version"])
+    quote = requote(conn, p, bill, user, now, audit["version"])
+    if not matching_quote(p, quote):
+        raise DecisionError("TERMS_CHANGED")
+    if immediate:
+        error = None if execute else "EXECUTION_PAUSED_BY_FLAG"
+        try:
+            if execute:
+                available = reservation.funds(
+                    conn, company, p["total"], p["settlement"]
+                )
+        except DecisionError as exc:
+            error = str(exc)
+            raise
+        finally:
+            _audit(
+                conn,
+                company,
+                user,
+                p["draft_id"],
+                "reserve",
+                "boleto",
+                pid,
+                error,
+                **audit,
+            )
     status = _record(conn, p, action, digest, now)
     conn.execute(
         """INSERT INTO authorization_receipts (challenge_id, code_digest, company_id, payment_id, user_id, action, decided_at_sp)
            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
         (challenge, proof, company, pid, user, action, now),
     )
+    if execute:
+        p.update(authorized_terms_hash=digest, amount_centavos=p["total"])
+        return reservation.claim(conn, p, now, available)
     return {"payment_id": pid, "status": status}

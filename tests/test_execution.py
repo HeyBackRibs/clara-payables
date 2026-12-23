@@ -1,0 +1,604 @@
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from hashlib import sha256
+from threading import Barrier
+from zoneinfo import ZoneInfo
+
+import pytest
+from flask import session
+from flask.testing import FlaskClient
+from psycopg import Connection, errors
+
+from payables import approvals, dispatch, reservation
+from payables.adapter import local_registry
+from payables.app import create_app
+from payables.db import connect
+from payables.seed import DEMO_USERS, seed
+
+NOW = datetime(2026, 12, 24, 12, tzinfo=ZoneInfo("America/Sao_Paulo"))
+CSRF = {"csrf_token": "private-execution-token"}
+CODE = "00090000010000000000000000000018616670000010001"
+FORM = {"payment_code": CODE, "expense_details": "private supplies"}
+
+
+def test_payment_key_is_bound_to_target_and_exact_authorized_payload():
+    p = {
+        "company_id": "clara-demo",
+        "payment_id": "p",
+        "authorized_terms_hash": "review",
+        "idempotency_key": "opaque",
+        "canonical_payment_code": CODE,
+        "payee_document": "00000000000002",
+        "settlement": NOW.date(),
+        "total": 9_007_199_254_740_993,
+    }
+    original = reservation.fingerprint(p)
+    assert reservation.payload(p)["amount_centavos"] == 9_007_199_254_740_993
+    for change in (
+        {"company_id": "other"},
+        {"payment_id": "other"},
+        {"authorized_terms_hash": "changed"},
+        {"total": 9_007_199_254_740_992},
+        {"settlement": NOW.date() + timedelta(days=1)},
+        {"payee_document": "00000000000003"},
+        {"canonical_payment_code": "00090000010000000000000000000026616700000009790"},
+    ):
+        assert reservation.fingerprint({**p, **change}) != original
+
+
+def _sign_in(client: FlaskClient, role: str) -> None:
+    user_id, email = DEMO_USERS[role]
+    with client.session_transaction() as session:
+        session.update(
+            company_id="clara-demo", user_id=user_id, email=email, role=role, **CSRF
+        )
+
+
+def _post(client: FlaskClient, path: str, **data) -> dict:
+    response = client.post(path, data={**CSRF, **data})
+    assert response.status_code == 200, response.json
+    return response.json
+
+
+@pytest.fixture
+def client(db: Connection, database_url: str):
+    seed(db)
+    db.execute("""
+        UPDATE global_flags SET ap_payment_execution_enabled = true;
+        UPDATE companies SET ap_payment_execution_enabled = true;
+    """)
+    db.commit()
+    app = create_app(database_url)
+    app.testing = True
+    app.config["QUOTE_CLOCK"] = lambda: NOW
+    client = app.test_client()
+    _sign_in(client, "operator")
+    yield client
+    private = [
+        CODE,
+        CSRF["csrf_token"],
+        FORM["expense_details"],
+        "Papelaria Demo",
+        "00000000000002",
+        "@clara.test",
+    ]
+    for pid, key in db.execute("SELECT payment_id, idempotency_key FROM payments"):
+        private.append(key)
+        drawer = client.get(f"/payments/{pid}/approval")
+        assert drawer.status_code == 200 and key not in drawer.text
+    for (row,) in db.execute("""
+        SELECT row_to_json(a)::text FROM boundary_audit_logs a
+        UNION ALL SELECT row_to_json(e)::text FROM outbox_events e
+    """):
+        assert all(secret not in row for secret in private)
+
+
+@pytest.fixture
+def auto(client: FlaskClient) -> FlaskClient:
+    _sign_in(client, "admin")
+    _post(client, "/approval-settings", approval_rule="none")
+    _sign_in(client, "operator")
+    return client
+
+
+def _review(client: FlaskClient) -> dict:
+    draft = _post(client, "/drafts")["draft_id"]
+    _post(client, f"/drafts/{draft}/lookup", **FORM)
+    _post(client, f"/drafts/{draft}/save", **FORM)
+    return _post(
+        client,
+        "/mock-registry/boletos/quote",
+        draft_id=draft,
+        canonical_payment_code=CODE,
+        timing="now",
+    )
+
+
+def _challenge(client: FlaskClient, review: dict, action: str = "submit") -> dict:
+    otp = _post(
+        client,
+        f"/payments/{review['payment_id']}/code",
+        action=action,
+        quote_id=review["quote_id"],
+    )
+    assert otp["execution_enabled"] is True
+    return {
+        "action": action,
+        "challenge_id": otp["challenge_id"],
+        "code": otp["mock_code"],
+    }
+
+
+def _blocked(client: FlaskClient) -> None:
+    draft = _post(client, "/drafts")["draft_id"]
+    result = client.post(f"/drafts/{draft}/lookup", data={**CSRF, **FORM})
+    assert (result.status_code, result.json["error"]) == (409, "BILL_UNAVAILABLE")
+
+
+def _outcome(db: Connection, outcome: str) -> None:
+    db.execute(
+        """INSERT INTO mock_payment_outcomes (company_id, bill_id, outcome)
+                  VALUES ('clara-demo', 'bill-1', %s)""",
+        (outcome,),
+    )
+    db.commit()
+
+
+def _update(db: Connection, pid: str, outcome: str) -> None:
+    db.execute(
+        """INSERT INTO mock_payment_updates (idempotency_key, outcome)
+                  SELECT idempotency_key, %s FROM payments WHERE payment_id = %s""",
+        (outcome, pid),
+    )
+    db.commit()
+
+
+def _evidence(
+    db: Connection,
+    pid: str,
+    *,
+    failure=None,
+    uncertain=None,
+    reversed_payment=False,
+    number=1,
+) -> None:
+    attempt, key, settled, decision, sent = db.execute(
+        """
+        SELECT attempt_id, idempotency_key, settled_at_sp, decision, dispatched_at_sp
+        FROM payments JOIN adapter_acceptance USING (company_id, idempotency_key)
+        WHERE payment_id = %s AND dispatch_state = 'TERMINAL' AND amount_centavos = 10210
+    """,
+        (pid,),
+    ).fetchone()
+    assert (decision, sent) == ("ACCEPTED", NOW)
+    assert (settled is None) == bool(failure)
+    expected = [
+        ("HOLD", 10210, 9790),
+        ("RELEASE", 10210, 20000) if failure else ("DEBIT", 10210, 9790),
+    ]
+    if reversed_payment:
+        expected.append(("REVERSAL", 10210, 20000))
+    assert db.execute(
+        """SELECT entry_type, amount_centavos, available_balance_after_centavos
+                         FROM ledger_entries WHERE payment_id = %s ORDER BY entry_type""",
+        (pid,),
+    ).fetchall() == sorted(expected)
+
+    statuses = [
+        "CLAIM_ACQUIRED",
+        "DISPATCH_STARTED",
+        "DEFINITIVE_FAILED" if failure else "CONFIRMED_PAID",
+    ]
+    events = [
+        "ap_payment_execution_attempted",
+        "ap_payment_failed" if failure else "ap_payment_settled",
+    ]
+    if uncertain:
+        # Both the initial response and the first status lookup were unresolved.
+        statuses.extend(["UNKNOWN_TIMEOUT", "UNKNOWN_TIMEOUT"])
+        if uncertain == "REGISTRY_TIMEOUT":
+            events.append("ap_payment_timeout_observed")
+    if reversed_payment:
+        statuses.append("REVERSED")
+        events.append("ap_payment_reversed")
+    rows = db.execute(
+        """
+        SELECT log_id, status, attempt_number, principal_centavos, fine_centavos, interest_centavos,
+               registry_quote_centavos, provider_outcome, rejection_code
+        FROM reconciliation_logs WHERE payment_id = %s
+    """,
+        (pid,),
+    ).fetchall()
+    assert Counter(row[1] for row in rows) == Counter(statuses)
+    opaque = sha256(key.encode()).hexdigest()
+    logged = {}
+    for log_id, status, n, principal, fine, interest, total, provider, error in rows:
+        assert (n, principal, fine, interest, total) == (number, 10001, 200, 9, 10210)
+        if status == "UNKNOWN_TIMEOUT":
+            assert provider == (
+                "PROVIDER_INTERNAL_ERROR"
+                if uncertain == "AMBIGUOUS_PROVIDER_ERROR"
+                else uncertain
+            )
+        elif status == "DEFINITIVE_FAILED":
+            assert (provider, error) == ("FAILED", failure)
+        logged[f"clara-demo:{log_id}"] = status
+    emitted = db.execute(
+        """
+        SELECT event_name, business_key, payload FROM outbox_events
+        WHERE payload->>'payment_id' = %s AND event_name IN ('ap_payment_execution_attempted',
+            'ap_payment_timeout_observed', 'ap_payment_settled', 'ap_payment_failed',
+            'ap_payment_reversed', 'ap_reconciliation_logged')
+    """,
+        (pid,),
+    ).fetchall()
+    assert Counter(row[0] for row in emitted) == Counter(
+        events + ["ap_reconciliation_logged"] * len(rows)
+    )
+    for name, business_key, payload in emitted:
+        if name == "ap_reconciliation_logged":
+            assert payload == {
+                "payment_id": pid,
+                "attempt_id": attempt,
+                "idempotency_key": opaque,
+                "status": logged[business_key],
+                "registry_quote_centavos": 10210,
+                "ledger_delta_centavos": 0,
+            }
+            continue
+        assert payload["bill_id"] == "bill-1"
+        if name == "ap_payment_reversed":
+            (reversal,) = db.execute(
+                "SELECT entry_id FROM ledger_entries WHERE payment_id = %s AND entry_type = 'REVERSAL'",
+                (pid,),
+            ).fetchone()
+            assert payload["reversal_entry_id"] == reversal
+            assert business_key == f"clara-demo:{reversal}"
+            assert payload["amount_centavos"] == 10210
+            continue
+        assert business_key == f"clara-demo:{attempt}"
+        assert (payload["attempt_id"], payload["attempt_number"]) == (attempt, number)
+        if name == "ap_payment_settled":
+            assert (payload["principal_centavos"], payload["amount_centavos"]) == (
+                10001,
+                10210,
+            )
+            assert datetime.fromisoformat(payload["settled_at_sp"]) == settled
+        elif name == "ap_payment_failed":
+            assert payload["rejection_code"] == failure
+            assert payload["external_paid_from"] == (
+                "other_bank" if failure == "ALREADY_PAID_ELSEWHERE" else None
+            )
+        else:
+            assert payload["idempotency_key"] == opaque
+            if name == "ap_payment_execution_attempted":
+                assert (
+                    payload["requested_date"]
+                    == payload["effective_settlement_date"]
+                    == "2026-12-24"
+                )
+                assert (
+                    payload["rail"] == "boleto"
+                    and payload["pix_entitlement_verified_at_dispatch"] is False
+                )
+                assert (
+                    payload["cost_event_id"]
+                    and payload["clearing_cogs_centavos"] is None
+                )
+
+
+@pytest.mark.preflight
+def test_auto_pay_overdue_once_and_reverse_once(
+    auto: FlaskClient, db: Connection
+) -> None:
+    review = _review(auto)
+    pid = review["payment_id"]
+    otp = _challenge(auto, review)
+    for _ in range(2):
+        assert _post(auto, f"/payments/{pid}/confirm", **otp) == {
+            "payment_id": pid,
+            "status": "PAID",
+        }
+    assert _post(auto, f"/payments/{pid}/reconcile")["status"] == "PAID"
+    _evidence(db, pid)
+    _blocked(auto)
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(hours=1)
+    _update(db, pid, "REVERSED")
+    for _ in range(2):
+        assert _post(auto, f"/payments/{pid}/reconcile") == {
+            "payment_id": pid,
+            "status": "REVERSED",
+        }
+    _evidence(db, pid, reversed_payment=True)
+    assert db.execute("SELECT status, settled_at_sp FROM payments").fetchall() == [
+        ("REVERSED", NOW)
+    ]
+    _blocked(auto)
+
+
+@pytest.mark.preflight
+def test_designated_approval_concurrent_replay(
+    client: FlaskClient, db: Connection
+) -> None:
+    review = _review(client)
+    pid = review["payment_id"]
+    path = f"/payments/{pid}/confirm"
+    submit = _challenge(client, review)
+    assert _post(client, path, **submit)["status"] == "PENDING_APPROVAL"
+    assert db.execute(
+        "SELECT attempt_id, authorized_at_sp FROM payments"
+    ).fetchall() == [(None, None)]
+    assert not db.execute("""SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL
+        UNION ALL SELECT 1 FROM adapter_acceptance UNION ALL SELECT 1 FROM reconciliation_logs""").fetchone()
+    _sign_in(client, "approver")
+    approve = _challenge(client, review, "approve")
+    barrier = Barrier(2, timeout=5)
+
+    def confirm():
+        peer = client.application.test_client()
+        _sign_in(peer, "approver")
+        barrier.wait()
+        return _post(peer, path, **approve)["status"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(confirm) for _ in range(2)]
+        results = [future.result(timeout=10) for future in futures]
+    assert "PAID" in results and set(results) <= {"PROCESSING", "PAID"}
+    assert _post(client, path, **approve)["status"] == "PAID"
+    assert db.execute(
+        "SELECT requester_user_id, approved_by_user_id FROM payments"
+    ).fetchall() == [("demo-001", "demo-002")]
+    for (row,) in db.execute("""SELECT row_to_json(a)::text FROM boundary_audit_logs a
+                                UNION ALL SELECT row_to_json(e)::text FROM outbox_events e"""):
+        assert all(f'"{otp["code"]}"' not in row for otp in (submit, approve))
+    _evidence(db, pid)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "EXPIRED_OR_CANCELED_BOLETO",
+        "INVALID_PAYEE_DATA",
+        "AMOUNT_CHANGED",
+        "ALREADY_PAID_ELSEWHERE",
+        "PROVIDER_INTERNAL_ERROR",
+    ],
+)
+def test_pay_refusal_releases_once(
+    auto: FlaskClient, db: Connection, failure: str
+) -> None:
+    _outcome(db, failure)
+    review = _review(auto)
+    pid = review["payment_id"]
+    otp = _challenge(auto, review)
+    expected = {"payment_id": pid, "status": "FAILED", "rejection_code": failure}
+    assert _post(auto, f"/payments/{pid}/confirm", **otp) == expected
+    assert _post(auto, f"/payments/{pid}/reconcile") == expected
+    _evidence(db, pid, failure=failure)
+    external = failure == "ALREADY_PAID_ELSEWHERE"
+    assert db.execute(
+        "SELECT bill_id, paid_from, detected_source FROM bill_external_settlements"
+    ).fetchall() == ([("bill-1", "other_bank", "registry_pay")] if external else [])
+    if external:
+        _blocked(auto)
+    elif failure == "PROVIDER_INTERNAL_ERROR":
+        db.execute("DELETE FROM mock_payment_outcomes")
+        db.commit()
+        replacement = _review(auto)
+        other = replacement["payment_id"]
+        stale = auto.post(f"/payments/{other}/confirm", data={**CSRF, **otp})
+        assert stale.status_code == 409
+        fresh = _challenge(auto, replacement)
+        assert (
+            replacement["quote_id"] != review["quote_id"]
+            and fresh["challenge_id"] != otp["challenge_id"]
+        )
+        assert _post(auto, f"/payments/{other}/confirm", **fresh)["status"] == "PAID"
+        assert db.execute(
+            "SELECT payment_id, supersedes_payment_id FROM payments WHERE status = 'PAID'"
+        ).fetchall() == [(other, pid)]
+        assert _post(auto, f"/payments/{pid}/confirm", **otp) == expected
+        _evidence(db, pid, failure=failure)
+        _evidence(db, other, number=2)
+
+
+@pytest.mark.parametrize(
+    "uncertain,final",
+    [
+        ("PROCESSING", "PAID"),
+        ("REGISTRY_TIMEOUT", "PAID"),
+        ("AMBIGUOUS_PROVIDER_ERROR", "INVALID_PAYEE_DATA"),
+    ],
+)
+def test_reconcile_original_key_while_disabled(
+    auto: FlaskClient, db: Connection, uncertain: str, final: str
+) -> None:
+    _outcome(db, uncertain)
+    review = _review(auto)
+    pid = review["payment_id"]
+    otp = _challenge(auto, review)
+    for _ in range(2):
+        assert _post(auto, f"/payments/{pid}/confirm", **otp)["status"] == "PROCESSING"
+    db.execute("""UPDATE global_flags SET ap_payment_execution_enabled = false;
+                  UPDATE companies SET ap_payment_execution_enabled = false;""")
+    db.commit()
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(minutes=10)
+    path = f"/payments/{pid}/reconcile"
+    assert _post(auto, path)["status"] == "PROCESSING"
+    assert db.execute("SELECT status, dispatch_state FROM payments").fetchall() == [
+        ("PROCESSING", "DISPATCH_SENT_UNKNOWN")
+    ]
+    assert db.execute(
+        "SELECT entry_type, amount_centavos FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchall() == [("HOLD", 10210)]
+    _blocked(auto)
+    _update(db, pid, final)
+    failure = None if final == "PAID" else final
+    for _ in range(2):
+        assert _post(auto, path)["status"] == ("FAILED" if failure else "PAID")
+    _evidence(db, pid, uncertain=uncertain, failure=failure)
+
+
+def _reserve(auto, dsn):
+    # Stop at the commit boundary, before the Flask route would call send().
+    review = _review(auto)
+    pid = review["payment_id"]
+    challenge = _challenge(auto, review)
+    with auto.application.test_request_context(
+        method="POST", data={**CSRF, **challenge}
+    ):
+        user, email = DEMO_USERS["operator"]
+        session.update(
+            company_id="clara-demo", user_id=user, email=email, role="operator"
+        )
+        with connect(dsn) as conn:
+            claim = approvals.handle(conn, "clara-demo", "confirm", pid)
+        assert isinstance(claim, reservation.Claim)
+    return claim
+
+
+def _start(auto, dsn, claim):
+    with auto.application.app_context(), connect(dsn) as conn:
+        payload, stopped = dispatch.start(conn, "clara-demo", claim)
+        assert not stopped
+        return payload
+
+
+def test_adapter_replay_after_lost_acknowledgment(auto, db, database_url):
+    claim = _reserve(auto, database_url)
+    request = _start(auto, database_url, claim)
+    key = request["idempotency_key"]
+    registry = local_registry(database_url, "clara-demo", lambda: NOW)
+    headers = {"X-Dispatch-Owner": claim.owner}
+    pay = "/mock-registry/boletos/pay"
+    assert registry.post(pay, json=request).json == {"error": "DISPATCH_NOT_OWNED"}
+    for change, error in (
+        ({"canonical_payment_code": "1" * 48}, "UNSUPPORTED_UTILITY_BILL"),
+        ({"canonical_payment_code": CODE[:-1]}, "INVALID_PAYMENT_CODE"),
+        ({"rail": "pix"}, "PIX_RAIL_DISABLED"),
+        ({"payee_document": "00000000000001"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
+        ({"settlement_date": "2026-12-28"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
+        ({"amount_centavos": 10209}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
+    ):
+        denial = registry.post(pay, json={**request, **change}, headers=headers)
+        assert (denial.status_code, denial.json["error"]) == (409, error)
+    assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
+    accepted = registry.post(pay, json=request, headers=headers)
+    assert accepted.json["status"] == "PAID" and accepted.json["idempotency_key"] == key
+    _outcome(db, "INVALID_PAYEE_DATA")
+    assert registry.post(pay, json=request, headers=headers).json == accepted.json
+    conflict = registry.post(
+        pay, json={**request, "amount_centavos": 10211}, headers=headers
+    )
+    assert conflict.json == {"error": "IDEMPOTENCY_PAYLOAD_CONFLICT"}
+    assert db.execute("SELECT status,dispatch_state FROM payments").fetchall() == [
+        ("PROCESSING", "DISPATCHING")
+    ]
+    assert db.execute(
+        "SELECT entry_type FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchall() == [("HOLD",)]
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute(
+            "INSERT INTO mock_payment_updates (idempotency_key,outcome) VALUES (%s,'INVALID_PAYEE_DATA')",
+            (key,),
+        )
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+    db.commit()
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(minutes=2)
+    assert _post(auto, f"/payments/{claim.payment_id}/reconcile")["status"] == "PAID"
+    _evidence(db, claim.payment_id)
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize(
+    "stop,reason",
+    [
+        ("expiry", "DISPATCH_FENCED_UNSENT"),
+        ("cutoff", "AMOUNT_CHANGED"),
+        ("drift", "AMOUNT_CHANGED"),
+        ("pause", "EXECUTION_PAUSED_BY_FLAG"),
+        ("missing", "CALENDAR_UNAVAILABLE"),
+    ],
+)
+def test_owner_cannot_send_after_stop(auto, db, database_url, started, stop, reason):
+    cutoff = NOW.replace(hour=17)
+    auto.application.config["QUOTE_CLOCK"] = lambda: cutoff
+    claim = _reserve(auto, database_url)
+    payload = _start(auto, database_url, claim) if started else None
+    path = f"/payments/{claim.payment_id}/reconcile"
+    if stop == "pause":
+        db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+    elif stop == "drift":
+        db.execute("UPDATE bills SET fine_centavos=201 WHERE bill_id='bill-1'")
+    elif stop == "missing":
+        db.execute("DELETE FROM provider_calendar WHERE business_date='2026-12-24'")
+    db.commit()
+    if stop == "expiry":
+        assert _post(auto, path)["status"] == "PROCESSING"
+        assert db.execute(
+            "SELECT entry_type FROM ledger_entries WHERE payment_id IS NOT NULL"
+        ).fetchall() == [("HOLD",)]
+        auto.application.config["QUOTE_CLOCK"] = lambda: cutoff + timedelta(seconds=30)
+        assert _post(auto, path)["status"] == "FAILED"
+    elif stop == "cutoff":
+        auto.application.config["QUOTE_CLOCK"] = lambda: cutoff + timedelta(seconds=1)
+    registry = local_registry(
+        database_url, "clara-demo", auto.application.config["QUOTE_CLOCK"]
+    )
+    if started:
+        rejected = registry.post(
+            "/mock-registry/boletos/pay",
+            json=payload,
+            headers={"X-Dispatch-Owner": claim.owner},
+        )
+        assert rejected.json == {"error": "DISPATCH_FENCED_UNSENT"}
+    else:
+        with auto.application.app_context():
+            assert (
+                dispatch.send(database_url, registry, "clara-demo", claim)["status"]
+                == "FAILED"
+            )
+    assert _post(auto, path) == {
+        "payment_id": claim.payment_id,
+        "status": "FAILED",
+        "rejection_code": reason,
+    }
+    assert db.execute("SELECT decision FROM adapter_acceptance").fetchall() == [
+        ("FENCED_UNSENT",)
+    ]
+    assert db.execute("""
+        SELECT entry_type, amount_centavos, available_balance_after_centavos FROM ledger_entries
+        WHERE payment_id IS NOT NULL ORDER BY entry_type
+    """).fetchall() == [("HOLD", 10210, 9790), ("RELEASE", 10210, 20000)]
+    assert db.execute("""
+        SELECT registry_quote_centavos FROM reconciliation_logs WHERE status='DEFINITIVE_FAILED'
+    """).fetchall() == [(10211 if stop == "drift" else 10210,)]
+    assert not db.execute(
+        "SELECT FROM outbox_events WHERE event_name='ap_payment_execution_attempted'"
+    ).fetchone()
+
+
+def test_rolled_pay_now_waits_for_authorized_business_date(auto, db):
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(hour=17, second=1)
+    review = _review(auto)
+    assert (review["settlement_date"], review["quote_centavos"]) == (
+        "2026-12-28",
+        "10222",
+    )
+    path = f"/payments/{review['payment_id']}"
+    assert (
+        _post(auto, f"{path}/confirm", **_challenge(auto, review))["status"]
+        == "PROCESSING"
+    )
+    assert db.execute(
+        "SELECT entry_type, amount_centavos FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchall() == [("HOLD", 10222)]
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(day=28)
+    assert _post(auto, f"{path}/reconcile")["status"] == "PAID"
+    assert db.execute("SELECT settled_at_sp::date::text FROM payments").fetchall() == [
+        ("2026-12-28",)
+    ]
+    assert db.execute(
+        "SELECT amount_centavos FROM ledger_entries WHERE entry_type='DEBIT'"
+    ).fetchall() == [(10222,)]
