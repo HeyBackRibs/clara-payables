@@ -281,9 +281,25 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
   const outFile = path.join(tmpDir, 'last-message.md');
   try {
     const args = [
-      'exec', '--sandbox', 'read-only', '--ignore-user-config', '--ignore-rules',
+      'exec', '--strict-config', '--ignore-user-config', '--ignore-rules',
       '--ephemeral', '--skip-git-repo-check', '--color', 'never', '-o', outFile, '-m', model,
+      // --sandbox read-only would override this profile and permit reads of the runner's HOME.
+      '-c', 'default_permissions="headgate"',
+      '-c', 'permissions.headgate.filesystem={":root"="deny",":minimal"="read",":tmpdir"="deny",":slash_tmp"="deny",":workspace_roots"="read"}',
+      '-c', 'project_doc_max_bytes=0',
+      '-c', 'permissions.headgate.network.enabled=false',
+      '-c', 'approval_policy="never"',
+      '-c', 'web_search="disabled"',
+      '-c', 'mcp_servers={}',
+      '-c', 'features.skip_host_skill_discovery=true',
     ];
+    for (const feature of [
+      'shell_tool', 'unified_exec', 'code_mode', 'request_permissions_tool',
+      'computer_use', 'browser_use', 'plugins', 'apps', 'hooks', 'multi_agent', 'multi_agent_v2',
+      'view_image', 'image_generation', 'memories',
+    ]) {
+      args.push('-c', `features.${feature}=false`);
+    }
     if (effort) args.push('-c', `model_reasoning_effort="${normalizeEffort(effort)}"`);
     args.push('-c', 'service_tier="fast"');
     const res = await spawn('codex', args, {

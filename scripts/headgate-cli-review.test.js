@@ -46,9 +46,24 @@ function claudeResult(result, model = 'claude-sonnet-5-6', overrides = {}) {
 
 function assertFastCodex(args, effort) {
   assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.3-astra');
-  assert.deepEqual(args.filter((_, i) => args[i - 1] === '-c'), [
+  assert.ok(!args.includes('--sandbox'));
+  for (const flag of ['--strict-config', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--skip-git-repo-check']) {
+    assert.ok(args.includes(flag));
+  }
+  const config = args.filter((_, i) => args[i - 1] === '-c');
+  assert.deepEqual(config.sort(), [
     `model_reasoning_effort="${effort}"`, 'service_tier="fast"',
-  ]);
+    'default_permissions="headgate"',
+    'permissions.headgate.filesystem={":root"="deny",":minimal"="read",":tmpdir"="deny",":slash_tmp"="deny",":workspace_roots"="read"}',
+    'project_doc_max_bytes=0',
+    'permissions.headgate.network.enabled=false', 'approval_policy="never"',
+    'web_search="disabled"', 'mcp_servers={}', 'features.skip_host_skill_discovery=true',
+    'features.shell_tool=false', 'features.unified_exec=false', 'features.code_mode=false',
+    'features.request_permissions_tool=false', 'features.computer_use=false',
+    'features.browser_use=false', 'features.plugins=false', 'features.apps=false', 'features.hooks=false',
+    'features.multi_agent=false', 'features.multi_agent_v2=false', 'features.view_image=false', 'features.image_generation=false',
+    'features.memories=false',
+  ].sort());
 }
 
 // Minimal HeadGate run-fast-review.js helper stub matching upstream exports.
@@ -314,7 +329,39 @@ test('Claude Code rejects a successful verdict from a different model without fa
   assert.equal(res.event, 'REQUEST_CHANGES');
 });
 
-test('standard runs GPT 6.3 Astra xhigh Fast via Codex with read-only sandbox', async () => {
+test('native Codex sandbox can read a workspace file but not a sibling sentinel', t => {
+  if (process.platform !== 'darwin' || spawnSync('codex', ['--version']).error?.code === 'ENOENT') {
+    return t.skip('requires the native macOS Codex CLI');
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-canary-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  const outside = path.join(root, 'sentinel');
+  fs.writeFileSync(outside, 'outside');
+  return cli.invokeCodex({
+    env: { HOME: home, PATH: process.env.PATH, TMPDIR: os.tmpdir() },
+    prompt: 'unused', model: 'gpt-6.3-astra', effort: 'xhigh', timeoutMs: 5000,
+    spawn(cmd, args, opts) {
+      const profile = args.flatMap((arg, i) => arg === '-c' &&
+        (args[i + 1].startsWith('default_permissions=') || args[i + 1].startsWith('permissions.'))
+        ? ['-c', args[i + 1]] : []);
+      const cat = file => spawnSync(cmd, ['sandbox', ...profile, '-P', 'headgate', '--', '/bin/cat', file],
+        { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: 5000 });
+      fs.writeFileSync(path.join(opts.cwd, 'control'), 'inside');
+      const inside = cat('control');
+      assert.equal(inside.status, 0, inside.stderr);
+      assert.equal(inside.stdout, 'inside');
+      const denied = cat(outside);
+      assert.notEqual(denied.status, 0);
+      assert.equal(denied.stdout, '');
+      assert.match(denied.stderr, /Operation not permitted|Permission denied/);
+      return inside;
+    },
+  });
+});
+
+test('standard runs GPT 6.3 Astra xhigh Fast with Codex reads confined to an empty workspace', async () => {
   let seenCmd = null;
   let seenEnv = null;
   const expected = { repository, prNumber: 24, headSha: 'std1234' };
@@ -333,10 +380,6 @@ test('standard runs GPT 6.3 Astra xhigh Fast via Codex with read-only sandbox', 
       seenEnv = opts.env;
       assert.notEqual(opts.cwd, process.cwd());
       assert.deepEqual(fs.readdirSync(opts.cwd), []);
-      assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
-      for (const flag of ['--ignore-user-config', '--ignore-rules', '--ephemeral', '--skip-git-repo-check']) {
-        assert.ok(args.includes(flag));
-      }
       const outFile = args[args.indexOf('-o') + 1];
       fs.writeFileSync(outFile, '## Verdict: APPROVE\n\n## Findings\n\nNo findings.\n', 'utf8');
       return { status: 0, stdout: '', stderr: '' };
