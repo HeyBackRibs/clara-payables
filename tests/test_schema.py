@@ -91,7 +91,7 @@ def test_same_bill_id_does_not_authorize_foreign_links(db: Connection) -> None:
     rejects(
         db,
         errors.ForeignKeyViolation,
-        "UPDATE payments SET approved_by_user_id = 'bob'",
+        "UPDATE payments SET approved_by_user_id = 'bob', approved_at_sp = now()",
     )
     db.execute("""
         INSERT INTO invoices VALUES ('a', 'invoice', '00000000000000', 'Supplier', '1', '2026-05-01', 100);
@@ -111,6 +111,39 @@ def test_same_bill_id_does_not_authorize_foreign_links(db: Connection) -> None:
         UPDATE bills SET installment_id = 'part' WHERE company_id = 'b'
     """,
     )
+
+
+def test_approval_evidence_requires_designated_non_requester(db: Connection) -> None:
+    db.execute(PAYMENT, ("a", "p", None, "alice", "key", "DRAFT", None, None))
+    db.execute("""
+        INSERT INTO users (company_id, user_id, email, role, password_hash)
+        VALUES ('a', 'amy', 'amy@clara.test', 'approver', 'disabled'),
+               ('a', 'ada', 'ada@clara.test', 'admin', 'disabled')
+    """)
+    for table in ("payments", "payment_batches"):
+        update = f"UPDATE {table} SET "
+        db.execute(update + "approval_rule_snapshot = 'none'")
+        db.execute(
+            f"{update}approval_rule_snapshot = 'one_approver', "
+            "designated_approver_id = 'amy', status = 'PENDING_APPROVAL'"
+        )
+        for change in (
+            "approved_by_user_id = 'amy'",
+            "approved_at_sp = now()",
+            "approved_by_user_id = 'ada', approved_at_sp = now()",
+            "designated_approver_id = 'alice', approved_by_user_id = 'alice', approved_at_sp = now()",
+        ):
+            rejects(db, errors.CheckViolation, update + change)
+        db.execute(
+            f"{update}approved_by_user_id = 'amy', approved_at_sp = now(), status = 'SCHEDULED'"
+        )
+
+
+def test_batch_preserves_first_invalidation(db: Connection) -> None:
+    invalidate = "UPDATE payment_batches SET authorization_invalidated_at_sp = %s"
+    db.execute(invalidate, ("2026-06-01 08:00-03",))
+    rejects(db, errors.CheckViolation, invalidate, None)
+    rejects(db, errors.CheckViolation, invalidate, "2026-06-01 08:01-03")
 
 
 def test_boleto_identity_and_excluded_rails(db: Connection) -> None:
@@ -191,6 +224,49 @@ def test_claim_survives_retry_wait_and_settlement_but_not_failure(
     )
 
 
+def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> None:
+    db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "first", None))
+    replacement = ("a", "q", "batch", "alice", "other", "PROCESSING", "second", "p")
+    for state in ("RESERVED_UNSENT", "DISPATCHING", "DISPATCH_SENT_UNKNOWN"):
+        db.execute("UPDATE payments SET dispatch_state = %s", (state,))
+        for status in ("FAILED", "CANCELED", "REJECTED", "PAID", "RETRY_SCHEDULED"):
+            rejects(
+                db, errors.CheckViolation, "UPDATE payments SET status = %s", status
+            )
+        rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
+    for change in (
+        "dispatch_state = NULL",
+        "dispatch_state = NULL, status = 'FAILED'",
+        "dispatch_state = 'RESERVED_UNSENT'",
+        "company_id = 'b', requester_user_id = 'bob'",
+        "dispatch_state = 'TERMINAL'",
+        "dispatch_state = 'TERMINAL', status = 'CANCELED'",
+    ):
+        rejects(db, errors.CheckViolation, "UPDATE payments SET " + change)
+    rejects(db, errors.CheckViolation, "DELETE FROM payments")
+    rejects(db, errors.UniqueViolation, PAYMENT, *replacement)
+    db.execute("UPDATE payments SET dispatch_state = 'TERMINAL', status = 'FAILED'")
+    db.execute(PAYMENT, replacement)
+    db.execute("""
+        UPDATE payments SET dispatch_state = 'DISPATCHING' WHERE payment_id = 'q';
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID', settled_at_sp = now()
+        WHERE payment_id = 'q';
+    """)
+    rejects(
+        db,
+        errors.UniqueViolation,
+        PAYMENT,
+        "a",
+        "r",
+        None,
+        "alice",
+        "third",
+        "PROCESSING",
+        "third",
+        None,
+    )
+
+
 def test_ledger_exact_money_and_single_hold_resolution(db: Connection) -> None:
     db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "attempt", None))
     movement = "INSERT INTO ledger_entries VALUES (%s, 'a', %s, %s, %s, 0, now())"
@@ -208,6 +284,30 @@ def test_ledger_exact_money_and_single_hold_resolution(db: Connection) -> None:
     rejects(db, errors.UniqueViolation, movement, "release", "p", "RELEASE", 100)
     rejects(db, errors.CheckViolation, "UPDATE ledger_entries SET amount_centavos = 1")
     rejects(db, errors.CheckViolation, "DELETE FROM ledger_entries")
+
+
+def test_external_settlement_is_append_only(db: Connection) -> None:
+    db.execute("""
+        INSERT INTO bill_external_settlements
+        VALUES ('s', 'a', 'bill', 'other_bank', 'registry_quote', now(), now())
+    """)
+    rejects(
+        db,
+        errors.CheckViolation,
+        "UPDATE bill_external_settlements SET detected_source = 'csv_import'",
+    )
+    rejects(db, errors.CheckViolation, "DELETE FROM bill_external_settlements")
+    rejects(db, errors.CheckViolation, "TRUNCATE bill_external_settlements")
+
+
+def test_adapter_acceptance_requires_dispatch_time_and_request(db: Connection) -> None:
+    db.execute(PAYMENT, ("a", "p", None, "alice", "key", "PROCESSING", "attempt", None))
+    decision = "INSERT INTO adapter_acceptance VALUES ('key', 'a', %s, now(), %s, %s)"
+    dispatched = "2026-06-01 08:00-03"
+    for outcome in ("ACCEPTED", "FENCED_UNSENT"):
+        rejects(db, errors.CheckViolation, decision, outcome, None, "{}")
+        rejects(db, errors.CheckViolation, decision, outcome, dispatched, None)
+    db.execute(decision, ("ACCEPTED", dispatched, "{}"))
 
 
 def test_append_only_evidence_and_adapter_fence(db: Connection) -> None:
