@@ -279,6 +279,28 @@ test('Claude Code runs Sonnet 5.6 with low effort for trivial and medium for fas
   }
 });
 
+test('Claude Code event arrays require a single successful terminal result from the requested model', async () => {
+  const model = 'claude-sonnet-5-6';
+  const events = [
+    { type: 'system', subtype: 'init' },
+    { type: 'assistant', message: { content: [{ type: 'text', text: '## Verdict: APPROVE' }] } },
+    { type: 'rate_limit_event' },
+  ];
+  const verdict = '## Verdict: REQUEST_CHANGES';
+  const result = JSON.parse(claudeResult(verdict, model).stdout);
+  const invoke = (...tail) => cli.invokeClaude({
+    prompt: 'diff', model, effort: 'low', timeoutMs: 60_000, env: {},
+    spawn: () => ({ status: 0, stdout: JSON.stringify([...events, ...tail]), stderr: '' }),
+  });
+
+  assert.equal(await invoke(result), verdict);
+  await assert.rejects(invoke(), /Claude Code did not complete/);
+  await assert.rejects(invoke(result, result), /Claude Code did not complete/);
+  await assert.rejects(invoke(result, events.at(-1)), /Claude Code did not complete/);
+  await assert.rejects(invoke({ ...result, is_error: true }), /Claude Code did not complete/);
+  await assert.rejects(invoke({ ...result, modelUsage: { 'claude-opus-5-6': {} } }), /did not use the requested model/);
+});
+
 test('Claude Code rejects a successful verdict from a different model without fallback', async () => {
   const expected = makeExpected('sha_wrong_model');
   const seen = [];

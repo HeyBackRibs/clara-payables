@@ -321,8 +321,11 @@ async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spa
     });
     if (res.error) throw res.error;
     if (res.status !== 0) throw new ReviewFailure(`claude exited ${res.status}`);
-    const reply = JSON.parse(res.stdout);
-    if (reply.type !== 'result' || reply.subtype !== 'success' || reply.is_error !== false ||
+    const output = JSON.parse(res.stdout);
+    // Claude may include an event stream. Never accept an intermediate or ambiguous verdict.
+    const reply = Array.isArray(output) ? output.at(-1) : output;
+    if (reply?.type !== 'result' || reply.subtype !== 'success' || reply.is_error !== false ||
+        (Array.isArray(output) && output.findIndex(event => event?.type === 'result') !== output.length - 1) ||
         typeof reply.result !== 'string' || !reply.result.trim()) {
       throw new ReviewFailure('Claude Code did not complete the review');
     }
