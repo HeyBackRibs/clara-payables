@@ -21,27 +21,67 @@ export function reviewPolicy() {
     'HEAD:scripts/headgate-cli-review.js', 'HEAD:scripts/mac-runner'], { encoding: 'utf8' }).trimEnd().split('\n');
 }
 
-export function snapshot(pr, pulls, reviews, { policy, canApprove = allowed, env = process.env }) {
+const validId = id => Number.isSafeInteger(id) && id > 0;
+
+function ownerCommand(pr, comments) {
+  const base = pr.base?.repo;
+  const owner = base?.owner;
+  const head = pr.head.sha;
+  if (base?.full_name !== 'HeyBackRibs/clara-payables' || base.private !== true ||
+      owner?.type !== 'User' || owner.login !== 'HeyBackRibs' || !validId(owner.id) ||
+      !/^[a-f0-9]{40}$/.test(head)) return null;
+  const isOwner = user => user?.type === 'User' && user.login === owner.login && user.id === owner.id;
+  if (!isOwner(pr.user)) return null;
+
+  let latest = null;
+  for (const c of comments(pr.number)) {
+    if (c.body !== `/headgate approve ${head}` || !validId(c.id) || !isOwner(c.user) ||
+        c.author_association !== 'OWNER' || c.performed_via_github_app !== null ||
+        c.created_at !== c.updated_at || typeof c.created_at !== 'string' ||
+        !Number.isFinite(Date.parse(c.created_at))) continue;
+    if (!latest || c.created_at > latest.created_at ||
+        (c.created_at === latest.created_at && c.id > latest.id)) latest = c;
+  }
+  return latest && { id: latest.id, login: owner.login, head, created_at: latest.created_at };
+}
+
+export function snapshot(pr, pulls, reviews, { policy, canApprove = allowed, env = process.env,
+  comments = number => pages(`issues/${number}/comments`) }) {
   const peers = pulls.filter(p => p.head.sha === pr.head.sha).map(p => p.number).sort();
   const ambiguous = peers.length !== 1 || peers[0] !== pr.number;
   const permissions = new Map();
+  const permitted = login => {
+    if (!permissions.has(login)) permissions.set(login, canApprove(login));
+    return permissions.get(login) === true;
+  };
+  let ownerApproval = null;
   const hash = createHash('sha256').update(JSON.stringify(peers));
   if (!ambiguous) {
     const routes = ['trivial', 'fast-standard', 'standard', 'complex']
       .map(complexity => cli.resolveExecutionPlan({ complexity, env }).targets);
     hash.update(JSON.stringify([pr.head.sha, overrides(pr), policy, routes]));
+    let latestApp;
     for (const r of reviews) {
       if (r.state === 'PENDING') continue;
       const login = r.user?.login;
-      if (login && r.user.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED'].includes(r.state) &&
-          !permissions.has(login)) permissions.set(login, canApprove(login));
+      if (login && r.user.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) permitted(login);
+      if (r.commit_id === pr.head.sha && r.user?.type === 'Bot' && login === 'headgate-code-reviewer[bot]' &&
+          r.submitted_at && (!latestApp || r.submitted_at > latestApp.submitted_at ||
+            (r.submitted_at === latestApp.submitted_at && r.id > latestApp.id))) latestApp = r;
       hash.update(JSON.stringify([r.id, r.state, r.commit_id, r.submitted_at, login, r.user?.type,
         r.author_association, !!r.performed_via_github_app, r.body]));
+    }
+    if (latestApp?.state === 'COMMENTED') {
+      const command = ownerCommand(pr, comments);
+      if (command && permitted(command.login)) {
+        ownerApproval = command;
+        hash.update(JSON.stringify([pr.user.id, ownerApproval]));
+      }
     }
     hash.update(JSON.stringify([...permissions]));
   }
   // The human gate must consume exactly the authorization evidence behind the stamp.
-  return { ambiguous, stamp: hash.digest('hex'), canApprove: login => permissions.get(login) === true };
+  return { ambiguous, stamp: hash.digest('hex'), ownerApproval, canApprove: login => permissions.get(login) === true };
 }
 
 export function replayTargets(pulls, reviews, status, options) {

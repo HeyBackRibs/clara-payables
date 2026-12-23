@@ -99,7 +99,7 @@ export function contributors(commits, activity, head) {
   return null;
 }
 
-export function decideGate({ risk, bot, reviews, head, author, canApprove, contributors, reconciledReviewId }) {
+export function decideGate({ risk, bot, reviews, head, author, canApprove, contributors, reconciledReviewId, ownerApproval }) {
   if (!head || !author || !['R0', 'R1', 'R2', 'R3'].includes(risk)) {
     return failure('Missing or invalid HeadGate context');
   }
@@ -109,18 +109,23 @@ export function decideGate({ risk, bot, reviews, head, author, canApprove, contr
 
   let latestBot;
   let terminalBot;
+  let requestedChanges = false;
+  let independentCandidate = false;
   const humans = new Map();
   for (const review of reviews) {
     const { user, state, submitted_at: time } = review;
     if (state === 'PENDING' || !user?.login) continue;
     if (user.login === headgate && user.type === 'Bot' && review.commit_id === head) {
       if (!latestBot || time >= latestBot.submitted_at) latestBot = review;
+      if (state === 'CHANGES_REQUESTED') requestedChanges = true;
       if (['APPROVED', 'CHANGES_REQUESTED'].includes(state) &&
           (!terminalBot || time >= terminalBot.submitted_at)) terminalBot = review;
       continue;
     }
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(state)) continue;
     const login = user.login.toLowerCase();
+    if (state === 'APPROVED' && user.type === 'User' && review.commit_id === head &&
+        login !== author.toLowerCase()) independentCandidate = true;
     // headgatectl's approval mirror is not a human sign-off, even under a user token.
     if (review.state === 'APPROVED' && review.body?.trim() === 'HeadGate approved this PR.') continue;
     if (user.type !== 'User' || login.endsWith('[bot]') ||
@@ -137,19 +142,28 @@ export function decideGate({ risk, bot, reviews, head, author, canApprove, contr
     return failure('Awaiting a clean HeadGate review on the current head');
   }
 
-  if (risk === 'R3' && !(contributors instanceof Set)) return failure('Cannot verify R3 contributor identities');
+  const ownerEligible = held && latestBot.state === 'COMMENTED' && (!requestedChanges || reconciled) &&
+    author.toLowerCase() === 'heybackribs' && /^[0-9a-f]{40}$/.test(head);
+  const signed = ownerEligible && Number.isSafeInteger(ownerApproval?.id) && ownerApproval.id > 0 &&
+    ownerApproval.head === head && ownerApproval.login?.toLowerCase() === author.toLowerCase() &&
+    typeof ownerApproval.created_at === 'string' && Date.parse(ownerApproval.created_at) > reviewedAt &&
+    canApprove(ownerApproval.login) === true;
+  const traced = contributors instanceof Set;
   let approved = false;
   for (const [login, review] of humans) {
     // A push invalidates an approval, not an outstanding request for changes.
     if (review.state === 'CHANGES_REQUESTED') {
       if (canApprove(review.user.login) === true) return failure('Reviewer requested changes');
-    } else if (risk === 'R3' && review.state === 'APPROVED' && review.commit_id === head &&
+    } else if (risk === 'R3' && !signed && traced && review.state === 'APPROVED' && review.commit_id === head &&
                login !== author.toLowerCase() && !contributors.has(login) &&
                Date.parse(review.submitted_at) > reviewedAt && canApprove(review.user.login) === true) {
       approved = true;
     }
   }
   if (risk !== 'R3') return { state: 'success', description: bot.description };
-  if (!approved) return failure('R3 requires independent approval after HeadGate on the current head');
-  return { state: 'success', description: 'HeadGate and independent R3 review passed' };
+  if (signed) return { state: 'success', description: 'HeadGate and owner R3 sign-off passed' };
+  if (approved) return { state: 'success', description: 'HeadGate and independent R3 review passed' };
+  if (!traced && (!ownerEligible || independentCandidate)) return failure('Cannot verify R3 contributor identities');
+  if (ownerEligible) return failure(`R3 requires independent approval or an owner PR comment: /headgate approve ${head}`);
+  return failure('R3 requires independent approval after HeadGate on the current head');
 }

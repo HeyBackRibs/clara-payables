@@ -8,7 +8,7 @@ on:
   schedule:
     - cron: '7,22,37,52 * * * *'
   issue_comment:
-    types: [created]
+    types: [created, edited, deleted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -65,8 +65,13 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
         (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
           github.event.issue.state == 'open' && github.event.comment.user.type == 'User' &&
-          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-          contains(fromJSON('["/headgate review","@headgate","/headgate replay"]'), github.event.comment.body)) ||
+          ((github.event.action == 'created' &&
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+            contains(fromJSON('["/headgate review","@headgate","/headgate replay"]'), github.event.comment.body)) ||
+           (github.event.comment.author_association == 'OWNER' &&
+            github.event.comment.user.login == github.repository_owner &&
+            (startsWith(github.event.comment.body, '/headgate approve ') ||
+             (github.event.action == 'edited' && startsWith(github.event.changes.body.from, '/headgate approve ')))))) ||
         (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft &&
           (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || startsWith(github.event.label.name, 'risk-override:'))))
@@ -108,7 +113,13 @@ jobs:
           APP_TOKEN: ${{ steps.app.outputs.token }}
           HEADGATE_RUNTIME: ${{ steps.runtime.outputs.path }}
           PR_NUMBER: ${{ matrix.pr || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
-          REVIEW_MODE: ${{ (github.event_name == 'schedule' || github.event.comment.body == '/headgate replay' || contains(fromJSON('["synchronize","labeled","unlabeled"]'), github.event.action)) && 'gate-replay' || inputs.review_mode || 'gate' }}
+          REVIEW_MODE: >-
+            ${{ (github.event_name == 'schedule' ||
+                 (github.event_name == 'issue_comment' &&
+                  (github.event.action != 'created' || github.event.comment.body == '/headgate replay' ||
+                   startsWith(github.event.comment.body, '/headgate approve '))) ||
+                 contains(fromJSON('["synchronize","labeled","unlabeled"]'), github.event.action))
+                && 'gate-replay' || inputs.review_mode || 'gate' }}
       - name: Retain validated findings
         if: steps.review.outputs.ledger_ok == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -152,7 +152,9 @@ function finalize(risk) {
   appendFileSync(process.env.GITHUB_OUTPUT, 'ledger_ok=true\n');
   const bot = ctl('evaluate-gate', { REVIEWS_JSON: JSON.stringify(evidence.rows) });
   let writers = null;
-  if (risk === 'R3' && bot.reason === 'r3_requires_human_review') {
+  if (risk === 'R3' && bot.reason === 'r3_requires_human_review' &&
+      reviews.some(r => r.state === 'APPROVED' && r.commit_id === head &&
+        r.user?.type === 'User' && r.user.login !== source.user.login)) {
     const commits = commitIdentities(repo, number, graphql);
     if (commits && commits.length === source.commits) {
       const ref = encodeURIComponent(`refs/heads/${source.head.ref}`);
@@ -160,7 +162,7 @@ function finalize(risk) {
     }
   }
   const decision = decideGate({ risk, bot, reviews, head, author: source.user.login, canApprove: evaluated.canApprove,
-    contributors: writers, reconciledReviewId: evidence.reconciledReviewId });
+    ownerApproval: evaluated.ownerApproval, contributors: writers, reconciledReviewId: evidence.reconciledReviewId });
   status(decision.state, decision.description, evaluated);
 }
 
