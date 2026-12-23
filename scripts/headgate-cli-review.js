@@ -310,12 +310,13 @@ async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spa
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-claude-'));
   try {
     const args = [
-      '-p', '--output-format', 'json', '--no-session-persistence', '--safe-mode',
+      '-p', '--output-format', 'json', '--no-session-persistence', '--safe-mode', '--restricted',
       '--strict-mcp-config', '--tools', '', '--model', model, '--effort', normalizeEffort(effort),
     ];
     const res = await spawn('claude', args, {
       cwd, input: prompt, timeout: timeoutMs,
-      env: { ...buildSubprocessEnv(env), CLAUDE_CONFIG_DIR: path.join(env.HOME || os.homedir(), '.claude') },
+      // Only Claude uses the account's subscription. os.homedir() would return the runner's HOME.
+      env: { ...buildSubprocessEnv(env), HOME: os.userInfo().homedir },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     if (res.error) throw res.error;

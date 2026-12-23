@@ -10,6 +10,26 @@ const { spawnSync } = require('node:child_process');
 const cli = require('./headgate-cli-review.js');
 const repository = 'example/payables';
 
+const runnerEnv = {
+  HOME: '/private/tmp/headgate-runner', CLAUDE_CONFIG_DIR: '/private/tmp/other-claude', CODEX_HOME: 'other',
+  GH_TOKEN: 'token', GITHUB_TOKEN: 'token', CLAUDE_CODE_OAUTH_TOKEN: 'token', ANTHROPIC_AUTH_TOKEN: 'token',
+  ANTHROPIC_API_KEY: 'key', OPENAI_API_KEY: 'key', GEMINI_API_KEY: 'key',
+};
+
+function assertReviewerEnv(env, cmd) {
+  assert.equal(env.HOME, cmd === 'claude' ? os.userInfo().homedir : runnerEnv.HOME);
+  for (const key of Object.keys(runnerEnv)) {
+    if (key !== 'HOME') assert.ok(!Object.hasOwn(env, key), `${cmd} inherited ${key}`);
+  }
+}
+
+function assertClaudeSafeguards(args) {
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  for (const flag of ['-p', '--restricted', '--safe-mode', '--strict-mcp-config', '--no-session-persistence']) {
+    assert.ok(args.includes(flag));
+  }
+}
+
 function claudeResult(result, model = 'claude-sonnet-5-6', overrides = {}) {
   return {
     status: 0,
@@ -230,21 +250,18 @@ test('Claude Code runs Sonnet 5.6 with low effort for trivial and medium for fas
       expected,
       ...makeCleanReconFixtures(expected),
       context: 'diff --git a/README.md b/README.md',
-      env: { RISK_TIER: 'R0', ANTHROPIC_API_KEY: 'strip-me' },
+      env: { ...runnerEnv, RISK_TIER: 'R0' },
       helpers: makeStubHelpers(),
       log: () => {},
       logWarning: () => {},
       submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
       spawn: (cmd, args, opts) => {
         assert.equal(cmd, 'claude');
-        assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
+        assertReviewerEnv(opts.env, cmd);
         assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-6');
         assert.equal(args[args.indexOf('--effort') + 1], effort);
-        assert.equal(args[args.indexOf('--tools') + 1], '');
+        assertClaudeSafeguards(args);
         assert.equal(args[args.indexOf('--output-format') + 1], 'json');
-        for (const flag of ['-p', '--safe-mode', '--strict-mcp-config', '--no-session-persistence']) {
-          assert.ok(args.includes(flag));
-        }
         dir = opts.cwd;
         assert.notEqual(dir, process.cwd());
         assert.deepEqual(fs.readdirSync(dir), []);
@@ -288,7 +305,7 @@ test('standard runs GPT 6.3 Astra xhigh Fast via Codex with read-only sandbox', 
     expected,
     ...makeCleanReconFixtures(expected),
     context: 'diff --git a/src/main.cpp b/src/main.cpp',
-    env: { RISK_TIER: 'R1', OPENAI_API_KEY: 'strip-me' },
+    env: { ...runnerEnv, RISK_TIER: 'R1' },
     helpers: makeStubHelpers(),
     log: () => {},
     logWarning: () => {},
@@ -311,7 +328,7 @@ test('standard runs GPT 6.3 Astra xhigh Fast via Codex with read-only sandbox', 
   assert.equal(res.provider, 'codex');
   assert.equal(seenCmd[0], 'codex');
   assertFastCodex(seenCmd, 'xhigh');
-  assert.equal(seenEnv.OPENAI_API_KEY, undefined);
+  assertReviewerEnv(seenEnv, 'codex');
 });
 
 test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges findings without ID collisions', async () => {
@@ -322,15 +339,13 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
     complexity: 'complex',
     expected: { repository, prNumber: 24, headSha: 'cpx9999' },
     context: 'diff --git a/src/db.py b/src/db.py',
-    env: { RISK_TIER: 'R2', OPENAI_API_KEY: 'strip-1', ANTHROPIC_API_KEY: 'strip-2' },
+    env: { ...runnerEnv, RISK_TIER: 'R2' },
     helpers: makeStubHelpers(),
     log: () => {},
     logWarning: () => {},
     submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
     spawn: async (cmd, args, opts) => {
       seenInvocations.push({ cmd, args, env: opts.env });
-      assert.equal(opts.env.OPENAI_API_KEY, undefined);
-      assert.equal(opts.env.ANTHROPIC_API_KEY, undefined);
       if (cmd === 'codex') {
         assertFastCodex(args, 'ultra');
         const outFile = args[args.indexOf('-o') + 1];
@@ -359,6 +374,10 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
     seenInvocations.map((x) => x.cmd).sort(),
     ['claude', 'codex'],
   );
+  for (const { cmd, args, env } of seenInvocations) {
+    assertReviewerEnv(env, cmd);
+    if (cmd === 'claude') assertClaudeSafeguards(args);
+  }
   assert.equal(submitted.length, 1);
 
   const body = submitted[0].payload.body;
@@ -446,10 +465,10 @@ test('antigravity keeps oversized prompts inside its private cwd and removes it'
   let seenArgs = null;
   const bigContext = 'x'.repeat(600_000);
   const res = await cli.invokeAntigravity({
-    prompt: bigContext, model: 'gemini-4-neon-xhigh', timeoutMs: 60_000, env: { GEMINI_API_KEY: 'strip-me' },
+    prompt: bigContext, model: 'gemini-4-neon-xhigh', timeoutMs: 60_000, env: { ...runnerEnv },
     spawn: (cmd, args, opts) => {
       assert.equal(cmd, 'agy');
-      assert.equal(opts.env.GEMINI_API_KEY, undefined);
+      assertReviewerEnv(opts.env, cmd);
       assert.equal(opts.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
       assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
       assert.equal(args[args.indexOf('--mode') + 1], 'plan');

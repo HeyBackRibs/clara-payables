@@ -4,7 +4,7 @@
 
 ## Provision or repair
 
-Use GitHub CLI as a Clara repository administrator. Install the Homebrew tools checked by `install-host.sh`, Apple command-line tools, and standalone `codex` and `agy` under `~/.local/bin`. Sign in using ChatGPT and Antigravity subscriptions, not API keys. Setup downloads and verifies Claude Code 2.1.357 for this runner only. Run from the repository root:
+Use GitHub CLI as a Clara repository administrator. Install the Homebrew tools checked by `install-host.sh`, Apple command-line tools, and standalone `codex` and `agy` under `~/.local/bin`. Use existing ChatGPT, Claude.ai and Antigravity subscription logins, not API keys. Setup downloads and verifies Claude Code 2.1.357 for this runner only. Run from the repository root:
 
 ```sh
 bash scripts/mac-runner/setup-ai-clis.sh
@@ -12,12 +12,7 @@ bash scripts/mac-runner/install-host.sh
 gh api repos/HeyBackRibs/clara-payables/actions/runners --jq '.runners[] | {name,status,busy}'
 ```
 
-If setup requests Claude sign-in, run this command, authorize the Claude.ai subscription in your browser and repeat setup. Do not choose Console billing.
-
-```sh
-base="$HOME/.local/share/clara-payables-runner"
-(cd "$base/home" && HOME="$base/home" CLAUDE_CONFIG_DIR="$base/home/.claude" "$base/bin/claude" auth login --claudeai)
-```
+Only Claude Code’s login check and review process use the signed-in macOS account’s home, with no `CLAUDE_CONFIG_DIR` override. No Claude credentials are copied. If the check fails, verify `claude auth status` from your normal Mac terminal and use your Claude.ai subscription, not Console billing. Reviews run from a temporary directory with tools, customizations, MCP servers and session persistence disabled. The runner, Codex, Antigravity and GitHub commands retain the private runner home.
 
 The launcher clears inherited environment variables. The Codex auth link and Antigravity login are private to the local machine. Never commit or upload them. Keep the Mac logged in, awake and online. From `~/.local/share/clara-payables-runner/runner`, run `./svc.sh status`, `./svc.sh stop` or `./svc.sh start`. Stop only when idle. To retire it, uninstall the stopped service and remove only `clara-payables-mac` in Clara’s Actions settings.
 
