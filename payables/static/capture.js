@@ -33,7 +33,7 @@
       throw new Error('The draft could not be updated. Reload the page and try again.');
     }
     const result = await response.json();
-    if (!response.ok) throw new Error(result.message);
+    if (!response.ok) throw new Error(result.message, { cause: result.error });
     return result;
   }
 
@@ -49,6 +49,10 @@
     try {
       await task();
     } catch (problem) {
+      if (problem.cause === 'DRAFT_SAVED') {
+        location.assign('/?tab=drafts');
+        return;
+      }
       error.textContent = problem instanceof TypeError ? 'Connection failed. Check your connection and try again.' : problem.message;
       error.hidden = false;
     } finally {
@@ -83,10 +87,18 @@
     );
     check.disabled = true;
     for (const input of bill.elements) input.readOnly = !!result.bill;
-    if (result.bill) {
-      const cents = result.bill.amount_centavos.padStart(3, '0');
+    const amount = result.bill?.amount_centavos ?? result.encoded_amount_centavos;
+    const due = result.bill?.due_date ?? result.encoded_due_date;
+    if (amount) {
+      const cents = amount.padStart(3, '0');
       fields.amount.value = `${cents.slice(0, -2)},${cents.slice(-2)}`;
-      fields.due_date.value = result.bill.due_date;
+      fields.amount.readOnly = true;
+    }
+    if (due) {
+      fields.due_date.value = due;
+      fields.due_date.readOnly = true;
+    }
+    if (result.bill) {
       fields.payee_document.value = result.bill.payee_document;
       fields.payee_name.value = result.bill.payee_name || '';
       status.textContent = saved ? `Saved draft · ${result.source === 'upload' ? 'Uploaded' : 'Typed'}` : 'Boleto found in this workspace.';
@@ -168,7 +180,7 @@
   });
 
   const discard = () => run(async () => {
-    await request(path('cancel'), {});
+    await request(path(saved ? 'cancel' : 'discard'), {});
     if (saved) location.assign('/?tab=overview');
     else dialog.close();
   });
@@ -181,5 +193,9 @@
     else discard();
   }
   close.addEventListener('click', dismiss);
-  dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+  dialog.addEventListener('cancel', event => {
+    if (event.target !== dialog) return;
+    event.preventDefault();
+    dismiss();
+  });
 })();

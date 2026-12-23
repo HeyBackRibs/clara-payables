@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -11,7 +12,8 @@ from payables.seed import seed
 COMPANY = "clara-demo"
 USER = "demo-001"
 SEEDED = "00090000010000000000000000000018616670000010001"
-NEW = "0" + "7" * 46
+NEW = "00190000330000000000000000000000116700000001999"
+VARIABLE = "00190000330000000000000000000000900000000000000"
 FIELDS = {
     "payee_name": "Gráfica Ipê",
     "payee_document": "00000000000004",
@@ -29,7 +31,13 @@ def draft(db: Connection) -> str:
 def test_cancel_before_capture_creates_no_obligation(
     db: Connection, draft: str
 ) -> None:
-    assert cancel(db, COMPANY, USER, draft) == {"draft_id": draft, "status": "CANCELED"}
+    with pytest.raises(DraftError, match="DRAFT_NOT_SAVED"):
+        cancel(db, COMPANY, USER, draft, saved=True)
+    assert cancel(db, COMPANY, USER, draft, saved=False) == {
+        "draft_id": draft,
+        "status": "CANCELED",
+        "payment_id": None,
+    }
     db.commit()
     with pytest.raises(DraftError, match="DRAFT_CLOSED"):
         lookup(db, COMPANY, USER, draft, NEW, "typed")
@@ -92,13 +100,110 @@ def test_new_bill_validation_and_replay_after_cancel(
         SELECT p.payment_id, p.status, p.amount_centavos, b.amount_centavos
         FROM payments p JOIN bills b USING (company_id, bill_id)
     """).fetchall() == [(saved["payment_id"], "DRAFT", 1999, 1999)]
-    cancel(db, COMPANY, USER, draft)
+    assert (
+        cancel(db, COMPANY, USER, draft, saved=True)["payment_id"]
+        == saved["payment_id"]
+    )
     db.commit()
     with pytest.raises(DraftError, match="DRAFT_CLOSED"):
         save(db, COMPANY, USER, draft, NEW, FIELDS)
     assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
         (saved["payment_id"], "CANCELED")
     ]
+    replacement = start(db, COMPANY, USER)
+    lookup(db, COMPANY, USER, replacement, NEW, "upload")
+    assert save(db, COMPANY, USER, replacement, NEW, {})["bill_id"] == saved["bill_id"]
+
+
+@pytest.mark.parametrize("source", ["typed", "upload"])
+def test_manual_terms_must_match_encoded_values(
+    db: Connection, draft: str, source: str
+) -> None:
+    lookup(db, COMPANY, USER, draft, NEW, source)
+    with pytest.raises(DraftError, match="AMOUNT_MISMATCH"):
+        save(db, COMPANY, USER, draft, NEW, {**FIELDS, "amount": "20,00"})
+    with pytest.raises(DraftError, match="DUE_DATE_MISMATCH"):
+        save(db, COMPANY, USER, draft, NEW, {**FIELDS, "due_date": "2026-12-25"})
+    assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
+    lookup(db, COMPANY, USER, draft, VARIABLE, source)
+    save(db, COMPANY, USER, draft, VARIABLE, FIELDS)
+    bill = load(db, COMPANY, USER, draft)["bill"]
+    assert (bill["amount_centavos"], bill["due_date"]) == (1999, "2026-12-24")
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "PENDING_APPROVAL",
+        "SCHEDULED",
+        "PROCESSING",
+        "RETRY_SCHEDULED",
+        "PAID",
+        "REVERSED",
+        "DEBIT",
+        "EXTERNAL",
+    ],
+)
+def test_bill_availability_is_rechecked_at_save(
+    db: Connection, draft: str, state: str
+) -> None:
+    lookup(db, COMPANY, USER, draft, SEEDED, "typed")
+    db.commit()
+    if state == "EXTERNAL":
+        db.execute("""
+            INSERT INTO bill_external_settlements
+            VALUES ('s', 'clara-demo', 'bill-1', 'other_bank', 'registry_quote', now(), now())
+        """)
+    else:
+        status = {"DEBIT": "FAILED", "REVERSED": "PAID"}.get(state, state)
+        db.execute(
+            """INSERT INTO payments (company_id, payment_id, bill_id, idempotency_key,
+                       payload_hash, requester_user_id, amount_centavos, rail, entry_channel,
+                       status, settled_at_sp)
+               VALUES ('clara-demo', 'p', 'bill-1', 'key', 'hash', 'demo-001', 10001,
+                       'boleto', 'web', %s, CASE WHEN %s THEN now() END)""",
+            (status, status == "PAID"),
+        )
+        if state in ("DEBIT", "REVERSED"):
+            db.execute("""
+                INSERT INTO ledger_entries
+                VALUES ('d', 'clara-demo', 'p', 'DEBIT', 10001, 9999, now())
+            """)
+        if state == "REVERSED":
+            db.execute("""
+                INSERT INTO ledger_entries
+                VALUES ('r', 'clara-demo', 'p', 'REVERSAL', 10001, 20000, now());
+                UPDATE payments SET status = 'REVERSED' WHERE payment_id = 'p'
+            """)
+    db.commit()
+    with pytest.raises(DraftError, match="BILL_UNAVAILABLE"):
+        save(db, COMPANY, USER, draft, SEEDED, {})
+    with pytest.raises(DraftError, match="BILL_UNAVAILABLE"):
+        lookup(db, COMPANY, USER, draft, SEEDED, "upload")
+    assert not db.execute("SELECT FROM payments WHERE status = 'DRAFT'").fetchall()
+
+
+def test_cancel_legacy_dashboard_drafts_preserves_identity(db: Connection) -> None:
+    seed(db)
+    db.commit()
+    sample = (Path(__file__).resolve().parents[1] / "fixtures/dashboard.sql").read_text(
+        encoding="utf-8"
+    )
+    db.execute(sample)
+    db.commit()
+    for payment, source in (("dashboard-8", "upload"), ("dashboard-9", "typed")):
+        draft = f"draft-{payment}"
+        opened = load(db, COMPANY, USER, draft)
+        assert (opened["payment_id"], opened["source"]) == (payment, source)
+        assert cancel(db, COMPANY, USER, draft, saved=True)["payment_id"] == payment
+        assert db.execute(
+            """SELECT p.status, d.status, d.source, d.canonical_payment_code
+               FROM payment_drafts d JOIN payments p
+                 USING (company_id, requester_user_id, draft_id, payment_id)
+               WHERE d.company_id = %s AND d.requester_user_id = %s
+                 AND d.draft_id = %s AND d.payment_id = %s""",
+            (COMPANY, USER, draft, payment),
+        ).fetchone() == ("CANCELED", "CANCELED", source, opened["payment_code"])
 
 
 def test_draft_is_private_to_company_and_operator(db: Connection, draft: str) -> None:
@@ -124,7 +229,7 @@ def test_draft_is_private_to_company_and_operator(db: Connection, draft: str) ->
         with pytest.raises(DraftError, match="DRAFT_NOT_FOUND"):
             load(db, company, user, draft)
         with pytest.raises(DraftError, match="DRAFT_NOT_FOUND"):
-            cancel(db, company, user, draft)
+            cancel(db, company, user, draft, saved=True)
     assert db.execute("SELECT status FROM payments").fetchall() == [("DRAFT",)]
 
 
@@ -136,6 +241,29 @@ def test_save_rolls_back_with_caller(db: Connection, draft: str) -> None:
     assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
     assert db.execute("SELECT * FROM payments").fetchall() == []
     assert save(db, COMPANY, USER, draft, NEW, FIELDS)["status"] == "DRAFT"
+
+
+def test_discard_cannot_cancel_a_concurrent_save(
+    db: Connection, draft: str, database_url: str
+) -> None:
+    lookup(db, COMPANY, USER, draft, NEW, "typed")
+    db.commit()
+    saved = save(db, COMPANY, USER, draft, NEW, FIELDS)
+    ready = Barrier(2, timeout=5)
+
+    def discard() -> None:
+        with connect(database_url) as conn:
+            conn.execute("SET LOCAL lock_timeout = '5s'")
+            ready.wait()
+            cancel(conn, COMPANY, USER, draft, saved=False)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(discard)
+        ready.wait()
+        db.commit()
+        with pytest.raises(DraftError, match="DRAFT_SAVED"):
+            pending.result()
+    assert load(db, COMPANY, USER, draft)["payment_id"] == saved["payment_id"]
 
 
 def test_concurrent_sources_share_one_unsent_draft(

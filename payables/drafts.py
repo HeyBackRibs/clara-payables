@@ -8,6 +8,8 @@ from uuid import uuid4
 from psycopg import Connection, Cursor
 from psycopg.rows import dict_row
 
+from . import boletos
+
 
 class DraftError(ValueError):
     """A rejected draft operation, identified by a single public reason code."""
@@ -42,6 +44,34 @@ def _bill(cur: Cursor, company: str, code: str) -> dict | None:
            FOR UPDATE OF b""",
         (company, code),
     ).fetchone()
+
+
+def _available_bill(cur: Cursor, company: str, code: str) -> dict | None:
+    bill = _bill(cur, company, code)
+    if not bill:
+        return None
+    identity = (company, bill["bill_id"])
+    # Lock existing payments before checking for status changes or concurrent debits.
+    cur.execute(
+        "SELECT FROM public.payments WHERE company_id = %s AND bill_id = %s FOR UPDATE",
+        identity,
+    )
+    if cur.execute(
+        """SELECT 1 FROM public.payments p
+           WHERE p.company_id = %s AND p.bill_id = %s
+             AND (p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
+                               'RETRY_SCHEDULED', 'PAID', 'REVERSED')
+                  OR EXISTS (SELECT FROM public.ledger_entries l
+                             WHERE l.company_id = p.company_id AND l.payment_id = p.payment_id
+                               AND l.entry_type = 'DEBIT'))
+           UNION ALL
+           SELECT 1 FROM public.bill_external_settlements
+           WHERE company_id = %s AND bill_id = %s
+           LIMIT 1""",
+        (*identity, *identity),
+    ).fetchone():
+        raise DraftError("BILL_UNAVAILABLE")
+    return bill
 
 
 def _owned(cur: Cursor, company: str, user: str, draft_id: str) -> dict:
@@ -106,7 +136,7 @@ def lookup(
         draft = _owned(cur, company, user, draft_id)
         if draft["payment_id"]:
             raise DraftError("DRAFT_CLOSED")
-        bill = _bill(cur, company, code)
+        bill = _available_bill(cur, company, code)
         cur.execute(
             """UPDATE public.payment_drafts SET source = %s, canonical_payment_code = %s
                WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s""",
@@ -194,9 +224,14 @@ def save(
         details = _field(fields, "expense_details")
         if len(details) > 500:
             raise DraftError("INVALID_EXPENSE_DETAILS")
-        bill = draft.get("bill") or _bill(cur, company, code)
+        bill = draft.get("bill") or _available_bill(cur, company, code)
         terms = _terms(fields, bill, bool(payment_id))
         if not bill:
+            amount, due = boletos.encoded_terms(code)
+            if amount is not None and amount != terms["amount_centavos"]:
+                raise DraftError("AMOUNT_MISMATCH")
+            if due is not None and due != terms["due_date"]:
+                raise DraftError("DUE_DATE_MISMATCH")
             bill = cur.execute(
                 """INSERT INTO public.bills (company_id, bill_id, type, source, payment_code,
                        canonical_payment_code, payee_name, payee_document, amount_centavos,
@@ -218,7 +253,7 @@ def save(
                 ),
             ).fetchone()
             if not bill:
-                bill = _bill(cur, company, code)
+                bill = _available_bill(cur, company, code)
                 _terms(fields, bill, False)
         if payment_id:
             if details != draft["expense_details"]:
@@ -260,10 +295,14 @@ def save(
         }
 
 
-def cancel(conn: Connection, company: str, user: str, draft_id: str) -> dict:
+def cancel(
+    conn: Connection, company: str, user: str, draft_id: str, *, saved: bool
+) -> dict:
     with conn.cursor(row_factory=dict_row) as cur:
         draft = _owned(cur, company, user, draft_id)
-        if draft["payment_id"]:
+        if saved != (draft["payment_id"] is not None):
+            raise DraftError("DRAFT_NOT_SAVED" if saved else "DRAFT_SAVED")
+        if saved:
             cur.execute(
                 """UPDATE public.payments SET status = 'CANCELED'
                    WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
@@ -285,4 +324,8 @@ def cancel(conn: Connection, company: str, user: str, draft_id: str) -> dict:
                 draft["payment_code"],
             ),
         )
-        return {"draft_id": draft_id, "status": "CANCELED"}
+        return {
+            "draft_id": draft_id,
+            "status": "CANCELED",
+            "payment_id": draft["payment_id"],
+        }

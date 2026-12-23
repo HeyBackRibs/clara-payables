@@ -7,7 +7,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from .balances import balance, entries
 from .boletos import MAX_BYTES
-from .capture import capture
+from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
 from .db import connect
 from .seed import DEMO_PASSWORD, DEMO_USERS
@@ -221,25 +221,38 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.post("/drafts", defaults={"draft_id": None, "action": "start"})
     @app.get("/drafts/<draft_id>", defaults={"action": "load"})
-    @app.post("/drafts/<draft_id>/<any(lookup,upload,save,cancel):action>")
+    @app.post("/drafts/<draft_id>/<any(lookup,upload,save,discard,cancel):action>")
     def draft(draft_id: str | None, action: str) -> ResponseReturnValue:
         if session.get("role") != "operator":
             abort(403)
         if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
             abort(404)
-        with connect(dsn) as conn:
-            member = conn.execute(
-                """
-                SELECT 1 FROM public.users
-                WHERE company_id = %s AND user_id = %s AND email = %s
-                  AND role = 'operator' AND active FOR SHARE
-                """,
-                (_COMPANY, session["user_id"], session["email"]),
-            ).fetchone()
-            if not member:
+        user = session["user_id"]
+
+        def require_operator(conn):
+            if not conn.execute(
+                """SELECT 1 FROM public.users
+                   WHERE company_id = %s AND user_id = %s AND email = %s
+                     AND role = 'operator' AND active FOR SHARE""",
+                (_COMPANY, user, session["email"]),
+            ).fetchone():
                 session.clear()
                 abort(403)
-            return capture(conn, _COMPANY, session["user_id"], draft_id, action)
+
+        upload = None
+        if action == "upload":
+            with connect(dsn) as conn:
+                require_operator(conn)
+            # A slow client must not hold up account revocation or any financial lock.
+            upload = read_upload()
+        with connect(dsn) as conn:
+            # Acquire the company lock before any foreign key can take a key-share lock.
+            conn.execute(
+                "SELECT FROM public.companies WHERE company_id = %s FOR UPDATE",
+                (_COMPANY,),
+            )
+            require_operator(conn)
+            return capture(conn, _COMPANY, user, draft_id, action, upload)
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:

@@ -45,13 +45,17 @@ Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose
 **Check code**, or drop a single supported file on the left. Try the
 [sample XML](payables/static/sample-boleto.xml) for Papelaria Demo.
 
-Existing obligations supply their saved details. For a new code, enter
-the payee name, CPF or CNPJ, principal in reais and due date from the
-document. Add optional expense details, then choose **Save Draft**.
+The demo checks the currency and all four check digits. Existing obligations
+supply their saved details. For a new code, enter the payee name and CPF or
+CNPJ. The code fills in the principal and due date when present (using
+the due-date cycle that began on 22 February 2025). Copy any missing values
+from the document. Add optional expense details, then choose **Save Draft**.
 Open a saved draft from its payee name in **Drafts** to inspect or cancel
 it. Canceling a saved draft leaves a canceled record in Overview. Only its
-operator can manage it. A second draft for the same boleto is blocked until
-the first draft is canceled. An upgrade with duplicate live drafts must be
+operator can manage it. Closing the editor never cancels a saved draft,
+even if a connection error hid the save confirmation. The same boleto
+cannot have two open drafts or be recaptured while awaiting approval,
+scheduled, in progress or settled. An upgrade with duplicate live drafts must be
 reconciled before applying the unique draft constraint.
 
 Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor

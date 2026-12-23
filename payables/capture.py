@@ -1,3 +1,4 @@
+from typing import NamedTuple
 from uuid import uuid4
 
 from flask import request
@@ -9,7 +10,12 @@ from . import boletos, drafts
 
 _MESSAGES = {
     "INVALID_FORM": "Submit a single value for each field.",
-    "INVALID_PAYMENT_CODE": "Enter a 47-digit boleto code. Only spaces, dots and hyphens are allowed.",
+    "INVALID_PAYMENT_CODE": "Check the 47-digit boleto code, including the check digits.",
+    "DRAFT_SAVED": "This draft has already been saved. Open it from Drafts.",
+    "DRAFT_NOT_SAVED": "Only a saved payment draft can be canceled.",
+    "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
+    "AMOUNT_MISMATCH": "The amount must match the value encoded in the boleto.",
+    "DUE_DATE_MISMATCH": "The due date must match the date encoded in the boleto.",
     "UNSUPPORTED_UTILITY_BILL": "Utility bills with 48 digits are not supported. Use a boleto de cobrança.",
     "PIX_RAIL_DISABLED": "Pix is unavailable. Use a boleto de cobrança.",
     "FILE_TOO_LARGE": "Choose a file of 10 MB or less.",
@@ -41,52 +47,45 @@ def _event(conn, company, name, payload, key=None):
     )
 
 
-def _upload(conn, company, draft_id):
+class Upload(NamedTuple):
+    extension: str
+    size: int
+    code: str | None
+    error: str | None
+
+
+def read_upload() -> Upload:
     ext = request.headers.get("X-File-Extension", "").lower()
+    if ext not in boletos.EXTENSIONS:
+        ext = "unsupported"
     size = request.content_length
-    extracted = False
+    if size is not None and size > boletos.MAX_BYTES:
+        return Upload(ext, size, None, "FILE_TOO_LARGE")
     try:
-        if size is not None and size > boletos.MAX_BYTES:
-            raise drafts.DraftError("FILE_TOO_LARGE")
         data = request.get_data(cache=False)
-        size = len(data)
-        raw = boletos.extract(data, ext)
-        extracted = True
-        return raw
-    except RequestEntityTooLarge as exc:
-        raise drafts.DraftError("FILE_TOO_LARGE") from exc
+    except RequestEntityTooLarge:
+        return Upload(ext, boletos.MAX_BYTES + 1, None, "FILE_TOO_LARGE")
+    try:
+        return Upload(ext, len(data), boletos.extract(data, ext), None)
     except ValueError as exc:
-        raise drafts.DraftError(str(exc)) from exc
-    finally:
-        charge = str(uuid4())
-        _event(
-            conn,
-            company,
-            "ap_bill_uploaded",
-            {
-                "draft_id": draft_id,
-                "cost_event_id": charge,
-                "file_ext": ext if ext in boletos.EXTENSIONS else "unsupported",
-                "file_size_bytes": size,
-                "extraction_status": "success" if extracted else "failed",
-                "ocr_cogs_centavos": None,
-            },
-            charge,
-        )
+        return Upload(ext, len(data), None, str(exc))
 
 
-def _audit(conn, company, action, rail, payment_id, error):
+def _audit(conn, company, user, draft_id, action, rail, payment_id, error):
     boundary = "validation" if action in ("lookup", "upload") else "capture"
     conn.execute(
         """INSERT INTO public.boundary_audit_logs
-               (audit_id, company_id, payment_id, boundary, decided_at_sp, rail_classification,
+               (audit_id, company_id, payment_id, draft_id, boundary, decided_at_sp, rail_classification,
                 accepted, rejection_code, action, ap_payment_execution_enabled,
                 ap_pix_rail_enabled, ap_scheduled_payments_enabled)
-           SELECT %s, c.company_id, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s,
+           SELECT %s, c.company_id, %s, d.draft_id, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s,
                   g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled,
                   c.ap_pix_rail_enabled,
                   g.ap_scheduled_payments_enabled AND c.ap_scheduled_payments_enabled
-           FROM public.companies c LEFT JOIN public.global_flags g ON true WHERE c.company_id = %s""",
+           FROM public.companies c LEFT JOIN public.global_flags g ON true
+           LEFT JOIN public.payment_drafts d ON d.company_id = c.company_id
+               AND d.requester_user_id = %s AND d.draft_id = %s
+           WHERE c.company_id = %s""",
         (
             str(uuid4()),
             payment_id,
@@ -95,6 +94,8 @@ def _audit(conn, company, action, rail, payment_id, error):
             error is None,
             error,
             action,
+            user,
+            draft_id,
             company,
         ),
     )
@@ -102,7 +103,12 @@ def _audit(conn, company, action, rail, payment_id, error):
 
 
 def capture(
-    conn: Connection, company: str, user: str, draft_id: str | None, action: str
+    conn: Connection,
+    company: str,
+    user: str,
+    draft_id: str | None,
+    action: str,
+    upload: Upload | None,
 ):
     """Commit denials as evidence, never the rejected operation's writes."""
     rail = "unselected"
@@ -117,12 +123,29 @@ def capture(
             # Only server-issued, owned identifiers may enter the event stream.
             if not conn.execute(
                 """SELECT 1 FROM public.payment_drafts
-                   WHERE company_id = %s AND draft_id = %s AND requester_user_id = %s""",
+                   WHERE company_id = %s AND draft_id = %s AND requester_user_id = %s FOR UPDATE""",
                 (company, draft_id, user),
             ).fetchone():
                 raise drafts.DraftError("DRAFT_NOT_FOUND")
-            if action == "upload":
-                raw, method = _upload(conn, company, draft_id), "boleto"
+            if upload is not None:
+                charge = str(uuid4())
+                _event(
+                    conn,
+                    company,
+                    "ap_bill_uploaded",
+                    {
+                        "draft_id": draft_id,
+                        "cost_event_id": charge,
+                        "file_ext": upload.extension,
+                        "file_size_bytes": upload.size,
+                        "extraction_status": "failed" if upload.error else "success",
+                        "ocr_cogs_centavos": None,
+                    },
+                    charge,
+                )
+                if upload.error:
+                    raise drafts.DraftError(upload.error)
+                raw, method = upload.code, "boleto"
             else:
                 raw = request.form.get("payment_code", "")
                 method = request.form.get("rail", "boleto")
@@ -156,15 +179,27 @@ def capture(
             elif action in ("lookup", "upload"):
                 source = "upload" if action == "upload" else "typed"
                 result = drafts.lookup(conn, company, user, draft_id, code, source)
+                if not result["bill"]:
+                    amount, due = boletos.encoded_terms(code)
+                    result["encoded_amount_centavos"] = str(amount) if amount else None
+                    result["encoded_due_date"] = due.isoformat() if due else None
             elif action == "save":
                 result = drafts.save(conn, company, user, draft_id, code, request.form)
-            elif action == "cancel":
-                result = drafts.cancel(conn, company, user, draft_id)
+            elif action in ("cancel", "discard"):
+                result = drafts.cancel(
+                    conn, company, user, draft_id, saved=action == "cancel"
+                )
+                if result["payment_id"]:
+                    rail = "boleto"
     except drafts.DraftError as exc:
         error = str(exc)
 
     if action != "load":
-        boundary = _audit(conn, company, action, rail, result.get("payment_id"), error)
+        boundary = _audit(
+            conn, company, user, draft_id, action, rail, result.get("payment_id"), error
+        )
+        if action in ("cancel", "discard"):
+            result.pop("payment_id", None)
         if error in (
             "INVALID_PAYMENT_CODE",
             "UNSUPPORTED_UTILITY_BILL",
@@ -186,6 +221,9 @@ def capture(
             "DRAFT_NOT_FOUND": 404,
             "FILE_TOO_LARGE": 413,
             "DRAFT_CLOSED": 409,
+            "DRAFT_NOT_SAVED": 409,
+            "DRAFT_SAVED": 409,
+            "BILL_UNAVAILABLE": 409,
             "DRAFT_CONFLICT": 409,
             "BILL_CONFLICT": 409,
             "DUPLICATE_DRAFT": 409,

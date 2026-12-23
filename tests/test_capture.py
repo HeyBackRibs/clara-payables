@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
+from flask import Request
 from flask.testing import FlaskClient
 from psycopg import Connection
 
@@ -10,7 +14,7 @@ CSRF = {"csrf_token": "capture-test-token"}
 HEADERS = {"X-CSRF-Token": CSRF["csrf_token"], "X-File-Extension": ".xml"}
 SEEDED = "00090000010000000000000000000018616670000010001"
 XML = f"<boleto><payment_code>{SEEDED}</payment_code></boleto>".encode()
-NEW = "0" + "7" * 46
+NEW = "00190000330000000000000000000000116700000001999"
 
 
 def _sign_in(client: FlaskClient, role: str) -> None:
@@ -97,7 +101,13 @@ def test_typed_validation_denials_commit_evidence_not_bills(
     form = {**CSRF, "rail": "boleto", "payment_code": NEW}
     lookup = client.post(f"{path}/lookup", data=form)
     assert lookup.status_code == 200
-    assert lookup.json == {"payment_code": NEW, "source": "typed", "bill": None}
+    assert lookup.json == {
+        "payment_code": NEW,
+        "source": "typed",
+        "bill": None,
+        "encoded_amount_centavos": "1999",
+        "encoded_due_date": "2026-12-24",
+    }
     cases = [
         ("lookup", NEW + "0", "boleto", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
         ("lookup", "private-invalid-code", "boleto", "invalid", "INVALID_PAYMENT_CODE"),
@@ -131,6 +141,89 @@ def test_typed_validation_denials_commit_evidence_not_bills(
     assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
     assert not db.execute("SELECT 1 FROM payments").fetchone()
     _assert_private(db, "private-invalid-code", "private@pix.test")
+
+
+def test_bad_check_digit_rejected_at_every_entry_point(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    path = f"/drafts/{draft}"
+    bad = SEEDED[:9] + "2" + SEEDED[10:]
+    form = {**CSRF, "payment_code": bad}
+    for response in (
+        client.post(f"{path}/lookup", data=form),
+        client.post(
+            f"{path}/upload",
+            data=XML.replace(SEEDED.encode(), bad.encode()),
+            headers=HEADERS,
+        ),
+        client.post(f"{path}/save", data=form),
+    ):
+        assert response.status_code == 400
+        assert response.json["error"] == "INVALID_PAYMENT_CODE"
+    assert db.execute("""
+        SELECT action FROM boundary_audit_logs
+        WHERE NOT accepted AND rejection_code = 'INVALID_PAYMENT_CODE' ORDER BY action
+    """).fetchall() == [("lookup",), ("save",), ("upload",)]
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
+    assert db.execute("SELECT count(*) FROM bills").fetchone() == (2,)
+    _assert_private(db, bad)
+
+
+def test_revocation_during_upload_prevents_capture(
+    client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_data = Request.get_data
+
+    def revoke(request, **kwargs):
+        db.execute("SET LOCAL lock_timeout = '2s'")
+        db.execute("UPDATE users SET active = false WHERE role = 'operator'")
+        db.commit()
+        return get_data(request, **kwargs)
+
+    monkeypatch.setattr(Request, "get_data", revoke)
+    response = client.post(f"/drafts/{draft}/upload", data=XML, headers=HEADERS)
+    assert response.status_code == 403
+    assert db.execute(
+        "SELECT active FROM users WHERE role = 'operator'"
+    ).fetchone() == (False,)
+    assert db.execute("SELECT event_name FROM outbox_events").fetchall() == [
+        ("ap_payment_draft_started",)
+    ]
+    assert db.execute(
+        "SELECT canonical_payment_code FROM payment_drafts"
+    ).fetchone() == (None,)
+
+
+def test_concurrent_uploads_record_one_success_per_draft(
+    client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = client.post("/drafts", data=CSRF).json["draft_id"]
+    db.execute("ALTER DATABASE payables_test SET statement_timeout = '5s'")
+    db.commit()
+    ready = Barrier(2, timeout=5)
+    get_data = Request.get_data
+
+    def transfer(request, **kwargs):
+        data = get_data(request, **kwargs)
+        ready.wait()
+        return data
+
+    def upload(draft_id: str) -> None:
+        operator = client.application.test_client()
+        _sign_in(operator, "operator")
+        response = operator.post(
+            f"/drafts/{draft_id}/upload", data=XML, headers=HEADERS
+        )
+        assert response.status_code == 200
+        assert response.json["payment_code"] == SEEDED
+
+    monkeypatch.setattr(Request, "get_data", transfer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(upload, (draft, other), timeout=15))
+    assert db.execute("""
+        SELECT payload->>'draft_id', payload->>'extraction_status'
+        FROM outbox_events WHERE event_name = 'ap_bill_uploaded' ORDER BY 1
+    """).fetchall() == sorted([(draft, "success"), (other, "success")])
 
 
 def test_failed_uploads_commit_cost_and_boundary_evidence(
@@ -173,6 +266,22 @@ def test_failed_uploads_commit_cost_and_boundary_evidence(
     _assert_private(db, "private-file-content", ".private")
 
 
+def test_unsaved_draft_requires_discard(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    path = f"/drafts/{draft}"
+    cancel = client.post(f"{path}/cancel", data=CSRF)
+    assert cancel.status_code == 409
+    assert cancel.json["error"] == "DRAFT_NOT_SAVED"
+    discard = client.post(f"{path}/discard", data=CSRF)
+    assert discard.status_code == 200
+    assert discard.json == {"draft_id": draft, "status": "CANCELED"}
+    assert db.execute("""
+        SELECT draft_id, payment_id FROM boundary_audit_logs WHERE action = 'discard' AND accepted
+    """).fetchall() == [(draft, None)]
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
+
+
 def test_upload_at_limit_save_and_cancel_without_dispatch(
     client: FlaskClient, db: Connection, draft: str
 ) -> None:
@@ -193,6 +302,13 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
     assert saved.status_code == 200
     assert saved.json["bill_id"] == "bill-1"
     assert saved.json["status"] == "DRAFT"
+    # A client that missed the save response still thinks it can discard.
+    discard = client.post(f"{path}/discard", data=CSRF)
+    assert discard.status_code == 409
+    assert discard.json["error"] == "DRAFT_SAVED"
+    assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
+        (saved.json["payment_id"], "DRAFT")
+    ]
     assert client.get(path).json["expense_details"] == details
     dashboard = payments(
         db,
@@ -212,6 +328,10 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
     canceled = client.post(f"{path}/cancel", data=CSRF)
     assert canceled.status_code == 200
     assert canceled.json == {"draft_id": draft, "status": "CANCELED"}
+    assert db.execute("""
+        SELECT draft_id, payment_id, rail_classification FROM boundary_audit_logs
+        WHERE action = 'cancel' AND accepted
+    """).fetchall() == [(draft, saved.json["payment_id"], "boleto")]
     assert db.execute("SELECT status, dispatch_state FROM payments").fetchall() == [
         ("CANCELED", None)
     ]
