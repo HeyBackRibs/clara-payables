@@ -47,6 +47,16 @@ def migrate(conn: psycopg.Connection) -> None:
     applied = {
         row[0] for row in conn.execute("SELECT version FROM public.schema_migrations")
     }
+    if "002_payments.sql" in applied and conn.execute(
+        "SELECT to_regclass('public.companies') IS NULL"
+        " OR to_regclass('public.payments') IS NULL"
+        " OR to_regprocedure('public.reject_mutation()') IS NULL"
+    ).fetchone() == (True,):
+        raise LegacyWorkspaceError(
+            "Recorded workspace migrations are missing objects in public. "
+            "Stop the service, back up the database and see README.md before "
+            "running scripts/recover-legacy-workspace.sql as the original role."
+        )
     directory = Path(__file__).resolve().parents[1] / "sql"
     for path in sorted(directory.glob("*.sql")):
         if path.name not in applied:
