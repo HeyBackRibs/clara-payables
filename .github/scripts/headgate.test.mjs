@@ -51,14 +51,23 @@ function fixture(t) {
     'HEAD:scripts/mac-runner').split('\n');
   const ledger = Buffer.from(JSON.stringify({ schema_version: 1, repository: repo, pr_number: 1, head_sha: head, findings: [] })).toString('base64');
   const block = JSON.stringify({ pr: 1, head_sha: head, reconciliation_failed: false, entries: [] });
-  const body = stampReview(`## Verdict: Ship It\n\n\`\`\`json-reconciliation\n${block}\n\`\`\`\n\n<!-- headgate-findings-ledger:base64:${ledger} -->`,
-    receipt({ risk: 'R1', complexity: 'trivial', policy }));
-  const approval = { id: 123, user: app, submitted_at: '2026-12-10T10:00:00Z', state: 'APPROVED', commit_id: head, body };
+  const reviewBody = (verdict, risk, complexity) => stampReview(
+    `## Verdict: ${verdict}\n\n\`\`\`json-reconciliation\n${block}\n\`\`\`\n\n<!-- headgate-findings-ledger:base64:${ledger} -->`,
+    receipt({ risk, complexity, policy }));
+  const approval = { id: 123, user: app, submitted_at: '2026-12-10T10:00:00Z', state: 'APPROVED', commit_id: head,
+    body: reviewBody('Ship It', 'R1', 'trivial') };
   writeFileSync(file('gh'), `#!/bin/sh
 case "$1 $2" in
   'pr view') echo '{}' ;;
   'pr diff') echo style.css ;;
-  'api graphql') echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}' ;;
+  'api graphql')
+    if [ "$3" = '--input' ]; then
+      cat > /dev/null
+      if [ -f "$HOME/late" ]; then mv "$HOME/late" "$HOME/reviews"; fi
+      cat "$HOME/identities"
+    else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
+  'api repos/${repo}/activity?'*) cat "$HOME/activity" ;;
+  'api repos/${repo}/collaborators/'*) cat "$HOME/permission" ;;
   'api repos/${repo}/pulls/1') cat "$HOME/pr" ;;
   'api repos/${repo}/pulls?'*) cat "$HOME/pulls" ;;
   'api repos/${repo}/pulls/1/reviews'*) cat "$HOME/reviews" ;;
@@ -89,7 +98,7 @@ esac\n`, { mode: 0o700 });
     if (!scenario) assert.equal(result.status, 0, result.stderr);
     return { ...result, published: readFileSync(file('status'), 'utf8') };
   }
-  return { pr, approval, run, root, file, revision, git, env };
+  return { pr, approval, run, root, file, revision, git, env, policy, reviewBody };
 }
 
 function runtime(t) {
@@ -102,7 +111,7 @@ function runtime(t) {
 
 test('advanced main, duplicate SHA in either order, reviewer dismissal and label escalation', t => {
   if (!runtime(t)) return;
-  const { pr, approval, run, env } = fixture(t);
+  const { pr, approval, run, env, policy } = fixture(t);
   assert.match(run().published, /state=success/);
   const other = { ...pr, number: 2 };
   for (const pulls of [[pr, other], [other, pr]]) {
@@ -111,13 +120,51 @@ test('advanced main, duplicate SHA in either order, reviewer dismissal and label
     assert.doesNotMatch(status, /state=success/);
   }
   const dismissed = { ...approval, state: 'DISMISSED' };
-  const old = { target_url: `https://example.test/?headgate=${snapshot(pr, [pr], [approval]).stamp}` };
-  assert.deepEqual(replayTargets([pr], () => [approval], () => old), []);
-  assert.deepEqual(replayTargets([pr], () => [dismissed], () => old), ['1']);
+  const old = { target_url: `https://example.test/?headgate=${snapshot(pr, [pr], [approval], { policy }).stamp}` };
+  assert.deepEqual(replayTargets([pr], () => [approval], () => old, { policy }), []);
+  assert.deepEqual(replayTargets([pr], () => [dismissed], () => old, { policy }), ['1']);
   assert.match(run({ reviews: [dismissed] }).published, /state=pending.*dismissed/);
   pr.labels = [{ name: 'risk:R3' }, { name: 'risk-override:R3' }];
   assert.match(run().published, /state=pending.*audit mode/);
   assert.deepEqual(readdirSync(env.RUNNER_TEMP).filter(name => name.startsWith('review-head-')), []);
+});
+
+test('R3 replay picks up a racing approval and invalidates success on revoked access, policy or model changes', t => {
+  if (!runtime(t)) return;
+  const { pr, approval, run, file, policy, reviewBody } = fixture(t);
+  const head = pr.head.sha;
+  pr.labels = [{ name: 'risk:R3' }, { name: 'risk-override:R3' }];
+  pr.commits = 1;
+  const comment = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'complex') };
+  const independent = { ...approval, id: 124, user: { type: 'User', login: 'carol' }, author_association: 'COLLABORATOR',
+    submitted_at: '2026-12-10T10:01:00Z', body: 'Checked the rollout.' };
+  const reviews = [comment, independent];
+  const save = (name, data) => writeFileSync(file(name), JSON.stringify(data));
+  const page = nodes => ({ nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } });
+  const author = { user: writer };
+  const commit = { oid: head, author, committer: author, authors: page([author, { user: { login: 'bob' } }]) };
+  save('identities', { data: { repository: { pullRequest: { commits: page([{ commit }]) } } } });
+  save('activity', [[{ activity_type: 'branch_creation', before: '0'.repeat(40), after: head, actor: writer }]]);
+  save('permission', { permission: 'write' });
+  save('late', [reviews]);
+  const racing = run({ reviews: [comment] }).published;
+  assert.match(racing, /state=pending.*inputs changed/);
+  assert.doesNotMatch(racing, /[?]headgate=/);
+  const targets = (published, options = {}) => replayTargets([pr], () => reviews,
+    () => ({ target_url: published.match(/target_url=(\S+)/)[1] }), { policy, canApprove: () => true, env: {}, ...options });
+  assert.deepEqual(targets(racing), ['1']);
+  const passed = run({ reviews }).published;
+  assert.match(passed, /state=success.*independent R3 review passed/);
+  assert.deepEqual(targets(passed), []);
+  assert.deepEqual(targets(passed, { policy: [...policy.slice(0, 3), 'd'.repeat(40)] }), ['1']);
+  assert.deepEqual(targets(passed, { env: { HEADGATE_COMPLEX_CLAUDE_MODEL: 'different-model' } }), ['1']);
+  assert.deepEqual(targets(passed, { canApprove: () => false }), ['1']);
+  assert.deepEqual(targets(passed, { canApprove: () => { throw Error('permission unavailable'); } }), ['1']);
+  save('permission', { permission: 'read' });
+  assert.match(run({ reviews }).published, /state=failure.*independent approval/);
+  save('permission', { permission: 'write' });
+  assert.match(run({ reviews: [comment, { ...independent, user: { type: 'User', login: 'bob' } }] }).published,
+    /state=failure.*independent approval/);
 });
 
 test('an interrupted review cannot poison the checkout, submit on a moved head or approve a provider failure', t => {
@@ -135,6 +182,7 @@ test('an interrupted review cannot poison the checkout, submit on a moved head o
   const failed = run({ reviews: [], scenario: 'inconclusive' });
   assert.notEqual(failed.status, 0);
   assert.match(failed.published, /state=pending.*INCONCLUSIVE/);
+  assert.doesNotMatch(failed.published, /[?]headgate=/);
   assert.equal(git('branch', '--show-current'), 'main');
 });
 

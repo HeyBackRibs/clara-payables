@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { contributors, decideGate } from './human-gate.mjs';
+import { commitIdentities, contributors, decideGate } from './human-gate.mjs';
 
 const head = 'abc';
 const at = second => `2026-01-01T00:00:0${second}Z`;
@@ -16,8 +16,10 @@ const request = { ...approval, state: 'CHANGES_REQUESTED', submitted_at: at(4) }
 const comment = { ...approval, state: 'COMMENTED', submitted_at: at(5) };
 const clean = { state: 'success', reason: 'headgate_approved_no_blockers', description: 'HeadGate approved' };
 const lowerRisk = { risk: 'R2', bot: clean, contributors: undefined };
-const first = { sha: 'first', author: { login: 'Writer' }, committer: { login: 'Integrator' } };
-const last = { sha: head, author: { login: 'Editor' }, committer: { login: 'Web-Flow' } };
+const first = { sha: 'first', author: { login: 'Writer' }, committer: { login: 'Integrator' },
+  authors: [{ login: 'Writer' }, { login: 'Coauthor' }] };
+const last = { sha: head, author: { login: 'Editor' }, committer: { login: 'Web-Flow' },
+  authors: [{ login: 'Editor' }] };
 const commits = [first, last];
 const creation = { activity_type: 'branch_creation', before: '0'.repeat(40), after: 'base', actor: { login: 'Creator' } };
 const push = { activity_type: 'push', before: 'base', after: 'old', actor: { login: 'Pusher' } };
@@ -31,9 +33,55 @@ function decide(reviews, overrides) {
   });
 }
 
-test('R3 excludes authors, committers and branch pushers from approval but preserves their vetoes', () => {
+const page = (nodes, totalCount = nodes.length, endCursor = null) => ({
+  nodes, totalCount, pageInfo: { hasNextPage: !!endCursor, endCursor },
+});
+const actor = user => ({ user });
+const node = ({ sha, author, committer, authors }) => ({ commit: {
+  oid: sha, author: actor(author), committer: actor(committer), authors: page(authors.map(actor)),
+} });
+const response = commits => ({ data: { repository: { pullRequest: { commits } } } });
+
+test('R3 paginates PR commits and individual author lists and excludes a non-pushing co-author', () => {
+  const start = node(first);
+  start.commit.authors = page([actor(first.author)], 2, 'authors-next');
+  const identities = commitIdentities('owner/project', '6', (_, { owner, name, number, after, oid }) => {
+    assert.equal(owner, 'owner');
+    assert.equal(name, 'project');
+    if (oid) {
+      assert.equal(oid, first.sha);
+      assert.equal(after, 'authors-next');
+      return { data: { repository: { object: { oid, authors: page([actor(first.authors[1])], 2) } } } };
+    }
+    assert.equal(number, 6);
+    if (!after) return response(page([start], 2, 'commits-next'));
+    assert.equal(after, 'commits-next');
+    return response(page([node(last)], 2));
+  });
+  assert.deepEqual(identities, commits);
+  const writers = contributors(identities, activity, head);
+  const coauthor = { ...approval, user: { type: 'User', login: 'COAUTHOR' } };
+  assert.equal(decide([gate, coauthor], { contributors: writers }).state, 'failure');
+  assert.equal(decide([gate, approval], { contributors: writers }).state, 'success');
+});
+
+test('R3 rejects incomplete connections, partial GraphQL errors and unmapped identities', () => {
+  const row = node(first);
+  const changed = fields => response(page([{ commit: { ...row.commit, ...fields } }]));
+  for (const result of [
+    null, { ...response(page([row])), errors: [{ message: 'partial' }] },
+    response(page([row], 2)), response(page([row, row])), response(page([row], 2, 'repeated')),
+    changed({ author: null }), changed({ committer: actor(null) }), changed({ authors: null }),
+    changed({ authors: page([actor(first.author)], 2) }),
+    changed({ authors: page([actor(first.author), actor(null)]) }),
+    changed({ authors: page([actor(first.authors[1])]) }),
+    changed({ authors: page([actor(first.author)], 2, 'missing') }),
+  ]) assert.equal(commitIdentities('owner/project', '6', () => result), null);
+});
+
+test('R3 excludes authors, co-authors, committers and branch pushers from approval but preserves their vetoes', () => {
   const identities = contributors(commits, [...activity, { activity_type: 'branch_deletion' }], head);
-  assert.deepEqual(identities, new Set(['writer', 'integrator', 'editor', 'web-flow', 'creator', 'pusher', 'rebaser']));
+  assert.deepEqual(identities, new Set(['writer', 'coauthor', 'integrator', 'editor', 'web-flow', 'creator', 'pusher', 'rebaser']));
   for (const login of identities) {
     const user = { type: 'User', login: login.toUpperCase() };
     assert.equal(decide([gate, { ...approval, user }]).state, 'failure', login);
@@ -42,14 +90,28 @@ test('R3 excludes authors, committers and branch pushers from approval but prese
   assert.equal(decide([gate, approval]).state, 'success');
 });
 
+test('a stacked merge keeps the chain intact and excludes its actor from approval', () => {
+  const merge = { ...push, activity_type: 'pr_merge', actor: approval.user };
+  const writers = contributors(commits, [force, merge, creation], head);
+  assert.equal(decide([gate, approval], { contributors: writers }).state, 'failure');
+  const other = { ...approval, user: { type: 'User', login: 'Other' } };
+  assert.equal(decide([gate, other], { contributors: writers }).state, 'success');
+  assert.equal(contributors(commits, [force, { ...merge, before: 'gap' }, creation], head), null);
+});
+
 test('R3 fails closed when commit identities or branch history are incomplete', () => {
-  for (const rows of [[], [first], [{ ...first, author: null }, last], [first, { ...last, committer: {} }]]) {
+  for (const rows of [
+    [], [first], [{ ...first, author: null }, last], [first, { ...last, committer: {} }],
+    ...[undefined, [], [first.author, null], [first.author, { login: ' ' }], [first.authors[1]]]
+      .map(authors => [{ ...first, authors }, last]),
+  ]) {
     assert.equal(contributors(rows, activity, head), null);
   }
   for (const rows of [
     [], [push, creation], [force, creation], [force, push],
     [force, { ...push, actor: null }, creation], [force, push, { ...creation, actor: {} }],
     [force, { ...push, activity_type: 'branch_deletion' }, creation],
+    [force, { ...push, activity_type: 'unknown' }, creation],
     [force, push, { ...creation, before: 'old' }],
   ]) assert.equal(contributors(commits, rows, head), null);
   for (const missing of [null, undefined]) {

@@ -2,24 +2,98 @@ const headgate = 'headgate-code-reviewer[bot]';
 const trusted = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const failure = description => ({ state: 'failure', description });
 
+const authorFields = `totalCount pageInfo { hasNextPage endCursor } nodes { user { login } }`;
+const commitsQuery = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $after) {
+        totalCount pageInfo { hasNextPage endCursor }
+        nodes { commit {
+          oid author { user { login } } committer { user { login } }
+          authors(first: 100) { ${authorFields} }
+        } }
+      }
+    }
+  }
+}`;
+const authorsQuery = `query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) { ... on Commit { oid authors(first: 100, after: $after) { ${authorFields} } } }
+  }
+}`;
+
+function connection(page, next) {
+  const total = page?.totalCount;
+  if (!Number.isSafeInteger(total) || total < 1) return null;
+  const rows = [];
+  const cursors = new Set();
+  while (page?.totalCount === total && Array.isArray(page.nodes) && page.nodes.length) {
+    rows.push(...page.nodes);
+    const { hasNextPage, endCursor } = page.pageInfo ?? {};
+    if (hasNextPage === false) return rows.length === total ? rows : null;
+    if (hasNextPage !== true || rows.length >= total || !endCursor || cursors.has(endCursor)) return null;
+    cursors.add(endCursor);
+    page = next(endCursor);
+  }
+  return null;
+}
+
+const mapped = account => typeof account?.login === 'string' && /^\S+$/.test(account.login);
+function complete(commit) {
+  return !!commit?.sha && mapped(commit.author) && mapped(commit.committer) &&
+    Array.isArray(commit.authors) && commit.authors.every(mapped) &&
+    commit.authors.some(account => account.login.toLowerCase() === commit.author.login.toLowerCase());
+}
+
+export function commitIdentities(repo, number, graphql) {
+  const [owner, name] = repo.split('/');
+  function repository(query, variables) {
+    const result = graphql(query, { owner, name, ...variables });
+    return result?.errors?.length ? null : result?.data?.repository;
+  }
+  function page(after) {
+    const variables = { number: Number(number) };
+    if (after) variables.after = after;
+    return repository(commitsQuery, variables)?.pullRequest?.commits;
+  }
+  const rows = connection(page(), page);
+  if (!rows) return null;
+  const commits = [];
+  const seen = new Set();
+  for (const row of rows) {
+    const commit = row?.commit;
+    const oid = commit?.oid;
+    if (!oid || seen.has(oid)) return null;
+    seen.add(oid);
+    const authors = connection(commit.authors, after => {
+      const object = repository(authorsQuery, { oid, after })?.object;
+      return object?.oid === oid ? object.authors : null;
+    });
+    const identity = { sha: oid, author: commit.author?.user, committer: commit.committer?.user,
+      authors: authors?.map(actor => actor?.user) };
+    if (!complete(identity)) return null;
+    commits.push(identity);
+  }
+  return commits;
+}
+
 export function contributors(commits, activity, head) {
   if (!head || !Array.isArray(commits) || commits.at(-1)?.sha !== head || !Array.isArray(activity)) return null;
   const logins = new Set();
-  function add(account) {
-    if (typeof account?.login !== 'string' || !account.login.trim()) return false;
-    logins.add(account.login.toLowerCase());
-    return true;
-  }
+  const add = account => logins.add(account.login.toLowerCase());
   for (const commit of commits) {
-    if (!commit?.sha || !add(commit.author) || !add(commit.committer)) return null;
+    if (!complete(commit)) return null;
+    add(commit.committer);
+    for (const author of commit.authors) add(author);
   }
 
   // A force push can point outside the PR commit list. Trace the ref back to creation.
   let tip = head;
   for (const event of activity) {
-    if (event?.after !== tip || !add(event.actor)) return null;
+    if (event?.after !== tip || !mapped(event.actor)) return null;
+    add(event.actor);
     if (event.activity_type === 'branch_creation') return event.before === '0'.repeat(40) ? logins : null;
-    if (!['push', 'force_push'].includes(event.activity_type) || !event.before) return null;
+    if (!['push', 'force_push', 'pr_merge'].includes(event.activity_type) || !event.before) return null;
     tip = event.before;
   }
   return null;

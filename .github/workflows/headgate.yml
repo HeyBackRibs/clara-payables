@@ -27,9 +27,19 @@ permissions:
   issues: read
   statuses: read
 
+env:
+  HEADGATE_TRIVIAL_MODEL: ${{ vars.HEADGATE_TRIVIAL_MODEL }}
+  HEADGATE_FAST_STANDARD_MODEL: ${{ vars.HEADGATE_FAST_STANDARD_MODEL }}
+  HEADGATE_STANDARD_MODEL: ${{ vars.HEADGATE_STANDARD_MODEL }}
+  HEADGATE_COMPLEX_CODEX_MODEL: ${{ vars.HEADGATE_COMPLEX_CODEX_MODEL }}
+  HEADGATE_COMPLEX_CLAUDE_MODEL: ${{ vars.HEADGATE_COMPLEX_CLAUDE_MODEL }}
+
 jobs:
   scan:
     if: github.repository == 'HeyBackRibs/clara-payables' && github.event_name == 'schedule'
+    concurrency:
+      group: headgate-scan
+      cancel-in-progress: false
     runs-on: [self-hosted, macOS, ARM64, clara-payables-mac]
     timeout-minutes: 5
     outputs:
@@ -99,11 +109,6 @@ jobs:
           HEADGATE_RUNTIME: ${{ steps.runtime.outputs.path }}
           PR_NUMBER: ${{ matrix.pr || github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
           REVIEW_MODE: ${{ (github.event_name == 'schedule' || github.event.comment.body == '/headgate replay' || contains(fromJSON('["synchronize","labeled","unlabeled"]'), github.event.action)) && 'gate-replay' || inputs.review_mode || 'gate' }}
-          HEADGATE_TRIVIAL_MODEL: ${{ vars.HEADGATE_TRIVIAL_MODEL }}
-          HEADGATE_FAST_STANDARD_MODEL: ${{ vars.HEADGATE_FAST_STANDARD_MODEL }}
-          HEADGATE_STANDARD_MODEL: ${{ vars.HEADGATE_STANDARD_MODEL }}
-          HEADGATE_COMPLEX_CODEX_MODEL: ${{ vars.HEADGATE_COMPLEX_CODEX_MODEL }}
-          HEADGATE_COMPLEX_CLAUDE_MODEL: ${{ vars.HEADGATE_COMPLEX_CLAUDE_MODEL }}
       - name: Retain validated findings
         if: steps.review.outputs.ledger_ok == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
