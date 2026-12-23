@@ -281,10 +281,10 @@ def test_partial_batch_resolves_only_the_matching_hold_and_claim(
     paid = ("CONFIRMED_PAID", "PAID", None, settled, settled)
     db.execute(observe, ("paid", "key-second", *paid, "p-second"))
     db.execute("""
-        INSERT INTO ledger_entries VALUES
-            ('debit', 'a', 'p-second', 'DEBIT', 275, 625, '2026-06-01 07:04-03');
         UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID',
-            settled_at_sp = '2026-06-01 07:04-03' WHERE payment_id = 'p-second'
+            settled_at_sp = '2026-06-01 07:04-03' WHERE payment_id = 'p-second';
+        INSERT INTO ledger_entries VALUES
+            ('debit', 'a', 'p-second', 'DEBIT', 275, 625, '2026-06-01 07:04-03')
     """)
     timeout = ("UNKNOWN_TIMEOUT", "PROCESSING", None, None, "2026-06-01 07:05-03")
     db.execute(observe, ("timeout", "key-bill", *timeout, "p-bill"))
@@ -312,17 +312,21 @@ def test_partial_batch_resolves_only_the_matching_hold_and_claim(
         "p-bill",
     )
     rejects(db, errors.CheckViolation, fail)
-    # Prove the test-side invariant detects an early posting, not just a duplicate.
-    for movement, available in (("RELEASE", 725), ("DEBIT", 625)):
-        with db.transaction(force_rollback=True):
-            db.execute(
-                """INSERT INTO ledger_entries VALUES
-                   ('early', 'a', 'p-bill', %s, 100, %s, '2026-06-01 07:06-03')""",
-                (movement, available),
-            )
-            assert db.execute(premature_resolutions).fetchall() == [
-                ("a", "p-bill", "DISPATCH_SENT_UNKNOWN", movement, 100)
-            ]
+    # Check hypothetical postings without requiring the database to accept a bad write.
+    early = (
+        """
+        WITH ledger_entries AS (
+            SELECT company_id, payment_id, entry_type, amount_centavos, created_at_sp
+            FROM public.ledger_entries
+            UNION ALL SELECT 'a', 'p-bill', %s, 100, TIMESTAMPTZ '2026-06-01 07:06-03'
+        )
+    """
+        + premature_resolutions
+    )
+    for movement in ("DEBIT", "RELEASE"):
+        assert db.execute(early, (movement,)).fetchall() == [
+            ("a", "p-bill", "DISPATCH_SENT_UNKNOWN", movement, 100)
+        ]
     assert db.execute(premature_resolutions).fetchall() == []
     assert balance(db, "a") == {
         "posted_balance_centavos": 725,
@@ -336,6 +340,11 @@ def test_partial_batch_resolves_only_the_matching_hold_and_claim(
         INSERT INTO ledger_entries VALUES
             ('release', 'a', 'p-bill', 'RELEASE', 100, 725, '2026-06-01 08:00-03')
     """)
+    # The 08:00 refusal cannot retroactively justify a 07:06 release.
+    assert db.execute(early, ("RELEASE",)).fetchall() == [
+        ("a", "p-bill", "TERMINAL", "RELEASE", 100)
+    ]
+    assert db.execute(premature_resolutions).fetchall() == []
     rejects(db, errors.UniqueViolation, reclaim, "p-second")
     assert db.execute(reclaim, ("p-bill",)).rowcount == 1
     duplicate = """
