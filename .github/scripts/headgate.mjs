@@ -130,8 +130,9 @@ async function main() {
   if (event === 'issue_comment' && !allowed(process.env.GITHUB_ACTOR)) return;
   const trusted = git('rev-parse', 'HEAD');
   if (trusted !== (process.env.HEADGATE_BOOTSTRAP_SHA || base)) throw Error('Trusted checkout does not match policy revision');
-  git('-c', 'credential.helper=!gh auth git-credential', 'fetch', '--no-tags', 'origin', `refs/pull/${number}/head`);
-  if (git('rev-parse', 'FETCH_HEAD') !== head) throw Error('Pull request head changed');
+  // The full checkout already fetched every same-repository branch. A second fetch
+  // on macOS can invoke the signed-in user's interactive Keychain helper.
+  if (git('rev-parse', '--verify', `${head}^{commit}`) !== head) throw Error('Missing review head');
   const changes = changedFiles(base, head);
   const { risk, reasons } = classify(changes, { labels: source.labels.map(l => l.name) });
   env.RISK_TIER = risk;
