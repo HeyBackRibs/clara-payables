@@ -7,6 +7,9 @@ import cli from '../../scripts/headgate-cli-review.js';
 const repo = process.env.GITHUB_REPOSITORY;
 export const api = (endpoint, ...args) => execFileSync('gh', ['api', `repos/${repo}/${endpoint}`, ...args],
   { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+export const graphql = (query, variables) => JSON.parse(execFileSync('gh', ['api', 'graphql', '--input', '-'], {
+  encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, input: JSON.stringify({ query, variables }),
+}));
 export const pages = endpoint => JSON.parse(api(`${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=100`,
   '--paginate', '--slurp')).flat();
 export const openPulls = () => pages('pulls?state=open&base=main').filter(p => !p.draft && p.head.repo?.full_name === repo);
@@ -42,11 +45,20 @@ function ownerCommand(pr, comments) {
     if (!latest || c.created_at > latest.created_at ||
         (c.created_at === latest.created_at && c.id > latest.id)) latest = c;
   }
-  return latest && { id: latest.id, login: owner.login, head, created_at: latest.created_at };
+  return latest;
+}
+
+// REST timestamps cannot distinguish edits made in the same second as creation.
+function unedited(id, query) {
+  if (typeof id !== 'string' || !id) return false;
+  const result = query('query($id: ID!) { node(id: $id) { ... on IssueComment { id lastEditedAt } } }', { id });
+  const node = result?.data?.node;
+  return node?.id === id && node.lastEditedAt === null &&
+    (result.errors === undefined || (Array.isArray(result.errors) && result.errors.length === 0));
 }
 
 export function snapshot(pr, pulls, reviews, { policy, canApprove = allowed, env = process.env,
-  comments = number => pages(`issues/${number}/comments`) }) {
+  comments = number => pages(`issues/${number}/comments`), graphql: query = graphql }) {
   const peers = pulls.filter(p => p.head.sha === pr.head.sha).map(p => p.number).sort();
   const ambiguous = peers.length !== 1 || peers[0] !== pr.number;
   const permissions = new Map();
@@ -73,9 +85,9 @@ export function snapshot(pr, pulls, reviews, { policy, canApprove = allowed, env
     }
     if (latestApp?.state === 'COMMENTED') {
       const command = ownerCommand(pr, comments);
-      if (command && permitted(command.login)) {
-        ownerApproval = command;
-        hash.update(JSON.stringify([pr.user.id, ownerApproval]));
+      if (command && permitted(command.user.login) && unedited(command.node_id, query)) {
+        ownerApproval = { id: command.id, login: command.user.login, head: pr.head.sha, created_at: command.created_at };
+        hash.update(JSON.stringify([pr.user.id, ownerApproval, command.node_id]));
       }
     }
     hash.update(JSON.stringify([...permissions]));

@@ -9,27 +9,54 @@ const pr = { number: 7, head: { sha: head }, base: { repo }, user: owner, labels
 const review = { id: 1, state: 'COMMENTED', commit_id: head, submitted_at: '2026-12-01T10:00:00Z',
   user: { type: 'Bot', login: 'headgate-code-reviewer[bot]' } };
 const time = '2026-12-01T10:01:00Z';
-const command = { id: 10, user: owner, author_association: 'OWNER', performed_via_github_app: null,
+const command = { id: 10, node_id: 'IC_10', user: owner, author_association: 'OWNER', performed_via_github_app: null,
   body: `/headgate approve ${head}`, created_at: time, updated_at: time };
-const options = { env: {}, canApprove: login => login === owner.login, comments: n => {
+const proof = { id: command.node_id, lastEditedAt: null };
+const options = { env: {}, canApprove: login => login === owner.login, graphql: () => ({ data: { node: proof } }), comments: n => {
   assert.equal(n, pr.number);
   return [command];
 } };
 
 test('only the latest valid owner command enters the authorization snapshot', () => {
   const earlier = '2026-12-01T10:00:30Z';
-  const result = snapshot(pr, [pr], [review], { ...options, comments: () => [command,
-    { ...command, id: 11, created_at: earlier, updated_at: earlier }, { ...command, id: 12, body: 'thanks' }] });
+  const lookups = [];
+  const result = snapshot(pr, [pr], [review], { ...options, graphql: (_, variables) => {
+    lookups.push(variables);
+    return options.graphql();
+  }, comments: () => [command, { ...command, id: 9, node_id: 'IC_9' },
+    { ...command, id: 11, node_id: 'IC_11', created_at: earlier, updated_at: earlier },
+    { ...command, id: 12, node_id: 'IC_12', body: 'thanks' }] });
+  assert.deepEqual(lookups, [{ id: command.node_id }]);
   assert.deepEqual(result.ownerApproval, { id: 10, login: owner.login, head, created_at: time });
   assert.equal(result.canApprove(owner.login), true);
   for (const patch of [{ body: command.body + '\n' }, { body: `/headgate approve ${'b'.repeat(40)}` },
-    { body: command.body.slice(0, -1) }, { author_association: 'COLLABORATOR' }, { id: 0 },
+    { body: command.body.slice(0, -1) }, { author_association: 'COLLABORATOR' }, { id: 0 }, { node_id: undefined },
     { user: { ...owner, type: 'Bot' } }, { user: { ...owner, login: 'other' } }, { user: { ...owner, id: 2 } },
     { user: { ...owner, id: undefined } }, { performed_via_github_app: { id: 1 } },
     { created_at: 'invalid', updated_at: 'invalid' }, { updated_at: '2026-12-01T10:02:00Z' }]) {
     assert.equal(snapshot(pr, [pr], [review], { ...options,
       comments: () => [{ ...command, ...patch }] }).ownerApproval, null, JSON.stringify(patch));
   }
+});
+
+test('owner signoff requires positive proof of no edits, including same-second edits', () => {
+  const signed = snapshot(pr, [pr], [review], options);
+  const gate = { target_url: `?headgate=${signed.stamp}` };
+  const targets = opts => replayTargets([pr], () => [review], () => gate, opts);
+  for (const response of [
+    { data: { node: { ...proof, lastEditedAt: time } } },
+    { data: { node: { id: command.node_id } } },
+    { data: { node: { ...proof, id: 'IC_other' } } },
+    { data: { node: null } },
+    { data: { node: proof }, errors: [{ message: 'partial response' }] },
+  ]) {
+    const opts = { ...options, graphql: () => response };
+    assert.equal(snapshot(pr, [pr], [review], opts).ownerApproval, null);
+    assert.deepEqual(targets(opts), ['7']);
+  }
+  assert.deepEqual(targets({ ...options, graphql: () => { throw Error('unavailable'); } }), ['7']);
+  assert.deepEqual(targets({ ...options, comments: () => [{ ...command, node_id: 'IC_other' }],
+    graphql: () => ({ data: { node: { ...proof, id: 'IC_other' } } }) }), ['7']);
 });
 
 test('ineligible PRs and reviews never fetch owner comments', () => {

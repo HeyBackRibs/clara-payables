@@ -115,8 +115,22 @@ test('R3 fails closed when commit identities or branch history are incomplete', 
     [force, push, { ...creation, before: 'old' }],
   ]) assert.equal(contributors(commits, rows, head), null);
   for (const missing of [null, undefined]) {
-    assert.equal(decide([gate, approval], { contributors: missing }).state, 'failure');
+    assert.deepEqual(decide([gate, approval], { contributors: missing }),
+      { state: 'failure', description: 'Cannot verify R3 contributor identities' });
   }
+});
+
+test('R3 asks non-owners for approval when there is no independent candidate to verify', () => {
+  const review = { ...gate, state: 'COMMENTED' };
+  const waiting = { state: 'failure', description: 'R3 requires independent approval after HeadGate on the current head' };
+  for (const reviews of [
+    [], [comment], [{ ...approval, commit_id: 'old' }], [{ ...approval, submitted_at: at(1) }],
+    [{ ...approval, user: { type: 'User', login: 'author' } }],
+    [{ ...approval, performed_via_github_app: { id: 42 } }], [{ ...approval, body: 'HeadGate approved this PR.' }],
+    [approval, { ...request, state: 'DISMISSED' }],
+  ]) assert.deepEqual(decide([review, ...reviews], { contributors: null }), waiting);
+  assert.deepEqual(decide([review, request], { contributors: null }),
+    { state: 'failure', description: 'Reviewer requested changes' });
 });
 
 test('only a reconciled same-head R3 rereview and later independent approval clear an App veto', () => {

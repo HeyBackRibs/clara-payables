@@ -62,8 +62,7 @@ case "$1 $2" in
   'pr diff') echo style.css ;;
   'api graphql')
     if [ "$3" = '--input' ]; then
-      cat > /dev/null
-      cat "$HOME/identities"
+      if grep -q 'lastEditedAt'; then cat "$HOME/comment-node"; else cat "$HOME/identities"; fi
     else echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'; fi ;;
   'api repos/${repo}/activity?'*) cat "$HOME/activity" ;;
   'api repos/${repo}/collaborators/'*) cat "$HOME/permission" ;;
@@ -150,6 +149,10 @@ test('R3 replay picks up a racing approval and invalidates success on revoked ac
   save('identities', { data: { repository: { pullRequest: { commits: page([{ commit }]) } } } });
   save('activity', [[{ activity_type: 'branch_creation', before: '0'.repeat(40), after: head, actor: writer }]]);
   save('permission', { permission: 'write' });
+  assert.match(run({ reviews: [comment] }).published, /state=failure.*requires independent approval/);
+  pr.commits = 2;
+  assert.match(run({ reviews }).published, /state=failure.*Cannot verify R3 contributor identities/);
+  pr.commits = 1;
   save('late', [reviews]);
   const racing = run({ reviews: [comment] }).published;
   assert.match(racing, /state=pending.*inputs changed/);
@@ -181,7 +184,7 @@ test('sole owner signs off through a live PR comment only after the current comp
   env.GITHUB_EVENT_NAME = 'issue_comment';
   env.GITHUB_ACTOR = owner.login;
   const model = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'complex') };
-  const signed = { id: 321, user: owner, author_association: 'OWNER', performed_via_github_app: null,
+  const signed = { id: 321, node_id: 'IC_321', user: owner, author_association: 'OWNER', performed_via_github_app: null,
     body: `/headgate approve ${pr.head.sha}`, created_at: '2026-12-10T10:01:00Z', updated_at: '2026-12-10T10:01:00Z' };
   const save = (comments, name = 'comments') => writeFileSync(file(name), JSON.stringify([comments]));
   writeFileSync(file('permission'), '{"permission":"admin"}');
@@ -190,6 +193,11 @@ test('sole owner signs off through a live PR comment only after the current comp
   save([signed]);
   assert.match(run({ reviews: [] }).published, /state=pending.*No review/);
   assert.match(run({ reviews: [approval] }).published, /state=pending.*audit mode/);
+  const editHistory = lastEditedAt => writeFileSync(file('comment-node'),
+    JSON.stringify({ data: { node: { id: signed.node_id, lastEditedAt } } }));
+  editHistory(signed.created_at);
+  assert.match(run({ reviews: [model] }).published, /state=failure.*[/]headgate approve /);
+  editHistory(null);
   assert.match(run({ reviews: [model] }).published, /state=success.*owner R3 sign-off passed/);
   const newer = { ...model, id: 125, submitted_at: '2026-12-10T10:02:00Z' };
   assert.match(run({ reviews: [model, newer] }).published, /state=failure/);
