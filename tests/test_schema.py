@@ -390,12 +390,12 @@ POST = """
 """
 
 
-def fund_and_hold(db: Connection) -> None:
+def fund_and_hold(db: Connection, seconds: int = -2) -> None:
     db.execute("""
         INSERT INTO ledger_entries VALUES
             ('fund', 'a', NULL, 'FUNDING', 100, 100, now() - interval '3 seconds')
     """)
-    db.execute(POST, ("hold", "HOLD", 100, 0, -2))
+    db.execute(POST, ("hold", "HOLD", 100, 0, seconds))
 
 
 def blocked(db: Connection, *kinds: str, amount: int = 100, seconds: int = 0) -> None:
@@ -523,6 +523,20 @@ def test_unknown_dispatch_requires_matching_resolution(
             if hold == 99:
                 blocked(db, amount=99)
 
+    # Neither an equal timestamp nor a backdated hold can repair an unmatched observation.
+    for seconds in (0, -2):
+        with db.transaction(force_rollback=True):
+            db.execute(dispatch, (state,))
+            db.execute(accept)
+            db.execute(RECONCILE, proof)
+            fund_and_hold(db, seconds)
+            assert db.execute(
+                "SELECT hold_entry_id FROM reconciliation_logs WHERE log_id = 'proof'"
+            ).fetchone() == (None,)
+            db.execute(resolve, (status, code, settled))
+            blocked(db)
+            still_held(db)
+
     fund_and_hold(db)
     blocked(db)
     rejects(db, errors.CheckViolation, dispatch + ", attempt_id = NULL", state)
@@ -568,16 +582,22 @@ def test_reserved_abort_requires_local_failure_proof(db: Connection) -> None:
     """
     code = "INVALID_PAYEE_DATA"
     abort = ("abort", 100, 97, "DEFINITIVE_FAILED", None, code, None, "p")
+    fence = """
+        INSERT INTO adapter_acceptance VALUES ('key', 'a', 'FENCED_UNSENT', now(), NULL, NULL)
+    """
     with db.transaction(force_rollback=True):
         db.execute(RECONCILE, abort)
+        db.execute(fence)
         db.execute(fail, (code,))
         blocked(db)
     fund_and_hold(db)
     with db.transaction(force_rollback=True):
         db.execute("UPDATE payments SET attempt_id = NULL")
+        db.execute(fence)
         db.execute(fail, (code,))
         blocked(db)
     with db.transaction(force_rollback=True):
+        db.execute(fence)
         db.execute(fail, (code,))
         blocked(db)
     for quote, principal, rejection in (
@@ -588,11 +608,35 @@ def test_reserved_abort_requires_local_failure_proof(db: Connection) -> None:
         with db.transaction(force_rollback=True):
             failure = ("DEFINITIVE_FAILED", None, rejection, None, "p")
             db.execute(RECONCILE, ("bad", quote, principal, *failure))
+            db.execute(fence)
             db.execute(fail, (rejection,))
             blocked(db)
+    with db.transaction(force_rollback=True):
+        db.execute(
+            RECONCILE,
+            (
+                "changed",
+                101,
+                98,
+                "DEFINITIVE_FAILED",
+                None,
+                "AMOUNT_CHANGED",
+                None,
+                "p",
+            ),
+        )
+        db.execute(fence)
+        blocked(db)
+        still_held(db)
+        db.execute(fail, ("AMOUNT_CHANGED",))
+        blocked(db, "DEBIT")
+        blocked(db, amount=101)
+        still_held(db)
+        resolve_once(db, "RELEASE")
     db.execute(RECONCILE, abort)
     blocked(db)
     with db.transaction(force_rollback=True):
+        db.execute(fence)
         db.execute(fail, ("AMOUNT_CHANGED",))
         blocked(db)
     with db.transaction(force_rollback=True):
@@ -602,6 +646,9 @@ def test_reserved_abort_requires_local_failure_proof(db: Connection) -> None:
         db.execute(fail, (code,))
         blocked(db)
     db.execute(fail, (code,))
+    blocked(db)
+    still_held(db)
+    db.execute(fence)
     blocked(db, "DEBIT")
     still_held(db)
     resolve_once(db, "RELEASE")
