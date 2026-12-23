@@ -30,7 +30,7 @@ permissions:
 jobs:
   scan:
     if: github.repository == 'HeyBackRibs/clara-payables' && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, clara-payables-mac]
     timeout-minutes: 5
     outputs:
       prs: ${{ steps.targets.outputs.prs }}
