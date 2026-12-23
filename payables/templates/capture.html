@@ -1,0 +1,53 @@
+<dialog id="payment-editor" aria-labelledby="editor-title">
+  <form id="capture-form" method="post" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="editor-bar">
+      <h2 id="editor-title">New Payment</h2>
+      <button type="button" id="close-editor" class="icon-button" aria-label="Close dialog">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+    </div>
+    <div class="editor-body">
+      <div class="file-pane">
+        <div id="dropzone">
+          <svg class="icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 4h13l7 7v17H6zM19 4v7h7m-10 13V14m-4 4 4-4 4 4"/></svg>
+          <h3>Upload a boleto</h3>
+          <p>Drop a PDF, XML, PNG or JPG here.<br>Up to 10 MB, one file at a time.</p>
+          <input type="file" id="boleto-file" accept=".pdf,.xml,.png,.jpg" hidden>
+          <button type="button" class="primary" id="choose-file">Choose file</button>
+          <p id="file-label"></p>
+          <p class="sample">This demo reads test metadata, not scans.<br><a href="/static/sample-boleto.xml" download>Download sample XML</a></p>
+        </div>
+      </div>
+      <fieldset id="capture-fields">
+        <legend class="sr-only">Payment information</legend>
+        <h3>Payment information</h3>
+        <label>Payment method
+          <select name="rail"><option value="boleto">Boleto de cobrança</option></select>
+        </label>
+        <div>
+          <label for="payment-code">Identifier</label>
+          <div class="identifier">
+            <textarea rows="2" id="payment-code" name="payment_code" placeholder="Enter the 47-digit boleto code" maxlength="100" required spellcheck="false" inputmode="numeric" aria-describedby="capture-status"></textarea>
+            <button type="button" class="control" id="check-code">Check code</button>
+          </div>
+          <p id="capture-status" role="status"></p>
+        </div>
+        <fieldset id="bill-fields" disabled>
+          <legend>Payment details</legend>
+          <label>Payee name<input name="payee_name" required maxlength="160"></label>
+          <label>CNPJ or CPF<input name="payee_document" required maxlength="18" autocapitalize="characters" spellcheck="false"></label>
+          <label>Amount (R$)<input name="amount" required placeholder="0,00" maxlength="20" inputmode="decimal" pattern="[0-9]{1,17}([.,][0-9]{1,2})?"></label>
+          <label>Due date<input name="due_date" type="date" required max="9999-12-31"></label>
+        </fieldset>
+        <label>Expense details <textarea name="expense_details" maxlength="500" rows="3" placeholder="What is this payment for? (optional)"></textarea></label>
+      </fieldset>
+    </div>
+    <p id="capture-error" role="alert" hidden></p>
+    <div class="editor-bar editor-actions">
+      <div>Principal <strong id="draft-total">—</strong></div>
+      <button id="cancel-draft" class="control" type="button">Cancel</button>
+      <button id="save-draft" class="primary" type="submit" disabled>Save Draft</button>
+    </div>
+  </form>
+</dialog>

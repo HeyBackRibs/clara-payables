@@ -1,3 +1,4 @@
+import re
 import secrets
 from datetime import date
 
@@ -6,6 +7,8 @@ from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .balances import balance, entries
+from .boletos import MAX_BYTES
+from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
 from .db import connect
 from .seed import DEMO_PASSWORD, DEMO_USERS
@@ -29,11 +32,10 @@ def _brl(centavos: int) -> str:
 
 
 def _document(value: str) -> str:
-    if value.isascii() and value.isdigit():
-        if len(value) == 14:
-            return f"{value[:2]}.{value[2:5]}.{value[5:8]}/{value[8:12]}-{value[12:]}"
-        if len(value) == 11:
-            return f"{value[:3]}.{value[3:6]}.{value[6:9]}-{value[9:]}"
+    if re.fullmatch(r"[A-Z0-9]{12}[0-9]{2}", value):
+        return f"{value[:2]}.{value[2:5]}.{value[5:8]}/{value[8:12]}-{value[12:]}"
+    if re.fullmatch(r"[0-9]{11}", value):
+        return f"{value[:3]}.{value[3:6]}.{value[6:9]}-{value[9:]}"
     return value
 
 
@@ -97,14 +99,25 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.before_request
     def authorize() -> None:
+        upload = request.endpoint == "draft" and request.view_args["action"] == "upload"
+        if upload:
+            # Raw upload: bound the file itself, not a multipart envelope.
+            # Read one sentinel byte to detect oversize streams without Content-Length.
+            request.max_content_length = MAX_BYTES + 1
         if (
             "company_id" in request.args
-            or "company_id" in request.form
+            or (
+                request.method == "POST" and not upload and "company_id" in request.form
+            )
             or "X-Company-Id" in request.headers
         ):
             abort(403)
         if request.method == "POST":
-            token = request.form.get("csrf_token", "")
+            token = (
+                request.headers.get("X-CSRF-Token", "")
+                if upload
+                else request.form.get("csrf_token", "")
+            )
             if not token.isascii() or not secrets.compare_digest(token, _csrf_token()):
                 abort(403)
 
@@ -207,6 +220,48 @@ def create_app(dsn: str | None = None) -> Flask:
                 account=account,
                 **values,
             )
+
+    @app.post("/drafts", defaults={"draft_id": None, "action": "start"})
+    @app.get("/drafts/<draft_id>", defaults={"action": "load"})
+    @app.post("/drafts/<draft_id>/<any(lookup,upload,save,discard,cancel):action>")
+    def draft(draft_id: str | None, action: str) -> ResponseReturnValue:
+        if session.get("role") != "operator":
+            abort(403)
+        if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
+            abort(404)
+        user = session["user_id"]
+
+        def require_operator(conn):
+            if not conn.execute(
+                """SELECT 1 FROM public.users
+                   WHERE company_id = %s AND user_id = %s AND email = %s
+                     AND role = 'operator' AND active FOR SHARE""",
+                (_COMPANY, user, session["email"]),
+            ).fetchone():
+                session.clear()
+                abort(403)
+
+        upload = None
+        if action == "upload":
+            with connect(dsn) as conn:
+                require_operator(conn)
+                can_upload = conn.execute(
+                    """SELECT 1 FROM public.payment_drafts
+                       WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
+                         AND status = 'DRAFT' AND payment_id IS NULL""",
+                    (_COMPANY, user, draft_id),
+                ).fetchone()
+            # Skip extraction on denial; classify and audit it under the same locks as success.
+            if can_upload:
+                upload = read_upload()
+        with connect(dsn) as conn:
+            # Acquire the company lock before any foreign key can take a key-share lock.
+            conn.execute(
+                "SELECT FROM public.companies WHERE company_id = %s FOR UPDATE",
+                (_COMPANY,),
+            )
+            require_operator(conn)
+            return capture(conn, _COMPANY, user, draft_id, action, upload)
 
     @app.post("/logout")
     def logout() -> ResponseReturnValue:

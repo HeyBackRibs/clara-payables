@@ -3,11 +3,13 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
+from payables import drafts
 from payables.app import create_app
 from payables.db import connect, migrate
 from payables.seed import seed
@@ -99,6 +101,88 @@ def test_init_and_login_ignore_user_schema(_cluster: psycopg.Connection) -> None
         assert "operator@clara.test" in client.get("/").text
     finally:
         _cluster.execute("DROP DATABASE payables_shadow WITH (FORCE)")
+
+
+@pytest.mark.parametrize(
+    ("old_id", "linked"),
+    [
+        (None, False),
+        ("legacy/8", False),
+        (".", False),
+        ("..", False),
+        pytest.param("existing-id", False, id="duplicate-legacy"),
+        pytest.param("existing-id", True, id="linked-collision"),
+    ],
+)
+def test_upgrade_legacy_draft_allows_recapture(
+    db: psycopg.Connection, database_url: str, old_id: str | None, linked: bool
+) -> None:
+    seed(db)
+    company, user = "clara-demo", "demo-001"
+    db.execute(
+        """
+        INSERT INTO payments (company_id, payment_id, bill_id, draft_id, requester_user_id,
+                              idempotency_key, payload_hash, amount_centavos,
+                              rail, entry_channel, status)
+        VALUES ('clara-demo', 'legacy', 'bill-1', %s, 'demo-001',
+                'legacy-key', 'legacy-hash', 10001, 'boleto', 'web', 'DRAFT'),
+               ('clara-demo', 'usable', 'bill-2', 'existing-id', 'demo-001',
+                'usable-key', 'usable-hash', 9790, 'boleto', 'web', 'DRAFT'),
+               ('clara-demo', 'closed', 'bill-1', %s, 'demo-001',
+                'closed-key', 'closed-hash', 10001, 'boleto', 'web', 'CANCELED')
+        """,
+        (old_id, old_id),
+    )
+    if linked:
+        db.execute("""
+            INSERT INTO payment_drafts (company_id, draft_id, requester_user_id,
+                                        payment_id, source, canonical_payment_code)
+            SELECT company_id, 'existing-id', 'demo-001', 'usable', source, canonical_payment_code
+            FROM bills WHERE bill_id = 'bill-2'
+        """)
+    sql = Path(__file__).resolve().parents[1] / "sql"
+    for name in ("010_legacy_draft_ids.sql", "011_legacy_draft_routes.sql"):
+        db.execute((sql / name).read_text(encoding="utf-8"))
+    ids = dict(db.execute("SELECT payment_id, draft_id FROM payments").fetchall())
+    db.commit()
+    legacy_id = ids["legacy"]
+    assert UUID(legacy_id).version == 4
+    if old_id == "existing-id" and not linked:
+        assert UUID(ids["usable"]).version == 4
+        assert ids["usable"] != legacy_id
+    else:
+        assert ids["usable"] == "existing-id"
+
+    client = create_app(database_url).test_client()
+    with client.session_transaction() as session:
+        session.update(
+            company_id=company,
+            user_id=user,
+            email="operator@clara.test",
+            role="operator",
+            csrf_token="upgrade-token",
+        )
+    path = f"/drafts/{legacy_id}"
+    response = client.get(path)
+    assert response.status_code == 200
+    opened = response.json
+    assert opened["payment_id"] == "legacy"
+    canceled = client.post(f"{path}/cancel", data={"csrf_token": "upgrade-token"})
+    assert canceled.status_code == 200
+    assert client.get(f"/drafts/{ids['usable']}").json["payment_id"] == "usable"
+
+    replacement = drafts.start(db, company, user)
+    code = opened["payment_code"]
+    drafts.lookup(db, company, user, replacement, code, "typed")
+    saved = drafts.save(db, company, user, replacement, code, {})
+    assert saved["bill_id"] == "bill-1"
+    rows = db.execute("SELECT payment_id, draft_id, status FROM payments").fetchall()
+    assert set(rows) == {
+        ("legacy", legacy_id, "CANCELED"),
+        ("usable", ids["usable"], "DRAFT"),
+        ("closed", old_id, "CANCELED"),
+        (saved["payment_id"], replacement, "DRAFT"),
+    }
 
 
 def test_recover_legacy_role_workspace(_cluster: psycopg.Connection) -> None:

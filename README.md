@@ -37,6 +37,58 @@ always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
 Payments. These screens cannot send money or change approvals.
 
+## Capture a boleto
+
+Run `uv run python -m payables init` to apply pending migrations before
+starting the web server. Sign in as **Operator** and select **New Payment**.
+Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose
+**Check code**, or drop a single supported file on the left. Try the
+[sample XML](payables/static/sample-boleto.xml) for Papelaria Demo.
+
+The demo checks the currency and all four check digits. Existing obligations
+supply their saved details. For a new code, enter the payee name and CPF or
+CNPJ. A CNPJ can include letters in the first twelve positions; the last
+two characters must be digits. The code fills in the principal when present.
+Enter the printed due date: the same factor can refer to two dates, 9,000
+days apart, because the numbering restarted on 22 February 2025. Either
+matching date is valid.
+Copy any missing amount from the document. Check the payee, principal and
+due date before choosing **Save Draft**. These details stay with the bill
+even if you cancel the draft. You can change the expense details on a new
+draft, but you cannot correct an existing bill by recapturing its code.
+Open a saved draft from its payee name in **Drafts** to inspect or cancel
+it. Canceling a saved draft leaves a canceled record in Overview. Only its
+operator can manage it. Cancel unsent drafts before removing operator
+access. Deactivation does not transfer ownership or free the boleto for
+a second draft. Closing the editor never cancels a saved draft, even if a
+connection error hid the save confirmation. The same boleto
+cannot have two open drafts or be recaptured while awaiting approval,
+scheduled, in progress or settled. An upgrade with duplicate live drafts must be
+reconciled before applying the unique draft constraint.
+When you upgrade, existing unsent standalone drafts without usable IDs
+receive IDs so their operators can open and cancel them. Capture blocks
+conflicting check digits and bills whose stored amount or due date
+contradicts the code. It does not rewrite financial terms. Use a fresh
+disposable database for the corrected dashboard sample.
+
+Uploads are limited to **10 MB (10,000,000 bytes)**. The local extractor
+reads one explicit test field, not OCR, arbitrary document text or a live
+registry. Use synthetic files only. The file is not retained. For oversized
+uploads without a declared size, `file_size_is_lower_bound` marks the
+recorded `file_size_bytes` as a minimum, not an exact file size.
+
+| Format | Test metadata |
+| --- | --- |
+| XML | `<boleto><payment_code>…</payment_code></boleto>` in UTF-8 |
+| PDF | `%payment_code=…` on the line after the PDF 1.0–1.7 header. Use sequential generation-zero objects with single-line dictionaries and one classic cross-reference table. No streams or incremental updates. See the [test file builder](tests/test_boletos.py). |
+| PNG | `tEXt` chunk with keyword `payment_code` |
+| JPG | Baseline JPEG with one `COM` segment containing `payment_code=…` before the scan |
+
+Replace `…` with the code. Pix, utility bills and malformed identifiers
+cannot be saved. Saving does not request a quote, schedule or send money.
+
+## Optional dashboard sample
+
 A normal `init` creates no payments. For an optional, populated example, use
 a fresh, disposable demo database initialized as above and run:
 
