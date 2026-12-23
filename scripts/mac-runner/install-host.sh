@@ -43,11 +43,11 @@ if [[ ! -f .runner ]]; then
   [[ $(./bin/Runner.Listener --version) == "$runner_version" ]] || fail 'Unexpected runner version.'
   # Feed the token over stdin, not argv, and never inherit the administrator environment.
   api --method POST "repos/$repo/actions/runners/registration-token" | /usr/bin/jq -er '.token | strings | select(length > 0)' |
-    /usr/bin/env -i HOME="$runner_home" PATH="$runner_path" /bin/bash -ec '
-      IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN
+    /usr/bin/env -i HOME="$runner_home" PATH="$runner_path" /bin/bash -es -- "https://github.com/$repo" "$name" 3<&0 <<'REGISTER'
+      IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN <&3
       export ACTIONS_RUNNER_INPUT_TOKEN
       exec ./config.sh --unattended --url "$1" --name "$2" --labels "$2" --work _work
-    ' runner "https://github.com/$repo" "$name"
+REGISTER
 fi
 runner_id=$(/usr/bin/jq -er --arg url "https://github.com/$repo" --arg name "$name" '
   select(.gitHubUrl == $url and .agentName == $name) | .agentId | numbers

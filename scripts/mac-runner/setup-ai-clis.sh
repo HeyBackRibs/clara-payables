@@ -29,7 +29,11 @@ done
 [[ -f $HOME/.codex/auth.json ]] || fail 'Sign in using codex login with ChatGPT first.'
 link_once "$HOME/.codex/auth.json" "$runner_home/.codex/auth.json"
 
-# Use the signed-in user's Keychain, but no inherited API keys or personal CLI settings.
+# Antigravity also needs its OAuth file; keep plugins, conversations and settings separate.
+oauth=.gemini/antigravity-cli/antigravity-oauth-token
+if [[ -f "$HOME/$oauth" && ! -e "$runner_home/$oauth" ]]; then
+  link_once "$HOME/$oauth" "$runner_home/$oauth"
+fi
 user=$(id -un)
 cd "$runner_home"
 run_cli() {
