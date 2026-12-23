@@ -196,6 +196,38 @@ def test_malformed_metadata(data: bytes, extension: str) -> None:
         extract(data, extension)
 
 
+def test_pdf_markers_without_objects_or_table() -> None:
+    data = (
+        b"%PDF-1.4\n%payment_code="
+        + DIGITS.encode()
+        + b"\nendobj\nxref\ntrailer\nstartxref\n78\n%%EOF"
+    )
+    with pytest.raises(ValueError, match="^EXTRACTION_FAILED$"):
+        extract(data, ".pdf")
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        (b"1 0 obj", b"2 0 obj"),
+        (b"/Catalog", b"/Invalid"),
+        (b"xref\n0 4", b"xref\n0 3"),
+        (b"xref\n0 4", b"xref\n0 1000000000"),
+        (b"65535 f", b"65535 n"),
+        (b"65535 f \n000", b"65535 f \n001"),
+        (b"00000 n \n000", b"00000 n \n001"),
+        (b"/Size 4", b"/Size 3"),
+        (b"/Root 1", b"/Root 2"),
+        (b"/Root 1", b"/Root 4"),
+        (b"startxref\n", b"startxref\n1"),
+    ],
+)
+def test_pdf_inconsistent_structure(original: bytes, replacement: bytes) -> None:
+    data = pdf(CODE).replace(original, replacement, 1)
+    with pytest.raises(ValueError, match="^EXTRACTION_FAILED$"):
+        extract(data, ".pdf")
+
+
 @pytest.mark.parametrize("extension", ["", "xml", ".jpeg", ".txt", ".xml.exe"])
 def test_unsupported_extension(extension: str) -> None:
     with pytest.raises(ValueError, match="^UNSUPPORTED_FILE_TYPE$"):

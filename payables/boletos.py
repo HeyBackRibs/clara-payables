@@ -74,20 +74,52 @@ def _xml(data: bytes) -> bytes:
     return match[1]
 
 
+_PDF_HEADER = re.compile(rb"%PDF-1\.[0-7]\r?\n%payment_code=([^\r\n]+)\r?\n")
+_PDF_OBJECT = re.compile(
+    rb"([1-9][0-9]{0,2}) 0 obj\r?\n<< (/[^\r\n]{1,4095}) >>\r?\nendobj\r?\n"
+)
+_PDF_XREF = re.compile(
+    rb"xref\r?\n0 ([1-9][0-9]{0,2})\r?\n0000000000 65535 f(?: \n|\r\n)"
+)
+_PDF_ENTRY = re.compile(rb"([0-9]{10}) 00000 n(?: \n|\r\n)")
+_PDF_TRAILER = re.compile(
+    rb"trailer\r?\n<< /Size ([1-9][0-9]{0,2}) /Root ([1-9][0-9]{0,2}) 0 R >>\r?\n"
+    rb"startxref\r?\n([0-9]{1,10})\r?\n%%EOF\s*"
+)
+
+
 def _pdf(data: bytes) -> bytes:
     # Header comment only: never look inside content streams for a candidate.
-    header = re.match(rb"%PDF-1\.[0-7]\r?\n%payment_code=([^\r\n]*)\r?\n", data)
+    header = _PDF_HEADER.match(data)
     if not header or data.count(b"%payment_code=") != 1:
         raise ValueError
-    start = data.rfind(b"startxref")
-    trailer = re.fullmatch(rb"startxref\s+([0-9]{1,10})\s+%%EOF\s*", data[start:])
-    if not trailer:
+    # One classic table, with objects in number order and no streams or updates.
+    offset = data.find(b"\nxref", header.end()) + 1
+    table = _PDF_XREF.match(data, offset)
+    if not table:
         raise ValueError
-    offset = int(trailer[1])
-    if not (
-        data.startswith(b"xref", offset)
-        and data.find(b"endobj", header.end(), offset) >= 0
-        and data.find(b"trailer", offset, start) >= 0
+    size = int(table[1])
+    pos = header.end()
+    row = table.end()
+    catalog = None
+    for number in range(1, size):
+        obj = _PDF_OBJECT.match(data, pos, offset)
+        entry = _PDF_ENTRY.match(data, row)
+        if not obj or int(obj[1]) != number or not entry or int(entry[1]) != pos:
+            raise ValueError
+        if data.startswith(b"/Type /Catalog ", obj.start(2)):
+            if catalog is not None:
+                raise ValueError
+            catalog = number
+        pos = obj.end()
+        row = entry.end()
+    trailer = _PDF_TRAILER.fullmatch(data, row)
+    if (
+        pos != offset
+        or not trailer
+        or int(trailer[1]) != size
+        or int(trailer[2]) != catalog
+        or int(trailer[3]) != offset
     ):
         raise ValueError
     return header[1]
