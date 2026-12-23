@@ -1,0 +1,14 @@
+.DS_Store
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+!.env.example
+.dexter/
+.omp-sessions/*
+!.omp-sessions/.gitkeep

@@ -1,0 +1,18 @@
+# Build mode configuration for Clara Conta Payables case
+mnemopi:
+  scoping: per-project
+autolearn:
+  enabled: false
+  autoContinue: false
+skills:
+  includeSkills:
+    - dexter
+    - ponytail
+    - tdd
+    - coding-behavior
+    - code-review
+    - diagnosing-bugs
+    - hallmark
+task:
+  agentModelOverrides:
+    reviewer: openai-codex/gpt-6.3-astra:xhigh
