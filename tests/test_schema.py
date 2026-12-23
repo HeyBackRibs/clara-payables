@@ -227,17 +227,142 @@ def test_claim_survives_retry_wait_and_settlement_but_not_failure(
     )
 
 
-RECONCILE = """
+_RECONCILE_INSERT = """
     INSERT INTO reconciliation_logs (log_id, company_id, bill_id, payment_id, batch_id,
         attempt_id, idempotency_key, attempt_number, registry_quote_centavos,
         principal_centavos, fine_centavos, interest_centavos, status, provider_outcome,
         rejection_code, settled_at_sp, created_at_sp)
+"""
+RECONCILE = (
+    _RECONCILE_INSERT
+    + """
     SELECT %s, company_id, bill_id, payment_id, batch_id, attempt_id, idempotency_key,
         1, %s, %s, 2, 1, %s, %s, %s, %s, now()
     FROM payments WHERE payment_id = %s
 """
+)
 
 
+@pytest.mark.preflight
+def test_partial_batch_resolves_only_the_matching_hold_and_claim(
+    db: Connection, premature_resolutions: str
+) -> None:
+    db.execute("""
+        UPDATE payment_batches SET item_count = 2, total_centavos = 375, status = 'PROCESSING'
+        WHERE batch_id = 'batch';
+        INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
+            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document)
+        VALUES ('a', 'second', 'boleto', 'typed', repeat('2', 47), repeat('2', 47),
+            '2026-06-01', 275, 0, 0, '00000000000000');
+        INSERT INTO payments (company_id, payment_id, bill_id, batch_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status,
+            attempt_id, dispatch_state)
+        SELECT company_id, 'p-' || bill_id, bill_id, 'batch', 'alice', 'key-' || bill_id,
+            'terms', amount_centavos, 'boleto', 'web', 'PROCESSING', 'try-' || bill_id, 'DISPATCHING'
+        FROM bills WHERE company_id = 'a';
+        INSERT INTO ledger_entries VALUES
+            ('fund', 'a', NULL, 'FUNDING', 1000, 1000, '2026-06-01 07:00-03'),
+            ('h1', 'a', 'p-bill', 'HOLD', 100, 900, '2026-06-01 07:01-03'),
+            ('h2', 'a', 'p-second', 'HOLD', 275, 625, '2026-06-01 07:02-03');
+        INSERT INTO adapter_acceptance
+        SELECT idempotency_key, company_id, 'ACCEPTED', '2026-06-01 07:03-03',
+            '2026-06-01 07:03-03', '{}' FROM payments;
+        UPDATE payments SET dispatch_state = 'DISPATCH_SENT_UNKNOWN' WHERE payment_id = 'p-bill'
+    """)
+    observe = (
+        _RECONCILE_INSERT
+        + """
+        SELECT %s, company_id, bill_id, payment_id, batch_id, attempt_id, %s, 1,
+            amount_centavos, amount_centavos, 0, 0, %s, %s, %s, %s, %s
+        FROM payments WHERE payment_id = %s
+    """
+    )
+    settled = "2026-06-01 07:04-03"
+    paid = ("CONFIRMED_PAID", "PAID", None, settled, settled)
+    db.execute(observe, ("paid", "key-second", *paid, "p-second"))
+    db.execute("""
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'PAID',
+            settled_at_sp = '2026-06-01 07:04-03' WHERE payment_id = 'p-second';
+        INSERT INTO ledger_entries VALUES
+            ('debit', 'a', 'p-second', 'DEBIT', 275, 625, '2026-06-01 07:04-03')
+    """)
+    timeout = ("UNKNOWN_TIMEOUT", "PROCESSING", None, None, "2026-06-01 07:05-03")
+    db.execute(observe, ("timeout", "key-bill", *timeout, "p-bill"))
+    reclaim = """
+        INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+        SELECT company_id, 'new', bill_id, requester_user_id,
+            'fresh', payload_hash, amount_centavos, rail, entry_channel, 'PROCESSING'
+        FROM payments WHERE payment_id = %s
+    """
+    rejects(db, errors.UniqueViolation, reclaim, "p-bill")
+    fail = """
+        UPDATE payments SET dispatch_state = 'TERMINAL', status = 'FAILED',
+            rejection_code = 'INVALID_PAYEE_DATA' WHERE payment_id = 'p-bill'
+    """
+    late = "2026-06-01 08:00-03"
+    failure = ("DEFINITIVE_FAILED", "FAILED", "INVALID_PAYEE_DATA", None, late)
+    rejects(
+        db,
+        errors.ForeignKeyViolation,
+        observe,
+        "late",
+        "key-second",
+        *failure,
+        "p-bill",
+    )
+    rejects(db, errors.CheckViolation, fail)
+    # Check hypothetical postings without requiring the database to accept a bad write.
+    early = (
+        """
+        WITH ledger_entries AS (
+            SELECT company_id, payment_id, entry_type, amount_centavos, created_at_sp
+            FROM public.ledger_entries
+            UNION ALL SELECT 'a', 'p-bill', %s, 100, TIMESTAMPTZ '2026-06-01 07:06-03'
+        )
+    """
+        + premature_resolutions
+    )
+    for movement in ("DEBIT", "RELEASE"):
+        assert db.execute(early, (movement,)).fetchall() == [
+            ("a", "p-bill", "DISPATCH_SENT_UNKNOWN", movement, 100)
+        ]
+    assert db.execute(premature_resolutions).fetchall() == []
+    assert balance(db, "a") == {
+        "posted_balance_centavos": 725,
+        "active_holds_centavos": 100,
+        "available_balance_centavos": 625,
+    }
+
+    db.execute(observe, ("late", "key-bill", *failure, "p-bill"))
+    db.execute(fail)
+    db.execute("""
+        INSERT INTO ledger_entries VALUES
+            ('release', 'a', 'p-bill', 'RELEASE', 100, 725, '2026-06-01 08:00-03')
+    """)
+    # The 08:00 refusal cannot retroactively justify a 07:06 release.
+    assert db.execute(early, ("RELEASE",)).fetchall() == [
+        ("a", "p-bill", "TERMINAL", "RELEASE", 100)
+    ]
+    assert db.execute(premature_resolutions).fetchall() == []
+    rejects(db, errors.UniqueViolation, reclaim, "p-second")
+    assert db.execute(reclaim, ("p-bill",)).rowcount == 1
+    duplicate = """
+        INSERT INTO ledger_entries
+        SELECT 'duplicate', company_id, payment_id, %s, amount_centavos, 725,
+            '2026-06-01 08:01-03' FROM payments WHERE payment_id = %s
+    """
+    for member in ("p-bill", "p-second"):
+        for movement in ("DEBIT", "RELEASE"):
+            rejects(db, errors.UniqueViolation, duplicate, movement, member)
+    assert balance(db, "a") == {
+        "posted_balance_centavos": 725,
+        "active_holds_centavos": 0,
+        "available_balance_centavos": 725,
+    }
+
+
+@pytest.mark.preflight
 def test_unresolved_dispatch_keeps_bill_claim_until_decision(db: Connection) -> None:
     db.execute("""
         INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,

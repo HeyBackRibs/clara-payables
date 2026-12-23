@@ -77,6 +77,24 @@ def database_url(
 
 
 @pytest.fixture
-def db(database_url: str) -> Iterator[psycopg.Connection]:
+def premature_resolutions() -> str:
+    return """
+        SELECT company_id, payment_id, p.dispatch_state, l.entry_type, l.amount_centavos
+        FROM payments p JOIN ledger_entries l USING (company_id, payment_id)
+        WHERE l.entry_type IN ('DEBIT', 'RELEASE') AND p.dispatch_state IS NOT NULL
+          AND (p.dispatch_state <> 'TERMINAL' OR NOT EXISTS (
+              SELECT 1 FROM reconciliation_logs r
+              WHERE r.company_id = p.company_id AND r.payment_id = p.payment_id
+                AND r.attempt_id = p.attempt_id AND r.idempotency_key = p.idempotency_key
+                AND r.created_at_sp <= l.created_at_sp
+                AND r.status = CASE l.entry_type WHEN 'DEBIT' THEN 'CONFIRMED_PAID'
+                                    ELSE 'DEFINITIVE_FAILED' END
+          ))
+    """
+
+
+@pytest.fixture
+def db(database_url: str, premature_resolutions: str) -> Iterator[psycopg.Connection]:
     with connect(database_url) as conn:
         yield conn
+        assert conn.execute(premature_resolutions).fetchall() == []

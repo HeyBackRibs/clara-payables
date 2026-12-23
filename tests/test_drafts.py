@@ -222,6 +222,7 @@ def test_recapture_legacy_multiline_name(db: Connection, draft: str) -> None:
     assert load(db, COMPANY, USER, replacement)["bill"]["payee_name"] == "Gráfica\nIpê"
 
 
+@pytest.mark.preflight
 @pytest.mark.parametrize("source", ["typed", "upload"])
 def test_manual_terms_must_match_encoded_values(
     db: Connection, draft: str, source: str
@@ -465,6 +466,7 @@ def test_discard_cannot_cancel_a_concurrent_save(
     assert load(db, COMPANY, USER, draft)["payment_id"] == saved["payment_id"]
 
 
+@pytest.mark.preflight
 def test_concurrent_sources_share_one_unsent_draft(
     db: Connection, draft: str, database_url: str
 ) -> None:

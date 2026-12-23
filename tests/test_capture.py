@@ -213,6 +213,7 @@ def test_unavailable_drafts_reject_upload_before_extraction(
     ]
 
 
+@pytest.mark.preflight
 def test_revocation_during_upload_prevents_capture(
     client: FlaskClient, db: Connection, draft: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -357,6 +358,7 @@ def test_unsaved_draft_requires_discard(
     assert not db.execute("SELECT 1 FROM payments").fetchone()
 
 
+@pytest.mark.preflight
 def test_upload_at_limit_save_and_cancel_without_dispatch(
     client: FlaskClient, db: Connection, draft: str
 ) -> None:
@@ -370,11 +372,11 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
         FROM outbox_events WHERE event_name = 'ap_bill_uploaded'
     """).fetchall() == [("10000000", "success")]
     details = "Private office supplies"
-    saved = client.post(
-        f"{path}/save",
-        data={**CSRF, "payment_code": SEEDED, "expense_details": details},
-    )
+    form = {**CSRF, "payment_code": SEEDED, "expense_details": details}
+    saved = client.post(f"{path}/save", data=form)
     assert saved.status_code == 200
+    assert saved.json["draft_id"] == draft
+    payment_id = saved.json["payment_id"]
     assert saved.json["bill_id"] == "bill-1"
     assert saved.json["status"] == "DRAFT"
     # A client that missed the save response still thinks it can discard.
@@ -382,7 +384,20 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
     assert discard.status_code == 409
     assert discard.json["error"] == "DRAFT_SAVED"
     assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
-        (saved.json["payment_id"], "DRAFT")
+        (payment_id, "DRAFT")
+    ]
+    retry = client.post(f"{path}/save", data=form)
+    assert retry.status_code == 200
+    assert retry.json == saved.json
+    conflict = client.post(f"{path}/save", data={**form, "expense_details": "changed"})
+    assert conflict.status_code == 409
+    assert conflict.json["error"] == "DRAFT_CONFLICT"
+    assert db.execute("""
+        SELECT action, draft_id, rejection_code FROM boundary_audit_logs
+        WHERE NOT accepted ORDER BY action
+    """).fetchall() == [
+        ("discard", draft, "DRAFT_SAVED"),
+        ("save", draft, "DRAFT_CONFLICT"),
     ]
 
     class StalledBody:
@@ -407,19 +422,42 @@ def test_upload_at_limit_save_and_cancel_without_dispatch(
         due_to=None,
     )
     (row,) = dashboard["payments"]
-    assert (row["payment_id"], row["source"]) == (saved.json["payment_id"], "upload")
+    assert (row["payment_id"], row["source"]) == (payment_id, "upload")
     assert db.execute(
-        "SELECT source FROM bills WHERE bill_id = 'bill-1'"
-    ).fetchone() == ("typed",)
+        "SELECT bill_id, source, amount_centavos FROM bills WHERE canonical_payment_code = %s",
+        (SEEDED,),
+    ).fetchall() == [("bill-1", "typed", 10001)]
     canceled = client.post(f"{path}/cancel", data=CSRF)
     assert canceled.status_code == 200
     assert canceled.json == {"draft_id": draft, "status": "CANCELED"}
-    assert db.execute("""
+    assert db.execute("SELECT status FROM payments").fetchall() == [("CANCELED",)]
+    retry = client.post(f"{path}/cancel", data=CSRF)
+    assert retry.status_code == 200
+    assert retry.json == canceled.json
+    assert (
+        db.execute("""
         SELECT draft_id, payment_id, rail_classification FROM boundary_audit_logs
         WHERE action = 'cancel' AND accepted
-    """).fetchall() == [(draft, saved.json["payment_id"], "boleto")]
-    assert db.execute("SELECT status, dispatch_state FROM payments").fetchall() == [
-        ("CANCELED", None)
+    """).fetchall()
+        == [(draft, payment_id, "boleto")] * 2
+    )
+    assert db.execute("""
+        SELECT draft_id, payment_id, bill_id, p.amount_centavos, d.expense_details,
+               d.status, p.status, p.submitted_at_sp, p.attempt_id, p.dispatch_state
+        FROM payments p LEFT JOIN payment_drafts d USING (company_id, draft_id, payment_id)
+    """).fetchall() == [
+        (
+            draft,
+            payment_id,
+            "bill-1",
+            10001,
+            details,
+            "CANCELED",
+            "CANCELED",
+            None,
+            None,
+            None,
+        )
     ]
     assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
     assert not db.execute(

@@ -13,3 +13,5 @@ dev = ["pytest>=8,<10", "ruff"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = ["preflight: fast payment safety checks for local development"]
