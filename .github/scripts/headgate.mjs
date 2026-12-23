@@ -92,6 +92,8 @@ async function review(changes, risk) {
   const unresolved = registry.status !== 'ok' || registry.entries.some(e => e.active);
   const { complexity } = classify(changes, { labels: source.labels.map(l => l.name), audit: mode === 'audit', unresolved });
   env.HEADGATE_COMPLEXITY = complexity;
+  env.HEADGATE_CLI_TIMEOUT_MS = complexity === 'complex' ? '1200000' : '600000';
+  env.HEADGATE_FAST_LATENCY_SLO_MS = String(Number(prepared.latency_budget_seconds) * 1000);
   const preflight = ctl('submit-preflight', { GH_TOKEN: app, PREFLIGHT_FILE: join(ctx, 'headgate_preflight.json') });
   if (preflight.has_blocking === 'true') return;
   prepareScope(changes, risk, complexity);

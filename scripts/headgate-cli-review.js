@@ -22,7 +22,8 @@ const DEFAULT_PROVIDERS = ['antigravity', 'codex'];
 const DEFAULT_TIMEOUT_MS = 600_000;
 const DEFAULT_SLO_MS = 180_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-const MAX_AGY_ARGV_PROMPT_BYTES = 180_000;
+// The Apple Silicon runner allows 1 MiB of arguments. Avoid a separate agent file read for normal PRs.
+const MAX_AGY_ARGV_PROMPT_BYTES = process.platform === 'darwin' ? 512_000 : 120_000;
 
 const VERDICT_LABELS = {
   APPROVE: 'Ship It',
@@ -1721,6 +1722,7 @@ async function run(options = {}) {
     } else {
       let reason = 'execution or parsing failed';
       if (outcome.reason?.code === 'ENOENT') reason = 'CLI binary not found on PATH';
+      if (outcome.reason?.code === 'ETIMEDOUT') reason = `timed out after ${timeoutMs} ms`;
       if (outcome.reason instanceof ReviewFailure) reason = outcome.reason.message;
       const failure = `${formatTargetLabel(plan.targets[i])}: ${reason}`;
       failures.push(failure);

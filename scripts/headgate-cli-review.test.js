@@ -426,7 +426,7 @@ test('complex FAILS review (fail closed) if Antigravity fails even when Codex su
 test('antigravity keeps oversized prompts inside its private cwd and removes it', async () => {
   let dir;
   let seenArgs = null;
-  const bigContext = 'x'.repeat(200_000);
+  const bigContext = 'x'.repeat(600_000);
   const res = await cli.run({
     complexity: 'trivial',
     expected: { repository, prNumber: 24, headSha: 'big1234' },
