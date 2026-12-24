@@ -457,6 +457,15 @@ not zero. Do not infer Pix eligibility from payment history or an operational
 flag. The read-only report needs 40 companies and no quarantine. Request
 themes are non-exclusive keyword matches, not verified customer intent.
 
+**Historical payment safety** compares the bill-ID metric with a second
+view that counts a validated cobrança code once per company. It converts
+44-digit barcodes only inside this comparison, checks the 47-digit line,
+and withholds the comparison on conflicting payee, installment, amount or
+due date. Other rails and unverified codes keep their original bill IDs.
+Repeated `PAID` records are investigation leads, not proof of duplicate
+ledger debits. No history row can trip the demo kill switch or authorize
+a payment. Live capture still requires a valid 47-digit line.
+
 Pass `--evidence path.json` only for independently verified, complete inputs
 for that same snapshot. Supply only the sections available. Use integer
 centavos and basis points, ISO dates and offset timestamps. Arrays use

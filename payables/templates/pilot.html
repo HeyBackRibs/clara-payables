@@ -29,11 +29,26 @@ dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin:.5rem 0
 {% if data.adoption==unknown %}<p>Insufficient data. Load a clean 40-company snapshot covering this 90-day window. Declared ending date: {{ value(data.snapshot_through) }}.</p>
 {% else %}
 <p>{{ data.bills }} bills and {{ data.attempts }} attempts in the import. Other-bank payments count only in due principal. The eligible view requires verified historical Pix permissions.</p>
-<h3>Share of wallet and weekly activity</h3>
+<h3>Share of wallet by bill ID and weekly activity</h3>
 {{ shares(data.adoption) }}
 <p>Active companies by week starting MM-DD. Target: 32 of 40. Final week: six days.</p>
 <details><summary>Segments and external file use</summary>{% for group,figures in data.groups.items() %}<h3>{{ group|capitalize }} · {{ figures.companies }}</h3>{{ shares(figures) }}{% endfor %}</details>
 <details><summary>Request themes</summary><p>Keyword matches in the period. A note can count in more than one theme.</p><dl>{% for name,count in data.themes.items() %}<dt>{{ name }}</dt><dd>{{ count }}</dd>{% endfor %}</dl></details>
+{% set comparison = data.historical_safety %}
+<h2>Historical payment safety</h2>
+<p>Across the full import, match valid 44-digit barcodes and 47-digit lines within each company. Check extra paid records against bank statements before concluding that money moved twice.</p>
+<dl>
+  <dt>Repeated boleto rows</dt><dd>{{ comparison.duplicate_bill_rows }}</dd>
+  <dt>Extra Clara paid records</dt><dd>{{ comparison.duplicate_paid_records }}</dd>
+  <dt>Companies with repeated payments</dt><dd>{{ comparison.affected_companies }}</dd>
+  <dt>Conflicting bill details</dt><dd>{{ comparison.conflict_count }}</dd>
+</dl>
+<h3>Due window · counting each matched obligation once</h3>
+<dl>
+  <dt>Clara principal / due principal</dt><dd>{{ amount(comparison.unique_paid_centavos) }} / {{ amount(comparison.unique_due_centavos) }}</dd>
+  <dt>Share by obligation</dt><dd>{{ value(comparison.unique_share_pct,'%') }}</dd>
+  <dt>Eligible share by obligation</dt><dd>{{ value(comparison.eligible_share_pct,'%') }}</dd>
+</dl>
 {% endif %}{% endif %}
 <h2>Drafts and approval</h2>
 {% if data.workflow==unknown %}<p>Insufficient event coverage. Payment attempts alone do not measure abandoned drafts or approval time.</p>
