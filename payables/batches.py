@@ -338,9 +338,12 @@ def _recheck(conn, b, rows, user, now, version):
             "scheduled": b["is_scheduled"],
         }
         try:
-            fresh.append(
-                authorization.requote(conn, member, q["live"], user, now, version)
-            )
+            quote = authorization.requote(conn, member, q["live"], user, now, version)
+            # Zero rates can hide a changed charge date from the monetary digest.
+            start = q["charge_from"] or q["due_date"]
+            if quote["days_late"] != max(0, (q["settlement_date"] - start).days):
+                failures.append("AMOUNT_CHANGED")
+            fresh.append(quote)
         except DecisionError as exc:
             failures.append(str(exc))
     if failures:

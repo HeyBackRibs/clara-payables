@@ -123,14 +123,62 @@ def test_uploaded_saturday_bill_settles_on_time_in_printed_week_run(
     _paid_once(db, sends, pid, 10001, 0, 0, 10001)
 
 
-def test_reclassified_due_day_blocks_approval_even_with_same_settlement(
-    run, db, sends, saturday_approval
-):
-    bid, form, _ = saturday_approval
+def _open_saturday(db):
     db.execute("""UPDATE provider_calendar SET is_business_day=true,
                   business_open_time='08:00', business_close_time='18:00',
                   boleto_cutoff_time='17:00' WHERE business_date='2026-12-26'""")
     db.commit()
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["submit", "approve"])
+def test_reclassified_due_day_invalidates_zero_rate_review(run, db, sends, pending):
+    run.now = run.now.replace(day=28)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=SATURDAY)
+    assert lookup.json["bill"] is None
+    saved = _save(run, draft, SATURDAY, "100,01", "2026-12-26")
+    db.execute(
+        """UPDATE bills SET late_terms_verified=true, fine_centavos=0,
+                  daily_interest_centavos=0 WHERE bill_id=%s""",
+        (saved["bill_id"],),
+    )
+    db.commit()
+    bid = run.review([saved["bill_id"]], requested="2026-12-28", week="2026-12-21")
+    weekly = "/weekly?week_start=2026-12-21"
+    page = run.client.get(weekly)
+    assert page.status_code == 200 and f'data-batch="{bid}"' in page.text
+    assert "review-total" in page.text and "R$ 100,01" in page.text
+    if pending:
+        assert run.confirm(bid, run.code(bid)).json["status"] == "PENDING_APPROVAL"
+        run.login("approver")
+        form = run.code(bid, "approve")
+
+    _open_saturday(db)
+    if pending:
+        denied = run.confirm(bid, form)
+    else:
+        page = run.client.get(weekly)
+        assert page.status_code == 200 and "out of date" in page.text
+        assert "review-total" not in page.text and 'id="submit-batch"' not in page.text
+        denied = run.post(f"/batches/{bid}/code", action="submit")
+        assert denied.json["review_required"]
+        assert not db.execute("SELECT 1 FROM payment_otp").fetchone()
+    assert (denied.status_code, denied.json["error"]) == (409, "AMOUNT_CHANGED")
+    assert not sends
+    assert db.execute(
+        """SELECT q.charge_from::text, q.settlement_date::text, q.quote_centavos,
+                  b.fine_centavos, b.daily_interest_centavos
+           FROM registry_quotes q JOIN bills b USING (company_id, bill_id)
+           WHERE q.batch_id=%s AND NOT q.is_recheck""",
+        (bid,),
+    ).fetchall() == [("2026-12-28", "2026-12-28", 10001, 0, 0)]
+
+
+def test_reclassified_due_day_blocks_approval_even_with_same_settlement(
+    run, db, sends, saturday_approval
+):
+    bid, form, _ = saturday_approval
+    _open_saturday(db)
     denied = run.confirm(bid, form)
     assert (denied.status_code, denied.json["error"]) == (409, "AMOUNT_CHANGED")
     assert not sends
