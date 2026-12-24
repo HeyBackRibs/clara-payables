@@ -641,6 +641,28 @@ switch flags. The drill timings use a controlled clock and simulated on-call
 actions, not a real pager. Keep promotion on hold without the separate
 [human and operational approvals](artifacts/current-mvp/launch-plan.md).
 
+## AI session history
+
+Open the [offline session index](docs/ai-sessions/index.html) locally in a
+browser. It contains the public build dialogue and tool names in São Paulo
+time, not tool arguments, results, hidden context or raw session files.
+
+`./scripts/omp-export-sessions.sh` publishes only the primary conversations
+listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
+filename without `.jsonl`. An optional `@messageID` ends the snapshot at
+that message. Subsequent space-separated message IDs are exclusions. The
+build snapshot omits pilot findings and stops at the integrated test report.
+Do not list worker sessions. A missing local source keeps its archived page
+only if the sanitizer and selection are unchanged. Restore the original
+source to regenerate an outdated page. Removing a name retires that page on
+refresh. To withdraw the last page, empty the list and run
+`./scripts/omp-export-sessions.sh --retire-all`. Move any old embedded viewer
+files to private storage before exporting.
+
+Messages with credential markers are withheld in full. Inspect the pages
+before sharing: pattern-based redaction cannot recognize every sensitive
+detail. Never commit `.omp-sessions/` or pilot data.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
