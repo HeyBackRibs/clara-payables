@@ -158,42 +158,40 @@ jobs:
     steps:
       - run: pytest
 `;
-for (const [path, text, scenario, route] of [
-  ['payment.py', 'amount = 1', 'review', 'complex'],
-  ['.github/workflows/application-ci.yml', applicationCI, 'review', 'standard'],
-  ['.github/workflows/application-ci.yml', applicationCI, 'audit', 'complex'],
-]) test(`trivial R3 ${path} ${scenario} uses ${route} and still needs human approval`, t => {
+for (const [path, text, scenario] of [
+  ['payment.py', 'amount = 1', 'review'],
+  ['.github/workflows/application-ci.yml', applicationCI, 'review'],
+  ['.github/workflows/application-ci.yml', applicationCI, 'audit'],
+]) test(`trivial R3 ${path} ${scenario} uses both reviewers and still needs human approval`, t => {
   if (!runtime(t)) return;
-  const { pr, run, file, approval, reviewBody } = fixture(t, path, text);
+  const { pr, run, file, approval } = fixture(t, path, text);
   pr.labels = [{ name: 'risk:R3' }];
   const result = run({ reviews: [], scenario });
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.published, new RegExp(`complexity=trivial route=${route}`));
-  assert.equal(readFileSync(file('check'), 'utf8').trim(), `--check ${route}`);
+  assert.match(result.published, /complexity=trivial route=complex/);
+  assert.equal(readFileSync(file('check'), 'utf8').trim(), '--check complex');
   const calls = readFileSync(file('calls'), 'utf8').trim().split('\n').sort();
-  assert.deepEqual(calls, route === 'complex' ? ['/bin/bash:1200000', 'codex:1200000'] : ['codex:600000']);
+  assert.deepEqual(calls, ['/bin/bash:1200000', 'codex:1200000']);
   const { event, body } = JSON.parse(readFileSync(file('posted'), 'utf8'));
   assert.equal(event, 'COMMENT');
   const { clara_review: proof } = JSON.parse(body.match(/^```json-reconciliation\n(.+)$/m)[1]);
   assert.equal(proof.complexity, 'trivial');
-  assert.equal(proof.route, route);
+  assert.equal(proof.route, 'complex');
   const comment = { ...approval, state: 'COMMENTED', body };
   assert.match(run({ reviews: [comment] }).published, /state=failure.*requires independent approval/);
-  if (path === 'payment.py') {
-    const weaker = { ...comment, body: reviewBody('Human Review Required', 'R3', 'trivial', 'standard') };
-    assert.match(run({ reviews: [weaker] }).published, /state=pending.*audit mode/);
-  } else if (scenario === 'review') {
+  if (path !== 'payment.py' && scenario === 'review') {
     const race = run({ reviews: [], scenario: 'override' });
     assert.match(race.stderr, /PR changed before review submission/);
     assert.doesNotMatch(race.published, /state=success/);
   }
 });
 
-test('R3 replay picks up a racing approval and invalidates success on revoked access, policy or model changes', t => {
+test('hosted CI replay requires both models and rechecks approval, access, policy and model changes', t => {
   if (!runtime(t)) return;
-  const { pr, approval, run, file, policy, reviewBody } = fixture(t);
+  const { pr, approval, run, file, policy, reviewBody } = fixture(t, '.github/workflows/application-ci.yml',
+    applicationCI.replace('run: pytest', 'run: |\n          exit 0'));
   const head = pr.head.sha;
-  pr.labels = [{ name: 'risk:R3' }, { name: 'risk-override:R3' }];
+  pr.labels = [{ name: 'risk:R3' }];
   pr.commits = 1;
   const comment = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'trivial', 'complex') };
   const independent = { ...approval, id: 124, user: { type: 'User', login: 'carol' }, author_association: 'COLLABORATOR',
@@ -206,6 +204,9 @@ test('R3 replay picks up a racing approval and invalidates success on revoked ac
   save('identities', { data: { repository: { pullRequest: { commits: page([{ commit }]) } } } });
   save('activity', [[{ activity_type: 'branch_creation', before: '0'.repeat(40), after: head, actor: writer }]]);
   save('permission', { permission: 'write' });
+  // Reproduce the old R3 Codex-only receipt without minting one under the new policy.
+  const single = reviewBody('Human Review Required', 'R2', 'trivial', 'standard').replace('"risk":"R2"', '"risk":"R3"');
+  assert.match(run({ reviews: [{ ...comment, body: single }, independent] }).published, /state=pending.*audit mode/);
   assert.match(run({ reviews: [comment] }).published, /state=failure.*requires independent approval/);
   pr.commits = 2;
   assert.match(run({ reviews }).published, /state=failure.*Cannot verify R3 contributor identities/);

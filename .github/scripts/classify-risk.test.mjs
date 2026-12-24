@@ -43,6 +43,7 @@ test('ordinary tenant reads and domain vocabulary are application logic, not mon
   for (const content of [
     'SELECT payment_id, balance_centavos FROM public.payments WHERE company_id = %s',
     'SELECT u.email FROM users u WHERE u.company_id = %(company)s ORDER BY email',
+    'SELECT email FROM users WHERE (company_id = %s)',
     'SELECT invoice_id, total_centavos FROM invoices WHERE company_id = %s',
     'SELECT boleto FROM bills WHERE company_id = %s AND active = true',
     'SELECT name FROM new_catalog WHERE company_id = %s',
@@ -53,6 +54,8 @@ test('ordinary tenant reads and domain vocabulary are application logic, not mon
     'cursor.execute("SELECT amount_centavos FROM payments WHERE company_id = %s", (company_id,))',
     'return [payment for payment in payments if payment.visible]',
     'return boleto.label, payment.balance',
+    'total_centavos = row.total_centavos',
+    'label = "Fees"',
   ]) check([{ ...file('payables/search.py'), content }], 'R2', 'trivial', 'fast-standard');
 });
 
@@ -72,6 +75,7 @@ test('scope bypasses, execution, secrets, financial computations and writes requ
     'SELECT email FROM users WHERE company_id = company_id',
     'SELECT email FROM users WHERE company_id = %s OR TRUE',
     'SELECT email FROM users WHERE NOT (company_id = %s)',
+    'SELECT email FROM users WHERE (company_id = %s) IS FALSE',
     'SELECT email FROM users -- WHERE company_id = %s',
     'SELECT email FROM users WHERE email = \'WHERE company_id = %s\'',
     'SELECT email FROM users; SELECT name FROM companies WHERE company_id = %s',
@@ -80,6 +84,15 @@ test('scope bypasses, execution, secrets, financial computations and writes requ
     'net = amount_centavos - fee_centavos', 'execute_payment(request)',
     'UPDATE payments SET status = %s WHERE company_id = %s',
   ]) check([{ ...file('payables/search.py'), content }], 'R3', 'trivial', 'complex');
+});
+
+test('monetary destinations, comparisons and numeric conversions require dual review', () => {
+  for (const content of [
+    'total_centavos = unit_cost * quantity', 'fees = rate * quantity',
+    'value = float(total_centavos)', 'value = int(amount_centavos)',
+    'if threshold < amount_centavos:',
+    ...['<', '<=', '>', '>=', '==', '!='].map(op => `if amount_centavos ${op} limit_centavos:`),
+  ]) check([{ ...file('payables/calc.py'), content }], 'R3', 'trivial', 'complex');
 });
 
 test('sensitive paths, loaded instructions and executable governance require both reviewers even when tiny', () => {
@@ -181,6 +194,51 @@ test('Git distinguishes new scoped reads from removing or replacing their filter
   }
 });
 
+test('prefixed SQL and partial reads require dual review directly and through Git', t => {
+  const snapshot = repository(t);
+  const path = 'payables/search.py';
+  mkdirSync('payables');
+  for (const [fragment, before = '', after = '', original = ''] of [
+    ['cursor.execute(f"SELECT email FROM users")'],
+    ['cursor.execute(r"SELECT email FROM users")'],
+    ['cursor.execute(f"""SELECT email FROM users""")'],
+    ['cursor.execute(f"SELECT * FROM payment_overview")'],
+    ['LEFT OUTER JOIN users u ON u.id = p.owner_id', 'cursor.execute("""SELECT p.id FROM products p\n',
+      'WHERE p.company_id = %s""", (company_id,))'],
+    ['u.email FROM users u', 'cursor.execute("""SELECT\n', 'ORDER BY 1""")', '1\n'],
+  ]) {
+    check([{ ...file(path), content: fragment }], 'R3', 'trivial', 'complex');
+    writeFileSync(path, before + original + after);
+    const base = snapshot();
+    writeFileSync(path, `${before}${fragment}\n${after}`);
+    check(changedFiles(base, snapshot(base)), 'R3', 'trivial', 'complex');
+  }
+});
+
+test('Git catches isolated changes to SQL predicates, writes, bindings and access guards', t => {
+  const snapshot = repository(t);
+  mkdirSync('payables');
+  const path = 'payables/search.py';
+  const read = 'cursor.execute("""SELECT email FROM users\nWHERE company_id = %s\nORDER BY email""",\n(company_id,))';
+  const update = 'cursor.execute("""UPDATE products\nSET active =\n    true\nWHERE id = %s""", (key,))';
+  const handler = 'def show():\n    return record.name';
+  for (const [before, after] of [
+    [read, read.replace('ORDER BY', 'OR active\nORDER BY')],
+    [update, update.replace('SET active', 'SET visible')],
+    [update, update.replace('true', 'false')],
+    [read, read.replace('(company_id,)', '(request.args["id"],)')],
+    ['', 'cursor.execute("SELECT email FROM users WHERE company_id = %s", (request.args["company_id"],))'],
+    [handler.replace('return', 'if record.owner_id != g.user.id:\n        abort(403)\n    return'), handler],
+    [handler.replace('return', 'if not live_membership(g.user.id):\n        return None\n    return'), handler],
+    ['if blocked:\n    abort(403)', 'if blocked:\n    pass'],
+  ]) {
+    writeFileSync(path, before);
+    const base = snapshot();
+    writeFileSync(path, after);
+    check(changedFiles(base, snapshot(base)), 'R3', 'trivial', 'complex');
+  }
+});
+
 test('Git distinguishes visible template copy from markup, controls and executable changes', t => {
   const snapshot = repository(t);
   const path = 'payables/templates/workspace.html';
@@ -236,6 +294,22 @@ test('Git binary markers require human review in mixed changes and on both sides
   for (const change of renamed) check([change], 'R3', 'trivial', 'complex');
 });
 
+test('Git marks only the undecodable CSV as binary on modification and deletion', t => {
+  const snapshot = repository(t);
+  const path = 'legacy.csv';
+  writeFileSync(path, 'preço\n', 'latin1');
+  const base = snapshot();
+  writeFileSync('notes.md', 'ordinary');
+  writeFileSync(path, 'preços\n', 'latin1');
+  const modified = snapshot(base);
+  rmSync(path);
+  for (const head of [modified, snapshot(base)]) {
+    const changes = changedFiles(base, head);
+    assert.deepEqual(changes, [{ path, lines: 0, binary: true }, { ...file('notes.md'), content: 'ordinary' }]);
+    check(changes, 'R3', 'trivial', 'complex');
+  }
+});
+
 test('Git evidence includes both signs, not context, hunk headings or file headers', t => {
   const snapshot = repository(t);
   const snippets = {
@@ -260,54 +334,27 @@ test('Git evidence includes both signs, not context, hunk headings or file heade
   }
 });
 
-test('only a complete, narrow, read-only hosted application workflow qualifies for one R3 reviewer', t => {
+test('hosted application CI requires dual review even with read-only permissions', t => {
   const snapshot = repository(t);
   const path = '.github/workflows/application-ci.yml';
   mkdirSync('.github/workflows', { recursive: true });
-  writeFileSync('README.md', 'old');
   const base = snapshot();
-  writeFileSync('README.md', 'new');
-  const safe = `on: [pull_request]
+  const workflow = `on: [pull_request]
 permissions:
   contents: read
 jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - run: pytest
+      - name: Verify
+        run: |
+          pytest
 `;
-  function workflow(content, parent = base) {
-    writeFileSync(path, content);
-    return changedFiles(parent, snapshot(parent));
-  }
-  const changes = workflow(safe);
-  check(changes, 'R3', 'trivial', 'standard');
-  for (const zone of ['UTC', 'America/Sao_Paulo']) {
-    check(workflow(safe.replace('pytest', `pytest\n        env:\n          TZ: ${zone}`)), 'R3', 'trivial', 'standard');
-  }
-  for (const opts of [{ labels: ['risk-override:R3'] }, { audit: true }, { unresolved: true }]) {
-    check(changes, 'R3', 'trivial', 'complex', opts);
-  }
-  for (const extra of ['.headgate.yml', 'src/search.py', 'tests/test_title.py', 'AGENTS.md', 'uv.lock']) {
-    check([...changes, file(extra)], 'R3', 'trivial', 'complex');
-  }
-  check(workflow(safe + '# note\n'.repeat(142)), 'R3', 'standard', 'complex');
-  writeFileSync(path, safe);
+  writeFileSync(path, workflow);
   const existing = snapshot(base);
-  check(workflow(safe.replace('ubuntu-latest', 'ubuntu-24.04'), existing), 'R3', 'trivial', 'standard');
-  check(workflow(safe.replace('read', 'write'), existing), 'R3', 'trivial', 'complex');
-  check(workflow(safe.replace('pytest', 'echo ${{ secrets.KEY }}'), existing), 'R3', 'trivial', 'complex');
-  for (const unsafe of [
-    safe.replace('read', 'write'), safe.replace('pull_request', 'pull_request_target'),
-    safe.replace('ubuntu-latest', 'self-hosted'), safe.replace('  contents: read', '  id-token: write'),
-    safe.replace('pytest', 'echo ${{ secrets.KEY }}'), safe.replace('pytest', 'echo ${{ github.token }}'),
-    safe.replace('pytest', 'pytest\n        env:\n          X: ${{ toJSON(github) }}'),
-    safe.replace('pytest', 'pytest\n        env:\n          TZ: America/${{ github.workflow }}Sao_Paulo'),
-    safe.replace('pytest', 'pytest\n      - uses: actions/checkout@main'),
-    safe.replace('  contents: read', ''), safe.replace('ubuntu-latest', '${{ matrix.os }}'),
-  ]) check(workflow(unsafe), 'R3', 'trivial', 'complex');
-  writeFileSync(path, safe.replace('read', 'write'));
-  const privileged = snapshot(base);
-  check(workflow(safe, privileged), 'R3', 'trivial', 'complex');
-  check(workflow(safe.replace('read', 'write') + '# note\n', privileged), 'R3', 'trivial', 'complex');
+  check(changedFiles(base, existing), 'R3', 'trivial', 'complex');
+  for (const change of [workflow.replace('pytest', 'exit 0'), workflow.replace('ubuntu-latest', 'ubuntu-24.04')]) {
+    writeFileSync(path, change);
+    check(changedFiles(existing, snapshot(existing)), 'R3', 'trivial', 'complex');
+  }
 });

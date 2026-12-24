@@ -9,8 +9,12 @@ function meetsFloor(order, actual, required) {
   return floor !== -1 && order.indexOf(actual) >= floor;
 }
 
+function validRoute(risk, route) {
+  return risk === 'R3' ? route === 'complex' : levels.includes(route);
+}
+
 export function receipt({ risk, complexity, route, policy }) {
-  if (!levels.includes(route)) throw Error('Missing or invalid review route');
+  if (!validRoute(risk, route)) throw Error('Missing or invalid review route');
   const { targets } = cli.resolveExecutionPlan({ complexity, route });
   return { risk, complexity, route, policy, reviewers: targets.map(({ provider, model, effort }) => ({ provider, model, effort })) };
 }
@@ -38,7 +42,7 @@ function evidence(row, context) {
   const proof = data.clara_review;
   if (!proof || !meetsFloor(risks, proof.risk, context.risk) ||
       !meetsFloor(levels, proof.complexity, context.complexity) ||
-      !meetsFloor(levels, proof.route, context.route) ||
+      !validRoute(proof.risk, proof.route) || !meetsFloor(levels, proof.route, context.route) ||
       !isDeepStrictEqual(proof, receipt({ ...proof, policy: context.policy }))) return null;
   return data;
 }

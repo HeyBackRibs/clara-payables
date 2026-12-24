@@ -41,22 +41,23 @@ test('an unchanged R1 head needs a new audit after escalation even with independ
   assert.ok(gateEvidence([{ ...app, state: 'DISMISSED' }], low).pending);
 });
 
-test('tiny R3 changes require both reviewers unless the current CI policy permits one', () => {
+test('tiny R3 changes require both reviewers even if the requested route is weaker', () => {
   const sensitive = { ...context, complexity: 'trivial' };
-  const ci = { ...sensitive, route: 'standard' };
-  const single = receipt(ci);
   const dual = receipt(sensitive);
-  assert.deepEqual(single.reviewers.map(r => r.provider), ['codex']);
   assert.deepEqual(dual.reviewers.map(r => r.provider).sort(), ['claude', 'codex']);
   const review = candidate => ({ ...comment, body: stampReview(body(), candidate) });
-  const ciReview = review(single);
   const audit = review(dual);
-  assert.deepEqual(gateEvidence([ciReview], ci).rows, [ciReview]);
-  assert.deepEqual(gateEvidence([audit], ci).rows, [audit]);
   assert.deepEqual(gateEvidence([audit], sensitive).rows, [audit]);
-  assert.ok(gateEvidence([ciReview, approval], sensitive).pending);
-  assert.ok(gateEvidence([review({ ...single, route: 'complex' })], sensitive).pending);
-  assert.ok(gateEvidence([review({ ...dual, route: 'standard' })], ci).pending);
+  for (const route of ['trivial', 'fast-standard', 'standard']) {
+    const weak = { ...sensitive, route };
+    assert.throws(() => receipt(weak), /route/);
+    const single = { ...receipt({ ...weak, risk: 'R2' }), risk: 'R3' };
+    assert.ok(gateEvidence([review(single), approval], weak).pending);
+    assert.ok(gateEvidence([review(single), approval], sensitive).pending);
+    assert.ok(gateEvidence([review({ ...single, route: 'complex' })], sensitive).pending);
+    assert.ok(gateEvidence([review({ ...dual, route })], weak).pending);
+    assert.deepEqual(gateEvidence([audit], weak).rows, [audit]);
+  }
 });
 
 test('neither a missing nor a malformed route can default to measured complexity', () => {

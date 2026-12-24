@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 
 function validate({ path, lines }) {
@@ -7,8 +8,6 @@ function validate({ path, lines }) {
   }
   if (!Number.isSafeInteger(lines) || lines < 0) throw new Error('Invalid line count');
 }
-
-const applicationCI = '.github/workflows/application-ci.yml';
 
 export function changedFiles(base, head) {
   for (const sha of [base, head]) {
@@ -20,23 +19,28 @@ export function changedFiles(base, head) {
     'diff', '--no-renames', '--numstat', '-z', '--patch', '--full-index', '--unified=0', '--no-color',
     '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', `${base}...${head}`, '--',
   ], { maxBuffer: 32 * 1024 * 1024 });
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(output);
-  const end = text.indexOf('\0\0');
-  if (end <= 0 || text.indexOf('\0', end + 2) !== -1) throw new Error('Empty or incomplete change manifest');
-  const records = text.slice(0, end).split('\0');
-  const patches = text.slice(end + 2).split(/^diff --git /m);
-  if (patches[0] || patches.length !== records.length + 1) throw new Error('Incomplete Git patch manifest');
+  const end = output.indexOf('\0\0');
+  if (end <= 0 || output.indexOf(0, end + 2) !== -1) throw new Error('Empty or incomplete change manifest');
+  const records = new TextDecoder('utf-8', { fatal: true }).decode(output.subarray(0, end)).split('\0');
+  let offset = end + 2;
   return records.map((record, index) => {
     const match = /^(?:(\d+)\t(\d+)|-\t-)\t([^\t]+)$/.exec(record);
     if (!match) throw new Error('Invalid Git numstat record');
     const [, added, removed, path] = match;
-    const change = added === undefined
+    // Paths must be valid UTF-8. Undecodable payloads block review like binary files,
+    // without losing the other entries in the manifest.
+    const next = output.indexOf('\ndiff --git ', offset);
+    if ((next < 0) !== (index === records.length - 1) ||
+        output.toString('ascii', offset, offset + 11) !== 'diff --git ') throw new Error('Incomplete Git patch manifest');
+    const bytes = output.subarray(offset, next < 0 ? output.length : next + 1);
+    offset = next + 1;
+    const change = added === undefined || !isUtf8(bytes)
       ? { path, lines: 0, binary: true }
       : { path, lines: Number(added) + Number(removed) };
     validate(change);
     if (change.binary) return change;
 
-    const patch = patches[index + 1];
+    const patch = bytes.toString('utf8');
     const start = patch.indexOf('\n@@ ');
     const content = [];
     let additions = 0;
@@ -51,7 +55,7 @@ export function changedFiles(base, head) {
           content.push(line);
         }
         additions += after.length;
-        if (before.some(line => tenantPredicate.test(line)) || unsafeRead(after.join('\n'))) change.tenantRisk = true;
+        if (before.some(line => /\bcompany_id\b/i.test(line)) || unsafeRead(after.join('\n'))) change.tenantRisk = true;
         copyOnly &&= before.length === after.length && before.every((line, i) => {
           const tag = visibleText.exec(line);
           return tag && tag[1] === visibleText.exec(after[i])?.[1];
@@ -61,54 +65,21 @@ export function changedFiles(base, head) {
     if (copyOnly) change.copyOnly = true;
     if (additions !== Number(added) || content.length !== change.lines) throw new Error('Incomplete Git patch');
     change.content = content.join('\n');
-    if (path === applicationCI && change.lines < 150) {
-      // A harmless-looking hunk is not proof of a read-only job. Check both full blobs,
-      // including the merge-base side of the three-dot diff, never the working tree.
-      const blobs = /^index ([a-f0-9]{40})\.\.([a-f0-9]{40}) 100644$/m.exec(patch);
-      if (blobs) {
-        change.readOnlyCI = blobs.slice(1).every(id => readOnlyCI(execFileSync('git', ['cat-file', 'blob', id],
-          { encoding: 'utf8' })));
-      } else if (/^new file mode 100644$/m.test(patch)) {
-        change.readOnlyCI = readOnlyCI(change.content);
+    // A hunk can change just a value or a continuation of an existing statement.
+    // Inspect both Git objects, not the checkout. Additions/deletions already have
+    // their entire contents in the patch.
+    const blobs = /^index ([a-f0-9]{40})\.\.([a-f0-9]{40})/m.exec(patch);
+    if (blobs && !blobs.slice(1).includes('0'.repeat(40)) && /\.(?:pyi?|sql|[cm]?[jt]sx?)$/i.test(path)) {
+      for (const id of blobs.slice(1)) {
+        const blob = execFileSync('git', ['cat-file', 'blob', id], { maxBuffer: 32 * 1024 * 1024 });
+        if (!isUtf8(blob)) return { path, lines: 0, binary: true };
+        const source = blob.toString('utf8');
+        if (unsafeRead(source)) change.tenantRisk = true;
+        if (writes.test(source)) change.writeRisk = true;
       }
     }
     return change;
   });
-}
-
-// Recognize only the hosted test workflow's limited YAML subset. Unrecognized syntax
-// (including aliases, indirection or additional jobs) keeps both reviewers.
-function readOnlyCI(content) {
-  const lines = content.split('\n').filter(line => !/^ *(?:#|$)/.test(line));
-  if (!lines.includes('permissions:') || !lines.includes('  contents: read') ||
-      !lines.includes('jobs:') || !lines.includes('    steps:')) return false;
-  if (!lines.some(line => /^on: (?:pull_request|\[pull_request\])$/.test(line)) &&
-      !(lines.includes('on:') && lines.includes('  pull_request:'))) return false;
-  let runners = 0, script = false;
-  for (const [i, line] of lines.entries()) {
-    if (/secrets?|tokens?|password|head[-_]?gate|self-hosted|write|pull_request_target|workflow_run|[\r\t]/i.test(line)) return false;
-    const literal = line.replace(/\$\{\{ (?:github\.workflow|github\.event_name(?: == 'pull_request')?|github\.event\.pull_request\.number \|\| github\.run_id|runner\.temp) \}\}/g, '');
-    if (literal.includes('${{')) return false;
-    if (script && line.startsWith('          ')) {
-      if (/\b(?:sudo|docker|curl|wget|ssh|deploy|publish|upload|eval|exec|git|gh)\b|credentials?|payment|ledger|migrat|database|authorization/i.test(line)) return false;
-      continue;
-    }
-    script = /^        run: \|$/.test(line);
-    if (script || /^(?:name: [\w .-]+|on:(?: (?:pull_request|\[pull_request\]))?|permissions:|concurrency:|jobs:)$/.test(line)) continue;
-    if (/^  (?:(?:pull_request|push|checks|tests?|build):|contents: read|(?:group|cancel-in-progress): [- ]*)$/.test(literal)) continue;
-    if (/^    runs-on: ubuntu-(?:latest|\d\d\.\d\d)$/.test(line)) {
-      runners++;
-      continue;
-    }
-    if (/^    (?:branches: \[main\]|name: [\w .-]+|timeout-minutes: \d+|steps:)$/.test(line)) continue;
-    if (/^      - uses: actions\/checkout@/.test(line) &&
-        (lines[i + 1] !== '        with:' || lines[i + 2] !== '          persist-credentials: false')) return false;
-    if (/^      - (?:name: [\w ,.-]+|uses: (?:actions\/checkout|astral-sh\/setup-uv)@[a-f0-9]{40}(?: #.*)?)$/.test(line)) continue;
-    if (/^          TZ: (?:UTC|[A-Za-z]+(?:\/[A-Za-z_]+){1,2})$/.test(line)) continue;
-    if (/^        (?:with|env):$|^          (?:(?:persist-credentials|enable-cache): false|version: '[\d.]+'|\w*PYTEST_ADDOPTS: --junitxml=\/pytest.xml)$/.test(literal)) continue;
-    if (!/^(?:      - |        )run: (?:pytest|uv sync --locked --python [\d.]+|npm test|\.\/scripts\/verify\.sh --full)$/.test(line)) return false;
-  }
-  return runners === 1;
 }
 
 const instructions = /(^|\/)(?:\.omp|\.claude|\.cursor|\.agents|\.github\/(?:instructions|agents|prompts)|codeowners|agents\.md|claude\.md|copilot-instructions\.md)(?:\/|$)/;
@@ -131,7 +102,8 @@ const dynamicUI = /[{}]|\b(?:fetch|axios|async|await|function|script|action|meth
 // New tables and views are tenant-scoped unless explicitly known to be global.
 const globalTable = /^(?:public\s*\.\s*)?(?:global_flags|provider_calendar)(?=\s|$|[')])/i;
 const tenantPredicate = /\bcompany_id\b\s*(?:[=<>!]|is\b|in\b)|[=<>!]\s*(?:\w+\.)?company_id\b/i;
-const boundCompany = /\b(?:where|and)\s+\(*\s*(?:\w+\.)?company_id\s*=\s*%(?:\(company(?:_id)?\))?s(?=\s*(?:$|["'),;]|\b(?:and|group|order|limit|offset|having|fetch)\b))/i;
+const boundCompany = /\bwhere\s+(\()?\s*(?:\w+\.)?company_id\s*=\s*%(?:\(company(?:_id)?\))?s\s*(\))?(?=\s*(?:$|["'`;]|(?:and|group by|order by|limit|offset|fetch)\b))/i;
+const accessGuard = /(?:^|_)(?:owner|ownership|members?|membership|forbidden|unauthorized|access_denied|current_user|user_id|401|403)(?:_|$)/;
 const movement = /(?:^|_)(?:execute|execution|submit|send|process|initiate|perform|create|cancel)(?:_|$)/;
 
 function financialLogic(content, terms) {
@@ -139,10 +111,14 @@ function financialLogic(content, terms) {
   if (/(?:payment|pagamento|boleto|bill|payout)/.test(terms) &&
       movement.test(terms.replace(/(?:^|_)execute_select_|(?:cursor|conn|connection|db)_execute_/g, '_'))) return true;
   if (!money.test(terms)) return false;
-  // Match operators next to monetary operands, not SELECT *, HTML tags or a
-  // different column's filter in the same patch.
-  for (const [, left, right] of words(content).matchAll(/\b(\w+)(?=\s*(?:[+*/-]|=(?!=)\s*[\d-]))|[+*/-]\s*(\w+)/g)) {
-    if (money.test(left ?? right)) return true;
+  // Check destinations too: the operands in total_centavos = units * count
+  // need not be monetary. A projection alone is not a calculation.
+  for (const line of words(content).split('\n')) {
+    if (/^\s*(\w+)\s*=\s*(?:\w+\.)+\1\s*$/.test(line)) continue;
+    if (/\b(?:float|int|number|parse_float|parse_int)\s*\(/.test(line) && money.test(line.replace(/\W+/g, '_'))) return true;
+    for (const [, left, right] of line.matchAll(/\b(\w+)(?=\s*(?::\s*[\w.]+\s*)?(?:[+*/<>=-]|!=))|(?:[+*/<>-]|[!<>=]=)\s*(\w+)/g)) {
+      if (money.test(left ?? right)) return true;
+    }
   }
   return false;
 }
@@ -150,21 +126,28 @@ function financialLogic(content, terms) {
 // Only a positive, parameterized WHERE predicate proves scope for a simple read.
 // Don't let a literal, comment, another query or a disjunction stand in for it.
 function unsafeRead(content) {
-  if (!/\b(?:from|join)\b/i.test(content)) return false;
-  for (const sql of content.replaceAll('"', '').split(/;|(?=\bselect\b)/i)) {
-    // A hunk may start mid-query. Don't mistake Python/JS imports for SQL.
-    const source = /^select\b/i.test(sql)
-      ? /\b(from|join)\b\s*/i.exec(sql)
-      : /^[ \t]*['`]*(?:left |right |inner |outer |full |cross )?(from|join)\b(?!\s+[\w.]+\s+import\b)\s*/im.exec(sql);
-    if (!source) continue;
+  if (/^\s*(?:or\s+|set\s+\w+\s*=)/im.test(content)) return true;
+  if (/\bcompany_id\b/i.test(content) && /\brequest\s*(?:\.|\[)/i.test(content)) return true;
+  if (!/\b(?:select|from|join)\b/i.test(content)) return false;
+  // Keep quote boundaries (including Python f/r prefixes). Ignore only the
+  // module clause of imports, not a SQL expression later on the same line.
+  const code = content.replace(/^[ \t]*from[ \t]+[\w.]+[ \t]+import\b/gim, '')
+    .replace(/^([ \t]*(?:import|export)\b[^;\n]*?)\bfrom\s*['"][^'"\n]+['"]/gm, '$1')
+    .replace(/\.(?:join|from|select)\s*\(/gi, '(');
+  for (const sql of code.split(/;|(?=\bselect\b)/i)) {
+    const source = /\b(from|join)\b\s*/i.exec(sql);
+    if (!source) {
+      if (/^select\b/i.test(sql)) return true;
+      continue;
+    }
     const tail = sql.slice(source.index + source[0].length);
     const where = tail.search(/\bwhere\b/i);
-    // One predicate cannot establish scope for another relation.
     const relations = where < 0 ? tail : tail.slice(0, where);
-    if (/^join$/i.test(source[1]) || /\b(?:join|from)\b|,/i.test(relations)) return true;
+    if (!/^select\b/i.test(sql) || /^join$/i.test(source[1]) || /\b(?:join|from)\b|,/i.test(relations)) return true;
     if (globalTable.test(tail)) continue;
-    if (where < 0 || /\b(?:or|not|case|union)\b|--|\/\*/i.test(sql) ||
-        !boundCompany.test(tail.slice(where).replace(/'(?:[^']|'')*'/g, ''))) return true;
+    if (where < 0 || /\b(?:or|not|case|union)\b|--|\/\*|[{}]/i.test(sql)) return true;
+    const bound = boundCompany.exec(tail.slice(where));
+    if (!bound || bound.index !== 0 || Boolean(bound[1]) !== Boolean(bound[2])) return true;
   }
   return false;
 }
@@ -187,14 +170,14 @@ function riskFor(change, lower, reasons) {
   else if (change.copyOnly && template.test(lower) && !security.test(path) && !identityData.test(path) && !testFile.test(lower)) return 'R0';
   const content = change.content ?? '';
   const terms = words(content).replace(/%\((?:company|company_id)\)s|\bcompany_id\b/g, '').replace(/[^a-z0-9]+/g, '_');
-  if (security.test(terms) || change.tenantRisk || unsafeRead(content) ||
+  if (security.test(terms) || accessGuard.test(terms) || change.tenantRisk || unsafeRead(content) ||
       /\bor\s+(?:true\b|1\s*=\s*1\b)/i.test(content) ||
       (tenantPredicate.test(content) && !boundCompany.test(content))) reasons.add('risk:security');
   // Domain nouns also occur in search results, labels and projections. Keep the
   // broader filename floors, but look for operations on those values in content.
   const operations = terms.replace(/(?:payments?|pagamentos?|boletos?|bills?|from_(?:public_)?(?:global_flags|provider_calendar))(?=_|$)/g, '');
   if (payments.test(operations) || financialLogic(content, terms)) reasons.add('risk:financial');
-  if (writes.test(content) || (lower.endsWith('.sql') && (!content.trim() ||
+  if (change.writeRisk || writes.test(content) || (lower.endsWith('.sql') && (!content.trim() ||
       /\b(?:insert|update|delete|merge|create|replace|copy|call|execute)\b/i.test(content)))) reasons.add('risk:integrity');
   if (testFile.test(lower)) return 'R2';
   return uiFile.test(lower) && !dynamicUI.test(content) ? 'R1' : 'R2';
@@ -204,7 +187,7 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
   if (!Array.isArray(changes) || !changes.length) throw new Error('Empty change manifest');
   const reasons = new Set();
   let total = 0, implementation = 0, files = 0;
-  let risk = 'R0', onlyCI = true;
+  let risk = 'R0';
   for (const change of changes) {
     validate(change);
     total += change.lines;
@@ -213,7 +196,6 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
     const tier = riskFor(change, lower, reasons);
     if (tier > risk) risk = tier;
     if (tier === 'R0') continue;
-    onlyCI &&= change.path === applicationCI && change.readOnlyCI === true && !change.binary && change.lines < 150;
     if (testFile.test(lower) || lockFile.test(lower)) continue;
     implementation += change.lines;
     files++;
@@ -223,7 +205,6 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
   const floor = risk;
   for (const label of labels) {
     const override = /^risk-override:(R[0-3])$/i.exec(label)?.[1].toUpperCase();
-    if (override === 'R3') onlyCI = false;
     if (override > risk) risk = override;
   }
   if (risk !== floor) reasons.add(`risk:override_${risk}`);
@@ -233,9 +214,8 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
     : implementation >= 50 || files > 2 || total >= 400 ? 'fast-standard' : 'trivial';
   reasons.add(`complexity:${complexity}`);
   let route = complexity;
-  if (risk === 'R3') {
-    route = onlyCI && files === 1 && !audit && !unresolved ? 'standard' : 'complex';
-  } else if (risk === 'R2' && complexity === 'trivial') route = 'fast-standard';
+  if (risk === 'R3') route = 'complex';
+  else if (risk === 'R2' && complexity === 'trivial') route = 'fast-standard';
   else if (risk < 'R2' && complexity !== 'trivial') route = 'fast-standard';
   if ((audit || unresolved) && route !== 'complex') route = 'standard';
   if (audit) reasons.add('route:audit_mode');

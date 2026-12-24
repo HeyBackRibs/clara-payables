@@ -1730,9 +1730,13 @@ async function run(options = {}) {
   };
   const context =
     options.context || fs.readFileSync(options.contextPath || env.REVIEW_CONTEXT || 'review_context.md', 'utf8');
+  const requiresPair = String(env.RISK_TIER).trim().toUpperCase() === 'R3';
+  if (requiresPair && options.route !== undefined && options.route !== 'complex') {
+    throw new Error('R3 requires the complex review route');
+  }
   const plan = resolveExecutionPlan({
     complexity: options.complexity,
-    route: options.route,
+    route: requiresPair ? 'complex' : options.route,
     env,
   });
   const priorState = loadPriorReconciliationState(env, options, expected);
