@@ -109,4 +109,5 @@ def test_cli_emits_visible_alarm_without_exposing_payee_data(db, capsys):
         with patch.object(sys, "argv", ["payables", "safety", "evaluate"]):
             main()
         result = json.loads(capsys.readouterr().out)
-        assert result["enabled"] is False and result["within_deadline"] is True
+        assert result["enabled"] is False and result["master_within_deadline"] is True
+        assert "effective_denial_at_sp" not in result

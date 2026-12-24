@@ -533,10 +533,14 @@ uv run python -m payables recover
 ```
 
 Verify the master and every execution gate within **300 seconds of the
-original breach**, not the alert. The controller reads back the committed
-master and checks the five permission decisions without creating live
-payments. The automated drills also exercise the real payment routes and
-worker paths. Repeat recovery to reconcile late results and drain remaining
+original breach**, not the alert. The controller and admin panel report only
+when the committed master was verified off. That read-back does not prove
+end-to-end denial. Each disposable drill runs real batch, member, individual,
+schedule and retry operations, checks their persisted denials and uses the
+last confirmation to score the deadline. The two scheduler probes use
+independent provider clocks at 08:00 and 12:00; the incident clock measures
+when each result was verified. Never probe with real payments.
+Repeat recovery to reconcile late results and drain remaining
 work. Do not resend, undo paid items, or release unknown holds.
 
 After a recorded stop, direct master re-enablement is blocked. Require a

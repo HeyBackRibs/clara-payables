@@ -10,7 +10,7 @@ from werkzeug.security import check_password_hash
 
 from .calendar import SP
 from .db import connect, lock_flags
-from .decisions import EXECUTION_PATHS, PAUSED, DecisionError, execution_denial
+from .decisions import EXECUTION_PATHS, PAUSED, DecisionError
 from .recovery import sweep
 from .safety_checks import checks
 from .safety_rate import rates
@@ -28,6 +28,7 @@ def _now(clock):
 
 
 def prove(breach, readback, denials, *, page=None, manual=None):
+    """Use actual probe confirmation times, never the flag read-back time as a substitute."""
     if not breach or not readback or set(denials) != set(EXECUTION_PATHS):
         return False
     if (page is not None or manual is not None) and not (
@@ -210,51 +211,27 @@ def _verify(dsn, clock, incident):
         if enabled or not stopped or stopped["seq"] != incident:
             raise DecisionError("STOP_NOT_CONFIRMED")
         readback = _now(clock)
-        denials = {}
-        for path in EXECUTION_PATHS:
-            reason = execution_denial(path, *lock_flags(conn, COMPANY))
-            denials[path] = (reason, _now(clock))
-        completed = max(at for _, at in denials.values())
-        confirmed = all(reason == PAUSED for reason, _ in denials.values())
         breach = stopped["breach_at_sp"]
-        manual = stopped["action"] == "manual"
-        page = stopped["details"].get("page_at")
-        within = (
-            prove(
-                breach,
-                readback,
-                denials,
-                page=datetime.fromisoformat(page) if page else None,
-                manual=stopped["at_sp"] if manual else None,
-            )
-            if breach
-            else None
-        )
+        within = breach <= readback <= breach + DEADLINE if breach else None
         _record(
             conn,
             "verified",
-            completed,
+            readback,
             breach=breach,
             reasons=stopped["reasons"],
             incident=incident,
+            scope="master",
             readback=readback.isoformat(),
-            confirmed=confirmed,
-            within_deadline=within,
-            denials={
-                key: [reason, at.isoformat()] for key, (reason, at) in denials.items()
-            },
+            confirmed=not enabled,
+            master_within_deadline=within,
         )
-        if not confirmed:
-            _record(conn, "page", completed, breach=breach, reason="PROBE_FAILED")
-    if not confirmed:
-        raise DecisionError("DENIAL_NOT_VERIFIED")
     return {
         "breaches": stopped["reasons"],
         "enabled": False,
         "breach_at_sp": breach,
-        "effective_denial_at_sp": completed,
+        "master_off_at_sp": readback,
         "path": stopped["action"],
-        "within_deadline": within,
+        "master_within_deadline": within,
     }
 
 
@@ -305,8 +282,8 @@ def evaluate(dsn=None, *, clock=None):
                 **facts,
                 "enabled": enabled,
                 "path": None,
-                "within_deadline": None,
-                "effective_denial_at_sp": None,
+                "master_within_deadline": None,
+                "master_off_at_sp": None,
             }
         incident = _disable(
             conn, _now(clock), None, facts["breach_at_sp"], facts["breaches"]

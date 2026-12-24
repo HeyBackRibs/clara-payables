@@ -24,7 +24,7 @@ def test_only_admin_sees_the_read_only_stop_panel(site, db):
     panel.locator("summary").click()
     expect(panel.get_by_role("alert")).to_contain_text("Stop evidence: utility")
     expect(
-        panel.get_by_text("Last stop within 5 minutes").locator(
+        panel.get_by_text("Master verified off within 5 minutes").locator(
             "xpath=following-sibling::dd[1]"
         )
     ).to_have_text("Yes")

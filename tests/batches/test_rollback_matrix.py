@@ -1,10 +1,13 @@
 from datetime import timedelta
 
 import pytest
+from flask import request, request_started
 from psycopg.errors import CheckViolation
 
 from payables import safety
 from payables.seed import DEMO_PASSWORD, DEMO_USERS
+from tests.batches.release_probes import prepare_release
+from tests.batches.slot_probes import prepare_retry, probe_slots
 from tests.batches.test_mixed_stop import prepare_mixed, verify_mixed
 from tests.stop_cases import inject
 
@@ -19,12 +22,33 @@ TRIGGERS = (
 )
 
 
+def _interrupt(run, db, database_url, path, clock):
+    if path == "failed_write":
+        db.execute("""CREATE TRIGGER failed_stop BEFORE UPDATE ON global_flags
+                      FOR EACH ROW EXECUTE FUNCTION reject_mutation()""")
+        db.commit()
+        with pytest.raises(CheckViolation):
+            safety.evaluate(database_url, clock=clock)
+        db.execute("DROP TRIGGER failed_stop ON global_flags")
+        db.commit()
+    else:
+        safety.heartbeat(database_url, clock=clock)
+    run.now += timedelta(seconds=10)
+    notice = safety.watch(database_url, clock=clock)
+    assert notice["paged"]
+    assert db.execute(
+        "SELECT ap_payment_execution_enabled FROM global_flags"
+    ).fetchone() == (True,)
+    return notice
+
+
 @pytest.mark.parametrize("trigger", TRIGGERS)
 @pytest.mark.parametrize("path", ["automatic", "stalled", "failed_write"])
 @pytest.mark.parametrize("seconds", [300, 301])
 def test_rollback_matrix(
     run, db, database_url, reserved, sends, trigger, path, seconds
 ):
+    prepare_retry(run, db, database_url)
     bid = prepare_mixed(run, db, database_url, reserved)
 
     def clock():
@@ -41,59 +65,67 @@ def test_rollback_matrix(
     baseline = db.execute(
         "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"
     ).fetchone()
-    if path == "automatic":
-        run.now = breach + timedelta(seconds=seconds)
-        result = safety.evaluate(database_url, clock=clock)
-        assert result["path"] == "automatic"
-        assert not db.execute(
-            "SELECT 1 FROM safety_actions WHERE actor IS NOT NULL"
-        ).fetchone()
-    else:
-        if path == "failed_write":
-            db.execute("""CREATE TRIGGER failed_stop BEFORE UPDATE ON global_flags
-                          FOR EACH ROW EXECUTE FUNCTION reject_mutation()""")
-            db.commit()
-            with pytest.raises(CheckViolation):
-                safety.evaluate(database_url, clock=clock)
-            db.execute("DROP TRIGGER failed_stop ON global_flags")
-            db.commit()
+    page = manual = None
+    if path != "automatic":
+        notice = _interrupt(run, db, database_url, path, clock)
+        assert notice["breach_at_sp"] == breach
+        page = notice["at_sp"]
+
+    # Issue valid consent and a live dispatch lease immediately before shutdown.
+    run.now = breach + timedelta(seconds=297)
+    member, batch, individual = prepare_release(run, db, database_url, reserved)
+    run.now += timedelta(seconds=1)
+    confirmed = {}
+
+    def race_owner(sender, **kwargs):
+        # Recovery's first lookup starts after the master commit but before it can fence this owner.
+        if request.method == "GET" and "member" not in confirmed:
+            confirmed["member"] = member()
+
+    with request_started.connected_to(race_owner):
+        if path == "automatic":
+            result = safety.evaluate(database_url, clock=clock)
+            assert result["path"] == "automatic"
+            assert not db.execute(
+                "SELECT 1 FROM safety_actions WHERE actor IS NOT NULL"
+            ).fetchone()
         else:
-            safety.heartbeat(database_url, clock=clock)
-        run.now += timedelta(seconds=10)
-        notice = safety.watch(database_url, clock=clock)
-        assert notice["paged"] and notice["breach_at_sp"] == breach
-        assert db.execute(
-            "SELECT ap_payment_execution_enabled FROM global_flags"
-        ).fetchone() == (True,)
-        run.now = breach + timedelta(seconds=seconds)
-        result = safety.stop(
-            database_url,
-            email=DEMO_USERS["admin"][1],
-            password=DEMO_PASSWORD,
-            clock=clock,
-        )
-        assert result["path"] == "manual"
-        assert db.execute(
-            "SELECT action,at_sp FROM safety_actions WHERE action IN ('page','manual') ORDER BY seq"
-        ).fetchall() == [("page", breach + timedelta(seconds=10)), ("manual", run.now)]
-    assert result["breaches"] == [trigger]
-    assert (result["breach_at_sp"], result["effective_denial_at_sp"]) == (
-        breach,
-        run.now,
-    )
-    assert result["within_deadline"] is (seconds == 300)
+            result = safety.stop(
+                database_url,
+                email=DEMO_USERS["admin"][1],
+                password=DEMO_PASSWORD,
+                clock=clock,
+            )
+            assert result["path"] == "manual"
+            manual = run.now
+            assert db.execute(
+                "SELECT action,at_sp FROM safety_actions WHERE action IN ('page','manual') ORDER BY seq"
+            ).fetchall() == [("page", page), ("manual", manual)]
+    assert result["breaches"] == [trigger] and result["breach_at_sp"] == breach
+    assert result["master_within_deadline"]
     assert db.execute(
         "SELECT ap_payment_execution_enabled FROM global_flags"
     ).fetchone() == (False,)
-    proof = db.execute(
-        "SELECT details FROM safety_actions WHERE action='verified'"
-    ).fetchone()[0]
-    assert proof["denials"] == {
-        k: ["EXECUTION_PAUSED_BY_FLAG", run.now.isoformat()]
-        for k in ("batch", "member", "individual", "schedule", "retry")
+    assert confirmed["member"] == result["master_off_at_sp"]
+    run.now += timedelta(seconds=1)
+    confirmed["batch"] = batch()
+    # Slot clocks select otherwise-eligible work; the incident clock measures confirmation.
+    slots = probe_slots(run, db, database_url)
+    assert {key: (stamp.hour, stamp.minute) for key, stamp in slots.items()} == {
+        "schedule": (8, 0),
+        "retry": (12, 0),
     }
+    confirmed.update(dict.fromkeys(slots, clock()))
+    run.now = breach + timedelta(seconds=seconds)
+    confirmed["individual"] = individual()
+    denials = {path: ("EXECUTION_PAUSED_BY_FLAG", at) for path, at in confirmed.items()}
+    effective_denial_at_sp = max(confirmed.values())
+    assert effective_denial_at_sp - breach == timedelta(seconds=seconds)
+    assert safety.prove(
+        breach, result["master_off_at_sp"], denials, page=page, manual=manual
+    ) is (seconds == 300)
     verify_mixed(run, db, database_url, bid)
-    assert sends == [10210, 9790]
+    assert sends == [1, 10210, 9790]
     assert (
         db.execute(
             "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"

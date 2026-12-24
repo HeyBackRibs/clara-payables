@@ -99,7 +99,7 @@ def main() -> None:
                         regressions=args.regressions_passed,
                     )
             print(json.dumps(result, default=datetime.isoformat, sort_keys=True))
-            if result.get("paged") or result.get("within_deadline") is False:
+            if result.get("paged") or result.get("master_within_deadline") is False:
                 raise SystemExit(1)
             return
         if args.command == "publish":
