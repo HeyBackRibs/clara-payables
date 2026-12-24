@@ -457,6 +457,15 @@ not zero. Do not infer Pix eligibility from payment history or an operational
 flag. The read-only report needs 40 companies and no quarantine. Request
 themes are non-exclusive keyword matches, not verified customer intent.
 
+**Historical payment safety** compares the bill-ID metric with a second
+view that counts a validated cobrança code once per company. It converts
+44-digit barcodes only inside this comparison, checks the 47-digit line,
+and withholds the comparison on conflicting payee, installment, amount or
+due date. Other rails and unverified codes keep their original bill IDs.
+Repeated `PAID` records are investigation leads, not proof of duplicate
+ledger debits. No history row can trip the demo kill switch or authorize
+a payment. Live capture still requires a valid 47-digit line.
+
 Pass `--evidence path.json` only for independently verified, complete inputs
 for that same snapshot. Supply only the sections available. Use integer
 centavos and basis points, ISO dates and offset timestamps. Arrays use
@@ -488,6 +497,171 @@ until no events remain. Then use `pilot-report --through YYYY-MM-DD --workspace`
 to inspect only the demo's draft funnel and approvals. Repeat publication after
 interruption; delivery does not initiate payments. Missing deliveries or
 quarantined events block the view. This is not evidence of pilot adoption.
+
+## Payment safety and rollback
+
+Before upgrading a populated workspace to migration 030, stop all writers,
+reconcile in-flight payments and back up the database and original provider
+calendar. `init` restores decision evidence only if the original calendar
+version matches every consulted day. If it cannot verify the historical
+calendar, it aborts the upgrade. Restore the exact original calendar from
+backup and retry. If versions conflict or evidence is absent (including an
+old missing-calendar refusal), preserve the old workspace and its logs for
+reconciliation and initialize a **separate, empty demo database**. Do not
+copy payment instructions, edit audit history or reset migration records.
+Later calendar edits never re-score prior decisions.
+
+In the local rehearsal database, start **two separate supervised processes**
+before enabling any payment path. Both read committed sources, not analytics.
+Run recovery separately even when execution is paused.
+
+```sh
+uv run python -m payables safety evaluate --continuous
+uv run python -m payables safety watch --continuous
+```
+
+Each pass repeats after 15 seconds. Without `--continuous` each command runs
+once. Route the watchdog's `paged: true` output and any process failure to
+Payments on-call. A page is recorded in `safety_actions`; the demo does not
+send notifications to an external service. A one-shot page or missed deadline
+exits 1. Inspect **Admin → Payments → Payment safety** or run
+`uv run python -m payables safety status`. Supply `--sla-seconds` only if the
+provider has verified a timeout SLA. An unknown result keeps its hold.
+
+The evaluator disables the global master for a safety breach or fewer than
+90% successful first attempts among at least 20 resolved in a rolling hour.
+A reversal removes a success, not a dispatch. The watchdog checks for an
+unhandled breach, missing heartbeat, stalled source progress including
+expiries, unreadable evidence or missing switch verification. A stalled
+evaluator does not hold the master lock while scanning evidence. An intervening
+stop or restart invalidates its snapshot. Fault cases must be assigned to
+`safety_faults` before submitting the bill; they remain in safety checks.
+
+If automation fails, use the independent switch immediately. It prompts for
+the local admin password, never a payment code.
+
+```sh
+uv run python -m payables safety stop --email admin@clara.test
+uv run python -m payables recover
+```
+
+Verify the master and every execution gate within **300 seconds of the
+original breach**, not the alert. The controller and admin panel report only
+when the committed master was verified off. That read-back does not prove
+end-to-end denial. Each disposable drill runs real batch, member, individual,
+schedule and retry operations, checks their persisted denials and uses the
+last confirmation to score the deadline. The two scheduler probes use
+independent provider clocks at 08:00 and 12:00; the incident clock measures
+when each result was verified. Never probe with real payments.
+Repeat recovery to reconcile late results and drain remaining
+work. Do not resend, undo paid items, or release unknown holds.
+
+After a recorded stop, direct master re-enablement is blocked. Require a
+cleared trigger, complete evidence, terminal attempts, successful regressions,
+and distinct Product and Engineering sign-off references. Admin attests to
+the external sign-offs; this demo cannot authenticate external approvals.
+Never restart to clear a safety incident that still has unresolved evidence.
+
+```sh
+uv run python -m payables safety restart --email admin@clara.test \
+  --product "$PRODUCT_SIGNOFF" --engineering "$ENGINEERING_SIGNOFF" --regressions-passed
+```
+
+For a non-rate incident, investigate each finding and resolve its cause.
+Run `safety status` and check the active incident. After remediation review,
+add `--remediation "$FIX_REFERENCE" --clearance "$CLEARANCE_DIGEST"` to the
+restart command, using the current `clearance_digest`. A new finding invalidates
+the digest. The restart records the exact evidence covered by the references;
+a new breach of the same kind still stops execution. No reference can waive a
+ledger difference, an active rate breach, unresolved work or missing evidence.
+
+A restart does not resume paused schedules or authorize promotion.
+
+## Qualify the demo (Stage 0)
+
+Keep all flags off in the rehearsal workspace. Run `./scripts/verify.sh --full`
+against disposable databases and attach the successful Application CI run
+for the exact commit. The [four design contracts](docs/engineering/current-mvp-design.md#pre-implementation-verification-matrix)
+have separate evidence:
+
+| Contract | Evidence in `tests/` |
+| --- | --- |
+| State and authorization | `test_auth.py`, `test_authorization*.py`, `batches/test_approval.py`, `batches/test_reversal.py` |
+| Transactions and concurrency | `test_capture.py`, `test_execution_guards.py`, `batches/test_atomicity.py`, `batches/test_schedule.py` |
+| Ownership and recovery | `test_execution.py`, `batches/test_interruptions.py`, `batches/test_sweep*.py`, `batches/test_outcomes.py` |
+| Evidence and stops | `test_publisher.py`, `test_safety*.py`, `test_calendar_upgrade.py`, `batches/test_rollback_matrix.py` |
+
+The defaults-off Playwright checks in `e2e/test_payments.py` and
+`e2e/test_batches.py` cover the three roles, invalid rails, a wrong code,
+overdue charges and a cutoff rollover without sending. Enabled tests and
+the 42 rollback cases run separately. They do not enable the workspace or
+replace the Stage 2 drills.
+
+**Hold promotion without moderated results and Engineering Lead sign-off.**
+Product Design observes eight operators and four approvers with execution
+off. Ask each to identify the overdue total, check the rolled settlement
+date, use the correct confirmation code and explain a rejected utility bill.
+Score the whole journey once per participant. Any wrong-date approval takes
+precedence over all other outcomes. Keep the anonymized CSV outside the repo:
+
+- Header: `participant,role,outcome`. Use unique aliases such as `p01` (p + two digits).
+- `role`: `operator` or `approver`. `outcome`: `wrong_date`, `incomplete`,
+  `assisted` or `unassisted` (all tasks correct without help).
+- Run `uv run python scripts/qualify_usability.py /path/to/observations.csv`.
+  Require at least 11 of 12 unassisted and zero wrong-date approvals. Missing,
+  duplicate or invalid evidence blocks promotion. The calculator cannot verify
+  who took part or whether the release was approved.
+
+## Rehearse weekly releases (isolated fixtures)
+
+Run these checks from the project root with the same prerequisites as
+[Checks](#checks). They create disposable databases, never use the running
+workspace and never move real money.
+
+```sh
+uv run pytest -q -s tests/batches/test_rehearsal*.py
+uv run pytest -q tests/batches/test_{schedule,schedule_guards,outcomes,atomicity,retries,review_guards}.py tests/test_execution.py
+```
+
+The first command reports the 50- and 200-attempt samples in separate
+workspaces, a cutoff replacement, three timed rollback drills and a 13-week
+close. Each close uses a synthetic provider calendar, one company and
+reconciled account snapshots. The seven read-only import fixtures are
+independent of the operational ledger. The second command exercises separate
+failures, contention, denied rails and the scheduled 08:00/12:00 handoff.
+Pix is always denied, including when its historical flag is on.
+
+Admin → Payments → Payment safety and `safety status` show both sample
+thresholds for the current database. Use a fresh database for each stage.
+`PASS` requires at least 95% paid on the exact first-attempt counts, complete
+evidence and no failed guardrail. A cleared rate incident still disqualifies
+that sample. `HOLD` means no promotion. `ROLLBACK`
+identifies a safety or rolling-rate breach. These read-only checks never
+switch flags. The drill timings use a controlled clock and simulated on-call
+actions, not a real pager. Keep promotion on hold without the separate
+[human and operational approvals](artifacts/current-mvp/launch-plan.md).
+
+## AI session history
+
+Open the [offline session index](docs/ai-sessions/index.html) locally in a
+browser. It contains the public build dialogue and tool names in São Paulo
+time, not tool arguments, results, hidden context or raw session files.
+
+`./scripts/omp-export-sessions.sh` publishes only the primary conversations
+listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
+filename without `.jsonl`. An optional `@messageID` ends the snapshot at
+that message. Subsequent space-separated message IDs are exclusions. The
+build snapshot omits pilot findings and stops at the integrated test report.
+Do not list worker sessions. A missing local source keeps its archived page
+only if the sanitizer and selection are unchanged. Restore the original
+source to regenerate an outdated page. Removing a name retires that page on
+refresh. To withdraw the last page, empty the list and run
+`./scripts/omp-export-sessions.sh --retire-all`. Move any old embedded viewer
+files to private storage before exporting.
+
+Messages with credential markers are withheld in full. Inspect the pages
+before sharing: pattern-based redaction cannot recognize every sensitive
+detail. Never commit `.omp-sessions/` or pilot data.
 
 ## Checks
 

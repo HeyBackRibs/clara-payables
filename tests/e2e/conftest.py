@@ -2,10 +2,12 @@ from datetime import datetime
 from threading import Thread
 
 import pytest
+from flask import request, request_started
 from werkzeug.serving import make_server
 
 from payables.app import create_app
 from payables.calendar import SP
+from payables.safety_checks import checks
 from payables.seed import seed
 
 
@@ -59,3 +61,48 @@ def site(browser, database_url, db):
             context.close()
             server.shutdown()
             thread.join()
+
+
+@pytest.fixture
+def registry_sends():
+    sends = []
+
+    def record(sender, **kwargs):
+        if request.path == "/mock-registry/boletos/pay":
+            sends.append(request.method)
+
+    with request_started.connected_to(record):
+        yield sends
+
+
+@pytest.fixture
+def stage_zero(site, db, registry_sends):
+    def assert_flags_off():
+        assert db.execute("""
+            SELECT c.company_id, c.ap_payment_execution_enabled,
+                   c.ap_scheduled_payments_enabled, c.ap_pix_rail_enabled,
+                   g.ap_payment_execution_enabled, g.ap_scheduled_payments_enabled
+            FROM companies c CROSS JOIN global_flags g
+        """).fetchall() == [("clara-demo", False, False, False, False, False)]
+
+    assert_flags_off()
+    yield
+    assert_flags_off()
+    assert registry_sends == []
+    assert not db.execute("""
+        SELECT FROM ledger_entries WHERE entry_type <> 'FUNDING'
+        UNION ALL SELECT FROM adapter_acceptance
+        UNION ALL SELECT FROM reconciliation_logs
+        UNION ALL SELECT FROM payments WHERE attempt_id IS NOT NULL OR dispatch_state IS NOT NULL
+    """).fetchall()
+    assert checks(db, site.now) == {
+        "breaches": {},
+        "incomplete": False,
+        "duplicate_payout_count": 0,
+        "utility_bill_leakage_count": 0,
+        "batch_pix_count": 0,
+        "unauthorized_count": 0,
+        "cutoff_error_count": 0,
+        "cutoff_rollover_accuracy_pct": "100.00",
+        "ledger_delta_centavos": 0,
+    }

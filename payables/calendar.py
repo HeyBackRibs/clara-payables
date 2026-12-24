@@ -13,7 +13,14 @@ def resolve(conn: Connection, requested: date, now: datetime) -> tuple[date, str
     local = now.astimezone(SP)
     today = local.date()
     start = max(requested, today)
-    # Read the candidate and every intervening date in one statement snapshot.
+    # Keep even missing dates stable until the boundary audit captures its own evidence.
+    conn.execute("""
+        DO $$ BEGIN
+            IF NOT current_setting('transaction_read_only')::boolean THEN
+                LOCK TABLE public.provider_calendar IN SHARE MODE;
+            END IF;
+        END $$
+    """)
     rows = conn.execute(
         """
         SELECT business_date, is_business_day, boleto_cutoff_time, timezone

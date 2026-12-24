@@ -869,4 +869,6 @@ def test_append_only_evidence_and_adapter_fence(db: Connection) -> None:
         "UPDATE reconciliation_logs SET status = 'CONFIRMED_PAID'",
     )
     rejects(db, errors.CheckViolation, "DELETE FROM approval_policy_audit_logs")
-    rejects(db, errors.CheckViolation, "TRUNCATE boundary_audit_logs")
+    # Include the referencing table to reach the trigger, not PostgreSQL's FK precheck.
+    rejects(db, errors.CheckViolation, "TRUNCATE boundary_audit_logs, safety_calendar")
+    rejects(db, errors.CheckViolation, "TRUNCATE safety_calendar")

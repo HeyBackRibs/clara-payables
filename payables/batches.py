@@ -21,7 +21,12 @@ from . import (
 )
 from .capture import _MESSAGES, _audit, _event
 from .db import lock_flags
-from .decisions import DecisionError, decision_time, require_boleto_request
+from .decisions import (
+    DecisionError,
+    decision_time,
+    execution_denial,
+    require_boleto_request,
+)
 
 _ERRORS = {
     **_MESSAGES,
@@ -529,8 +534,8 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
         )
     if b["authorization_invalidated_at_sp"]:
         raise DecisionError("REVIEW_REQUIRED")
-    if not enabled:
-        raise DecisionError("EXECUTION_PAUSED_BY_FLAG")
+    if denied := execution_denial("batch", enabled):
+        raise DecisionError(denied)
     rows = _members(conn, b)
     if b["is_scheduled"] and (
         not schedule_enabled or any(q["schedule_paused"] for q in rows)

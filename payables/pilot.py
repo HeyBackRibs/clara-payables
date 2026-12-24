@@ -14,6 +14,7 @@ from .calendar import SP
 from .economics import economics
 from .funnel import funnel
 from .history import history_counts
+from .history_safety import summarize
 
 UNKNOWN = "INSUFFICIENT_DATA"
 _SEGMENTS = {
@@ -167,6 +168,7 @@ def report(conn, through: date, *, workspace=False, evidence=None):
         quarantined_rows=rejected,
         adoption=UNKNOWN,
         economics=UNKNOWN,
+        historical_safety=UNKNOWN,
     )
     coverage = conn.execute(
         "SELECT through_date,row_counts FROM history.snapshot_coverage"
@@ -182,7 +184,8 @@ def report(conn, through: date, *, workspace=False, evidence=None):
         return result
     with conn.cursor(row_factory=dict_row) as cur:
         bills = cur.execute(
-            "SELECT company_id,bill_id,type,source,payment_code,due_date,amount_centavos FROM history.bills"
+            """SELECT company_id,bill_id,type,source,payment_code,due_date,amount_centavos,
+                      installment_id,payee_document FROM history.bills"""
         ).fetchall()
         payments = cur.execute(
             "SELECT company_id,bill_id,payment_id,rail,status,paid_from,settled_at_sp,amount_centavos FROM history.payments"
@@ -192,6 +195,9 @@ def report(conn, through: date, *, workspace=False, evidence=None):
     )
     entitlements = evidence.get("entitlements", [])
     metrics = adoption(companies, bills, payments, start, through, now, entitlements)
+    result["historical_safety"] = summarize(
+        bills, payments, start, through, now, entitlements
+    )
     result["economics"] = economics(
         companies,
         metrics.pop("settled"),

@@ -149,9 +149,7 @@ def cohort(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_snapshot_reconciles_without_operational_access(
-    db: Connection, cohort: Path
-) -> None:
+def reconcile_snapshot(db: Connection, cohort: Path) -> None:
     # Rows (source, accepted, quarantined), then centavos in the same order.
     expected = {
         "companies": (40, 40, 0, 0, 0, 0),
@@ -238,6 +236,12 @@ def test_snapshot_reconciles_without_operational_access(
             """SELECT business_date::text, timezone, business_open_time
                FROM history.provider_calendar"""
         ).fetchall() == [(DAY, "America/Sao_Paulo", None)]
+
+
+def test_snapshot_reconciles_without_operational_access(
+    db: Connection, cohort: Path
+) -> None:
+    reconcile_snapshot(db, cohort)
     assert db.execute(
         """SELECT (SELECT count(*) FROM public.companies), (SELECT count(*) FROM public.users),
                   (SELECT count(*) FROM public.bills), (SELECT count(*) FROM public.payments)"""
