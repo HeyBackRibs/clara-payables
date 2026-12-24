@@ -64,7 +64,19 @@ def site(browser, database_url, db):
 
 
 @pytest.fixture
-def stage_zero(site, db):
+def registry_sends():
+    sends = []
+
+    def record(sender, **kwargs):
+        if request.path == "/mock-registry/boletos/pay":
+            sends.append(request.method)
+
+    with request_started.connected_to(record):
+        yield sends
+
+
+@pytest.fixture
+def stage_zero(site, db, registry_sends):
     def assert_flags_off():
         assert db.execute("""
             SELECT c.company_id, c.ap_payment_execution_enabled,
@@ -73,17 +85,10 @@ def stage_zero(site, db):
             FROM companies c CROSS JOIN global_flags g
         """).fetchall() == [("clara-demo", False, False, False, False, False)]
 
-    sends = []
-
-    def record(sender, **kwargs):
-        if request.path == "/mock-registry/boletos/pay":
-            sends.append(request.method)
-
     assert_flags_off()
-    with request_started.connected_to(record):
-        yield
+    yield
     assert_flags_off()
-    assert sends == []
+    assert registry_sends == []
     assert not db.execute("""
         SELECT FROM ledger_entries WHERE entry_type <> 'FUNDING'
         UNION ALL SELECT FROM adapter_acceptance

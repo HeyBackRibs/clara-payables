@@ -1,5 +1,9 @@
+import subprocess
+import sys
+
 import pytest
 
+from scripts import qualify_usability
 from scripts.qualify_usability import score
 
 
@@ -15,6 +19,36 @@ def rows():
     ]
 
 
+def run_cli(tmp_path, rows, defect=None):
+    path = tmp_path / "observations.csv"
+    lines = ["participant,role,outcome"]
+    lines.extend(",".join(row.values()) for row in rows)
+    if defect == "duplicate":
+        lines[0] += ",outcome"
+        lines[1:] = [line + ",unassisted" for line in lines[1:]]
+        lines[-1] = "p12,approver,wrong_date,unassisted"
+    elif defect == "malformed":
+        lines[-1] = 'p12,approver,"unassisted'
+    elif defect == "short":
+        lines[-1] = "p12,approver"
+    if defect != "missing":
+        path.write_text("\n".join(lines), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, qualify_usability.__file__, path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "malformed", "short", "missing"])
+def test_cli_rejects_invalid_evidence(tmp_path, rows, defect):
+    result = run_cli(tmp_path, rows, defect)
+    assert result.returncode == 2
+    assert "HOLD" in result.stderr
+    assert not result.stdout
+
+
 @pytest.mark.parametrize(
     "first,last,unassisted,wrong_date,passes",
     [
@@ -23,7 +57,7 @@ def rows():
         ("wrong_date", "unassisted", 11, 1, False),
     ],
 )
-def test_threshold(rows, first, last, unassisted, wrong_date, passes):
+def test_threshold(tmp_path, rows, first, last, unassisted, wrong_date, passes):
     rows[0]["outcome"] = first
     rows[-1].update(participant="p99", outcome=last)
     assert score(iter(rows)) == {
@@ -31,6 +65,11 @@ def test_threshold(rows, first, last, unassisted, wrong_date, passes):
         "wrong_date": wrong_date,
         "meets_threshold": passes,
     }
+    result = run_cli(tmp_path, rows)
+    assert result.returncode == (0 if passes else 1)
+    assert f"Unassisted: {unassisted}/12. Wrong dates: {wrong_date}." in result.stdout
+    assert ("Usability threshold met" in result.stdout) == passes
+    assert ("HOLD" in result.stderr) != passes
 
 
 @pytest.mark.parametrize("count", [0, 11, 13])

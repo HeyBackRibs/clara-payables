@@ -115,7 +115,7 @@ def test_typed_draft_requires_an_independent_decision(site):
     expect(page.get_by_role("table")).to_contain_text("FUNDING")
 
 
-def test_sample_xml_approval_debits_the_updated_amount_once(site, db):
+def test_sample_xml_approval_debits_the_updated_amount_once(site, db, registry_sends):
     db.execute("UPDATE global_flags SET ap_payment_execution_enabled = true")
     db.execute("UPDATE companies SET ap_payment_execution_enabled = true")
     db.commit()
@@ -169,6 +169,7 @@ def test_sample_xml_approval_debits_the_updated_amount_once(site, db):
     expect(amounts).to_have_text(["R$ 97,90", "R$ 97,90", "R$ 0,00"])
     entries = page.get_by_role("table", name="Transaction history").locator("tbody tr")
     expect(entries).to_have_count(3)
+    assert registry_sends == ["POST"]
     for kind in ("HOLD", "DEBIT"):
         entry = entries.filter(has_text=kind)
         expect(entry).to_have_count(1)
