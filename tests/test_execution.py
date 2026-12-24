@@ -901,18 +901,20 @@ def test_adapter_replay_after_lost_acknowledgment(pix_flag, db, database_url):
         ({"rail": "utility_bill"}, "UNSUPPORTED_UTILITY_BILL"),
         ({"canonical_payment_code": CODE[:-1]}, "INVALID_PAYMENT_CODE"),
         ({"rail": "pix"}, "PIX_RAIL_DISABLED"),
+        ({"pix_key": "private@clara.test"}, "PIX_RAIL_DISABLED"),
         ({"payee_document": "00000000000001"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
         ({"settlement_date": "2026-12-28"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
         ({"amount_centavos": 10209}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
     ):
         denial = registry.post(pay, json={**request, **change}, headers=headers)
-        assert (denial.status_code, denial.json["error"]) == (409, error)
+        assert (denial.status_code, denial.json) == (409, {"error": error})
     assert db.execute("""
         SELECT rail_classification, rejection_code FROM boundary_audit_logs
         WHERE action = 'pay' AND NOT accepted AND ap_pix_rail_enabled
           AND rejection_code IN ('PIX_RAIL_DISABLED', 'UNSUPPORTED_UTILITY_BILL')
         ORDER BY rail_classification
     """).fetchall() == [
+        ("pix", "PIX_RAIL_DISABLED"),
         ("pix", "PIX_RAIL_DISABLED"),
         ("utility_bill", "UNSUPPORTED_UTILITY_BILL"),
         ("utility_bill", "UNSUPPORTED_UTILITY_BILL"),
@@ -944,6 +946,11 @@ def test_adapter_replay_after_lost_acknowledgment(pix_flag, db, database_url):
         _post(pix_flag, f"/payments/{claim.payment_id}/reconcile")["status"] == "PAID"
     )
     _evidence(db, claim.payment_id)
+    for (row,) in db.execute("""
+        SELECT row_to_json(r)::text FROM reconciliation_logs r
+        UNION ALL SELECT mock_request::text FROM adapter_acceptance
+    """):
+        assert "private@clara.test" not in row
 
 
 @pytest.mark.parametrize("started", [False, True])
