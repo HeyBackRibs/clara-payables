@@ -1,0 +1,375 @@
+"""Deliver committed local observations without exporting restricted source data."""
+
+import re
+from datetime import date, datetime
+
+from psycopg.rows import dict_row
+
+from .boletos import EXTENSIONS
+from .db import connect
+
+# Key components after the company prefix, then the complete allowed payload.
+_EVENTS = {
+    "ap_batch_created": ("batch_id", "batch_id week_start item_count requested_date"),
+    "ap_batch_approved": (
+        "batch_id authorized_terms_hash",
+        "batch_id approval_rule approver_user_id total_centavos authorized_terms_hash",
+    ),
+    "ap_batch_dispatched": (
+        "batch_idempotency_key",
+        "batch_id batch_idempotency_key item_count total_centavos effective_settlement_date",
+    ),
+    "ap_batch_completed": (
+        "batch_id",
+        "batch_id status paid_count failed_count paid_centavos",
+    ),
+    "ap_dashboard_viewed": ("event_id", "user_role active_tab pending_count"),
+    "ap_payment_draft_started": ("draft_id", "draft_id entry_channel source"),
+    "ap_bill_uploaded": (
+        "cost_event_id",
+        "draft_id cost_event_id file_ext file_size_bytes extraction_status ocr_cogs_centavos",
+    ),
+    "ap_bill_validation_rejected": (
+        "draft_id boundary event_id",
+        "draft_id bill_type rejection_code boundary",
+    ),
+    "ap_registry_quote_fetched": (
+        "cost_event_id",
+        (
+            "draft_id bill_id cost_event_id principal_centavos fine_centavos interest_centavos "
+            "requested_date effective_settlement_date cutoff_rolled quote_cogs_centavos"
+        ),
+    ),
+    "ap_payment_submitted": (
+        "payment_id",
+        (
+            "draft_id payment_id bill_id rail principal_centavos amount_centavos requested_date "
+            "effective_settlement_date is_scheduled approval_rule"
+        ),
+    ),
+    "ap_approval_policy_updated": (
+        "audit_id",
+        "changed_by_user_id old_rule new_rule approver_user_id reassigned_payment_id",
+    ),
+    "ap_payment_approved": (
+        "payment_id",
+        "payment_id approver_user_id approval_latency_ms",
+    ),
+    "ap_payment_rejected": (
+        "payment_id",
+        "payment_id approver_user_id rejection_reason",
+    ),
+    "ap_payment_execution_attempted": (
+        "attempt_id",
+        (
+            "attempt_id payment_id bill_id idempotency_key cost_event_id rail attempt_number "
+            "pix_entitlement_verified_at_dispatch requested_date effective_settlement_date clearing_cogs_centavos"
+        ),
+    ),
+    "ap_payment_timeout_observed": (
+        "attempt_id",
+        "attempt_id payment_id bill_id attempt_number idempotency_key",
+    ),
+    "ap_payment_settled": (
+        "attempt_id",
+        "attempt_id payment_id bill_id attempt_number rail principal_centavos amount_centavos settled_at_sp",
+    ),
+    "ap_payment_failed": (
+        "attempt_id",
+        "attempt_id payment_id bill_id attempt_number rail rejection_code external_paid_from",
+    ),
+    "ap_payment_reversed": (
+        "reversal_entry_id",
+        "payment_id bill_id reversal_entry_id amount_centavos reversal_reason",
+    ),
+    "ap_reconciliation_logged": (
+        "log_id",
+        "attempt_id payment_id idempotency_key registry_quote_centavos status ledger_delta_centavos",
+    ),
+    "ap_account_balance_snapshot": (
+        "snapshot_date_sp",
+        "posted_balance_centavos active_holds_centavos available_balance_centavos snapshot_date_sp",
+    ),
+}
+_ENUMS = {
+    "user_role": ("operator", "approver", "admin"),
+    "active_tab": ("overview", "pending", "drafts"),
+    "source": ("unselected",),
+    "entry_channel": ("web",),
+    "file_ext": (*EXTENSIONS, "unsupported"),
+    "extraction_status": ("success", "failed"),
+    "boundary": ("capture", "validation"),
+    "rail": ("boleto",),
+    "rejection_reason": ("INCORRECT_AMOUNT", "WRONG_PAYEE", "DUPLICATE", "OTHER"),
+    "reversal_reason": ("PROVIDER_REVERSAL",),
+}
+_VALIDATION = {
+    "invalid": "INVALID_PAYMENT_CODE",
+    "pix": "PIX_RAIL_DISABLED",
+    "utility_bill": "UNSUPPORTED_UTILITY_BILL",
+}
+_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+_REFERENCE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def _field(key, value, payload):
+    if key in _ENUMS:
+        return value in _ENUMS[key]
+    if key.endswith("_centavos"):
+        return type(value) is int or (key.endswith("_cogs_centavos") and value is None)
+    if key.endswith("_count") or key in (
+        "file_size_bytes",
+        "approval_latency_ms",
+        "attempt_number",
+    ):
+        return type(value) is int and value >= (1 if key == "attempt_number" else 0)
+    if key in ("cutoff_rolled", "is_scheduled", "file_size_is_lower_bound"):
+        return type(value) is bool
+    if key == "pix_entitlement_verified_at_dispatch":
+        return value is False
+    if key.endswith("_rule"):
+        return value in ("none", "one_approver")
+    if key == "external_paid_from":
+        return value == (
+            "other_bank"
+            if payload["rejection_code"] == "ALREADY_PAID_ELSEWHERE"
+            else None
+        )
+    if key == "reassigned_payment_id" and value is None:
+        return True
+    if (
+        key == "approver_user_id"
+        and payload.get("approval_rule", payload.get("new_rule")) == "none"
+    ):
+        return value is None
+    if not isinstance(value, str):
+        return False
+    if key.endswith("_user_id") or key in ("bill_id", "company_id"):
+        return bool(
+            _UUID.fullmatch(value)
+            or (_REFERENCE.fullmatch(value) and not re.search(r"[0-9]{6}", value))
+        )
+    if key.endswith("_id"):
+        return bool(_UUID.fullmatch(value))
+    if key.endswith(("_key", "_hash")):
+        return bool(re.fullmatch(r"[a-f0-9]{64}", value))
+    if key == "status":
+        if "batch_id" in payload:
+            return value in ("SETTLED", "PARTIALLY_SETTLED", "FAILED")
+        return value in (
+            "CLAIM_ACQUIRED",
+            "DISPATCH_STARTED",
+            "UNKNOWN_TIMEOUT",
+            "CONFIRMED_PAID",
+            "DEFINITIVE_FAILED",
+            "REVERSED",
+        )
+    if key == "bill_type":
+        return value in _VALIDATION
+    if key == "rejection_code":
+        if "bill_type" in payload:
+            return value == _VALIDATION.get(str(payload["bill_type"]))
+        return value in (
+            "EXPIRED_OR_CANCELED_BOLETO",
+            "INVALID_PAYEE_DATA",
+            "AMOUNT_CHANGED",
+            "ALREADY_PAID_ELSEWHERE",
+            "PROVIDER_INTERNAL_ERROR",
+        )
+    try:
+        if key == "settled_at_sp":
+            stamp = datetime.fromisoformat(value)
+            return stamp.utcoffset() is not None and stamp.isoformat() == value
+        return (
+            key
+            in (
+                "week_start",
+                "requested_date",
+                "effective_settlement_date",
+                "snapshot_date_sp",
+            )
+            and date.fromisoformat(value).isoformat() == value
+        )
+    except ValueError:
+        return False
+
+
+def _valid(conn, event):
+    name, p = event["event_name"], event["payload"]
+    company, batch = event["company_id"], event["batch_id"]
+    if (
+        not event["occurred_at_sp"]
+        or name not in _EVENTS
+        or not isinstance(p, dict)
+        or not _field("company_id", company, p)
+    ):
+        return False
+    key, fields = _EVENTS[name]
+    if name == "ap_bill_uploaded" and "file_size_is_lower_bound" in p:
+        fields += " file_size_is_lower_bound"
+    if p.keys() != set(fields.split()) or not all(
+        _field(k, v, p) for k, v in p.items()
+    ):
+        return False
+    if batch is not None and not _UUID.fullmatch(batch):
+        return False
+    ref = event["business_key"].removeprefix(company + ":")
+    if key in ("audit_id", "log_id"):
+        if not _UUID.fullmatch(ref):
+            return False
+    else:
+        ref = ":".join(
+            str(event["event_id"]) if k == "event_id" else p[k] for k in key.split()
+        )
+    if event["business_key"] != f"{company}:{ref}":
+        return False
+
+    # Bind immutable observations by source row, never by status or payment alone.
+    if key == "audit_id":
+        return (
+            conn.execute(
+                """SELECT 1 FROM approval_policy_audit_logs WHERE company_id=%s AND audit_id=%s
+               AND reassigned_batch_id IS NOT DISTINCT FROM %s AND changed_at_sp=%s
+               AND changed_by_user_id=%s AND old_rule=%s AND new_rule=%s
+               AND new_approver_id IS NOT DISTINCT FROM %s AND reassigned_payment_id IS NOT DISTINCT FROM %s""",
+                (
+                    company,
+                    ref,
+                    batch,
+                    event["occurred_at_sp"],
+                    p["changed_by_user_id"],
+                    p["old_rule"],
+                    p["new_rule"],
+                    p["approver_user_id"],
+                    p["reassigned_payment_id"],
+                ),
+            ).fetchone()
+            is not None
+        )
+    if key == "log_id":
+        return (
+            conn.execute(
+                """SELECT 1 FROM reconciliation_logs WHERE company_id=%s AND log_id=%s
+               AND batch_id IS NOT DISTINCT FROM %s AND created_at_sp=%s AND payment_id=%s
+               AND attempt_id=%s AND status=%s AND registry_quote_centavos=%s
+               AND encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%s""",
+                (
+                    company,
+                    ref,
+                    batch,
+                    event["occurred_at_sp"],
+                    p["payment_id"],
+                    p["attempt_id"],
+                    p["status"],
+                    p["registry_quote_centavos"],
+                    p["idempotency_key"],
+                ),
+            ).fetchone()
+            is not None
+        )
+    if name == "ap_registry_quote_fetched":
+        return (
+            conn.execute(
+                """SELECT 1 FROM registry_quotes WHERE company_id=%s AND quote_id=%s
+               AND batch_id IS NOT DISTINCT FROM %s AND bill_id=%s AND rejection_code IS NULL""",
+                (company, ref, batch, p["bill_id"]),
+            ).fetchone()
+            is not None
+        )
+    if "payment_id" in p:
+        return (
+            conn.execute(
+                """SELECT 1 FROM payments WHERE company_id=%(company)s AND payment_id=%(payment_id)s
+               AND batch_id IS NOT DISTINCT FROM %(batch)s AND bill_id=coalesce(%(bill)s,bill_id)
+               AND attempt_id IS NOT DISTINCT FROM coalesce(%(attempt)s,attempt_id)
+               AND (%(digest)s::text IS NULL OR encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%(digest)s)
+               AND (%(user)s::text IS NULL OR EXISTS (SELECT FROM users
+                    WHERE company_id=%(company)s AND user_id=%(user)s))""",
+                {
+                    "company": company,
+                    "payment_id": p["payment_id"],
+                    "batch": batch,
+                    "bill": p.get("bill_id"),
+                    "attempt": p.get("attempt_id"),
+                    "digest": p.get("idempotency_key"),
+                    "user": p.get("approver_user_id"),
+                },
+            ).fetchone()
+            is not None
+        )
+    if batch != p.get("batch_id"):
+        return False
+    if name == "ap_batch_dispatched":
+        return (
+            conn.execute(
+                """SELECT 1 FROM payment_batches WHERE company_id=%s AND batch_id=%s
+               AND encode(sha256(convert_to(batch_idempotency_key,'UTF8')),'hex')=%s""",
+                (company, batch, ref),
+            ).fetchone()
+            is not None
+        )
+    if name == "ap_batch_approved":
+        return (
+            conn.execute(
+                """SELECT 1 FROM payment_batches WHERE company_id=%s AND batch_id=%s
+               AND authorized_terms_hash=%s AND approved_by_user_id IS NOT DISTINCT FROM %s""",
+                (company, batch, p["authorized_terms_hash"], p["approver_user_id"]),
+            ).fetchone()
+            is not None
+        )
+    return True
+
+
+def _consume(conn, event):
+    event_id = event["event_id"]
+    if not _valid(conn, event):
+        reason = "INVALID_EVENT"
+    else:
+        inserted = conn.execute(
+            """INSERT INTO report_events
+               SELECT event_id, company_id, batch_id, event_name, business_key, occurred_at_sp, payload
+               FROM outbox_events WHERE event_id=%s ON CONFLICT DO NOTHING""",
+            (event_id,),
+        )
+        if inserted.rowcount:
+            return
+        # Both identities must agree, including when a business replay has a new UUID.
+        if conn.execute(
+            """SELECT bool_and((r.company_id,r.batch_id,r.event_name,r.business_key,r.occurred_at_sp,r.payload)
+                   IS NOT DISTINCT FROM (o.company_id,o.batch_id,o.event_name,o.business_key,o.occurred_at_sp,o.payload))
+               FROM outbox_events o JOIN report_events r ON r.event_id=o.event_id OR
+                 (r.company_id,r.event_name,r.business_key)=(o.company_id,o.event_name,o.business_key)
+               WHERE o.event_id=%s""",
+            (event_id,),
+        ).fetchone()[0]:
+            return
+        reason = "CONFLICT"
+    conn.execute(
+        "INSERT INTO event_quarantine VALUES (%s,%s) ON CONFLICT DO NOTHING",
+        (event_id, reason),
+    )
+
+
+def publish(dsn=None, *, limit=100) -> int:
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    with connect(dsn) as source, source.cursor(row_factory=dict_row) as rows:
+        rows.execute(
+            """SELECT event_id, company_id, batch_id, event_name, business_key, payload,
+                      CASE WHEN isfinite(occurred_at_sp) THEN occurred_at_sp END AS occurred_at_sp
+               FROM outbox_events o WHERE delivered_at_sp IS NULL
+               ORDER BY o.occurred_at_sp,event_id LIMIT %s FOR UPDATE SKIP LOCKED""",
+            (limit,),
+        )
+        if not rows.rowcount:
+            return 0
+        # Consumer commit must survive a publisher crash before acknowledgment.
+        ids = []
+        with connect(dsn) as consumer:
+            for event in rows:
+                _consume(consumer, event)
+                ids.append(event["event_id"])
+        return source.execute(
+            "UPDATE outbox_events SET delivered_at_sp=clock_timestamp() WHERE event_id=ANY(%s)",
+            (ids,),
+        ).rowcount
