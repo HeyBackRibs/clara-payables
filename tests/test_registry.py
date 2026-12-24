@@ -13,11 +13,26 @@ from payables.registry import mock_terms, price
         (25, (1, 0)),
         (1999, (40, 1)),
         (10001, (200, 3)),
-        (50000, (1000, 17)),
+        (10025, (201, 3)),
     ],
 )
 def test_mock_rounds_each_rate_half_up_before_accrual(principal, expected):
     assert mock_terms(principal) == expected
+
+
+@pytest.mark.preflight
+def test_price_accrues_rounded_daily_interest_over_two_calendar_days():
+    principal = 50000
+    fine, daily = mock_terms(principal)
+    assert (fine, daily) == (1000, 17)
+    due = date(2026, 12, 18)
+    bill = {
+        "due_date": due,
+        "amount_centavos": principal,
+        "fine_centavos": fine,
+        "daily_interest_centavos": daily,
+    }
+    assert price(bill, date(2026, 12, 20), due) == (51034, 1000, 34, None, 2)
 
 
 @pytest.mark.parametrize(
