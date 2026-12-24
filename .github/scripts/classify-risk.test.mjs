@@ -39,19 +39,23 @@ test('presentation stays distinct from application code, data, queries and tests
   check([file('web/index.html'), file('data/requests.csv')], 'R2', 'trivial', 'fast-standard');
 });
 
+const execute = (sql, args = ', (company_id,)') => `cursor.execute("${sql}"${args})`;
+const bound = execute('SELECT email FROM users WHERE company_id = %s');
+
 test('ordinary tenant reads and domain vocabulary are application logic, not money movement', () => {
   for (const content of [
-    'SELECT payment_id, balance_centavos FROM public.payments WHERE company_id = %s',
-    'SELECT u.email FROM users u WHERE u.company_id = %(company)s ORDER BY email',
-    'SELECT email FROM users WHERE (company_id = %s)',
-    'SELECT invoice_id, total_centavos FROM invoices WHERE company_id = %s',
-    'SELECT boleto FROM bills WHERE company_id = %s AND active = true',
-    'SELECT name FROM new_catalog WHERE company_id = %s',
-    'SELECT * FROM public.global_flags',
-    'SELECT * FROM provider_calendar',
+    execute('SELECT payment_id, balance_centavos FROM public.payments WHERE company_id = %s'),
+    execute('SELECT u.email FROM users u WHERE u.company_id = %(company)s ORDER BY email', ', {"company": company_id}'),
+    execute('SELECT email FROM users WHERE (company_id = %s)'),
+    execute('SELECT invoice_id, total_centavos FROM invoices WHERE company_id = %s'),
+    execute('SELECT boleto FROM bills WHERE company_id = %s AND active = true'),
+    execute('SELECT name FROM new_catalog WHERE company_id = %s AND id = %s', ', (company_id, key)'),
+    execute('SELECT amount_centavos FROM payments WHERE company_id = %s'),
+    execute('SELECT * FROM public.global_flags', ''),
+    execute('SELECT * FROM provider_calendar', ''),
+    `${bound}\nif not rows or stale:\n    return {"rows": []}`,
+    'raise ValueError("x") from exc',
     'from layout import render',
-    'cursor.execute("SELECT name FROM companies WHERE company_id = %s", (company_id,))',
-    'cursor.execute("SELECT amount_centavos FROM payments WHERE company_id = %s", (company_id,))',
     'return [payment for payment in payments if payment.visible]',
     'return boleto.label, payment.balance',
     'total_centavos = row.total_centavos',
@@ -83,6 +87,14 @@ test('scope bypasses, execution, secrets, financial computations and writes requ
     'SELECT SUM(total_centavos) FROM invoices WHERE company_id = %s',
     'net = amount_centavos - fee_centavos', 'execute_payment(request)',
     'UPDATE payments SET status = %s WHERE company_id = %s',
+    'cursor.execute("SELECT email FROM users WHERE (company_id = %s)" " IS FALSE", (company_id,))',
+    execute('SELECT email FROM users WHERE company_id = %s OR active'),
+    execute('SELECT email FROM users WHERE company_id = %s', ', (org_id,)'),
+    execute('SELECT email FROM users WHERE company_id = %s', ''),
+    execute('SELECT password_hash FROM users WHERE company_id = %s'),
+    `company_id = org_id\n${bound}`,
+    `@app.route("/<company_id>")\ndef show(company_id):\n    ${bound}`,
+    'cursor.execute(query)',
   ]) check([{ ...file('payables/search.py'), content }], 'R3', 'trivial', 'complex');
 });
 
@@ -91,6 +103,10 @@ test('monetary destinations, comparisons and numeric conversions require dual re
     'total_centavos = unit_cost * quantity', 'fees = rate * quantity',
     'value = float(total_centavos)', 'value = int(amount_centavos)',
     'if threshold < amount_centavos:',
+    'net = row["amount_centavos"] - row["fee_centavos"]', 'charge = rate * row.total_centavos',
+    'if limit < row.total_centavos:', 'row["total_centavos"] = unit_cost * quantity',
+    'def scale(amount_centavos, factor):\n    return (amount_centavos\n            * factor)',
+    'value = float(\n    total_centavos\n)', 'total_centavos = compute(units)', 'label = f"{amount_centavos * 2}"',
     ...['<', '<=', '>', '>=', '==', '!='].map(op => `if amount_centavos ${op} limit_centavos:`),
   ]) check([{ ...file('payables/calc.py'), content }], 'R3', 'trivial', 'complex');
 });
@@ -207,7 +223,8 @@ test('prefixed SQL and partial reads require dual review directly and through Gi
       'WHERE p.company_id = %s""", (company_id,))'],
     ['u.email FROM users u', 'cursor.execute("""SELECT\n', 'ORDER BY 1""")', '1\n'],
   ]) {
-    check([{ ...file(path), content: fragment }], 'R3', 'trivial', 'complex');
+    // Git always supplies complete revisions, so only whole calls are tested directly.
+    if (fragment.startsWith('cursor')) check([{ ...file(path), content: fragment }], 'R3', 'trivial', 'complex');
     writeFileSync(path, before + original + after);
     const base = snapshot();
     writeFileSync(path, `${before}${fragment}\n${after}`);
@@ -231,12 +248,27 @@ test('Git catches isolated changes to SQL predicates, writes, bindings and acces
     [handler.replace('return', 'if record.owner_id != g.user.id:\n        abort(403)\n    return'), handler],
     [handler.replace('return', 'if not live_membership(g.user.id):\n        return None\n    return'), handler],
     ['if blocked:\n    abort(403)', 'if blocked:\n    pass'],
+    ['if record.owner_id != g.user.id:\n    return None\nreturn record.name',
+      'if record.owner_id != g.user.id:\n    pass\nreturn record.name'],
+    [read.replace('(company_id,)', '(g.org_id,)'), read.replace('(company_id,)', '(org_id,)')],
+    ['total_centavos = (\n    unit_cost\n    * quantity\n)', 'total_centavos = (\n    unit_cost\n    * (quantity + 1)\n)'],
   ]) {
     writeFileSync(path, before);
     const base = snapshot();
     writeFileSync(path, after);
     check(changedFiles(base, snapshot(base)), 'R3', 'trivial', 'complex');
   }
+});
+
+test('Git keeps ordinary edits around a scoped read at R2', t => {
+  const snapshot = repository(t);
+  mkdirSync('payables');
+  const path = 'payables/search.py';
+  const source = `${bound}\nif not rows:\n    raise ValueError("x") from exc\nreturn {"rows": cursor.fetchall()}\n`;
+  writeFileSync(path, source);
+  const base = snapshot();
+  writeFileSync(path, source.replace('"rows"', '"results"'));
+  check(changedFiles(base, snapshot(base)), 'R2', 'trivial', 'fast-standard');
 });
 
 test('Git distinguishes visible template copy from markup, controls and executable changes', t => {
@@ -252,6 +284,7 @@ test('Git distinguishes visible template copy from markup, controls and executab
   check(replace('<h1>Review boletos</h1>'), 'R0', 'trivial', 'trivial');
   check(replace('<h1>Choose from available layouts</h1>'), 'R0', 'trivial', 'trivial');
   check(replace('<h1 class="title">Payments</h1>'), 'R1', 'trivial', 'trivial');
+  check(replace('<h1>Payments</h1>\n<th class="num">Total</th>'), 'R1', 'trivial', 'trivial');
   for (const line of ['<h1>{{ title }}</h1>', '<button>Payments</button>', '<script>render()</script>']) {
     check(replace(line), 'R2', 'trivial', 'fast-standard');
   }

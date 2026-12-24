@@ -45,8 +45,7 @@ export function changedFiles(base, head) {
     const content = [];
     let additions = 0;
     let copyOnly = template.test(path) && change.lines > 0;
-    // Keep hunk boundaries: an unrelated addition cannot supply a missing tenant filter
-    // or turn a markup deletion elsewhere into a text replacement.
+    // Keep hunk boundaries: a markup deletion elsewhere is not a text replacement.
     if (start !== -1) {
       for (const hunk of patch.slice(start).split('\n@@ ').slice(1)) {
         const before = [], after = [];
@@ -55,7 +54,7 @@ export function changedFiles(base, head) {
           content.push(line);
         }
         additions += after.length;
-        if (before.some(line => /\bcompany_id\b/i.test(line)) || unsafeRead(after.join('\n'))) change.tenantRisk = true;
+        if (before.some(line => /\bcompany_id\b/i.test(line))) change.tenantRisk = true;
         copyOnly &&= before.length === after.length && before.every((line, i) => {
           const tag = visibleText.exec(line);
           return tag && tag[1] === visibleText.exec(after[i])?.[1];
@@ -65,18 +64,15 @@ export function changedFiles(base, head) {
     if (copyOnly) change.copyOnly = true;
     if (additions !== Number(added) || content.length !== change.lines) throw new Error('Incomplete Git patch');
     change.content = content.join('\n');
-    // A hunk can change just a value or a continuation of an existing statement.
-    // Inspect both Git objects, not the checkout. Additions/deletions already have
-    // their entire contents in the patch.
+    // A hunk can change just a value, a branch body or a continuation of a sensitive
+    // statement. Classify both complete revisions from Git, not the checkout.
+    // Additions/deletions already have their entire contents in the patch.
     const blobs = /^index ([a-f0-9]{40})\.\.([a-f0-9]{40})/m.exec(patch);
-    if (blobs && !blobs.slice(1).includes('0'.repeat(40)) && /\.(?:pyi?|sql|[cm]?[jt]sx?)$/i.test(path)) {
-      for (const id of blobs.slice(1)) {
-        const blob = execFileSync('git', ['cat-file', 'blob', id], { maxBuffer: 32 * 1024 * 1024 });
-        if (!isUtf8(blob)) return { path, lines: 0, binary: true };
-        const source = blob.toString('utf8');
-        if (unsafeRead(source)) change.tenantRisk = true;
-        if (writes.test(source)) change.writeRisk = true;
-      }
+    if (blobs && !blobs.slice(1).includes('0'.repeat(40)) && /\.(?:pyi?|sql|[cm]?[jt]sx?|vue|svelte)$/i.test(path)) {
+      const sources = blobs.slice(1).map(id =>
+        execFileSync('git', ['cat-file', 'blob', id], { maxBuffer: 32 * 1024 * 1024 }));
+      if (!sources.every(isUtf8)) return { path, lines: 0, binary: true };
+      change.sources = sources.map(source => source.toString('utf8'));
     }
     return change;
   });
@@ -99,57 +95,61 @@ const uiFile = /\.(?:html?|jsx|tsx|vue|svelte|jinja2?)$/;
 const template = /\.(?:html?|jinja2?)$/i;
 const visibleText = /^\s*(<(h[1-6]|p|span|strong|em|small|li|dt|dd|div|title)(?:\s+class="[\w -]+")?>)[^<>{}]+<\/\2>\s*$/i;
 const dynamicUI = /[{}]|\b(?:fetch|axios|async|await|function|script|action|method|on\w+|javascript)\b|=>|<\/?(?:form|input|button|textarea|select|option)\b/i;
-// New tables and views are tenant-scoped unless explicitly known to be global.
-const globalTable = /^(?:public\s*\.\s*)?(?:global_flags|provider_calendar)(?=\s|$|[')])/i;
 const tenantPredicate = /\bcompany_id\b\s*(?:[=<>!]|is\b|in\b)|[=<>!]\s*(?:\w+\.)?company_id\b/i;
-const boundCompany = /\bwhere\s+(\()?\s*(?:\w+\.)?company_id\s*=\s*%(?:\(company(?:_id)?\))?s\s*(\))?(?=\s*(?:$|["'`;]|(?:and|group by|order by|limit|offset|fetch)\b))/i;
-const accessGuard = /(?:^|_)(?:owner|ownership|members?|membership|forbidden|unauthorized|access_denied|current_user|user_id|401|403)(?:_|$)/;
+const accessGuard = /(?:^|_)(?:owner|ownership|members?|membership|forbidden|unauthorized|denied|admin|current_user|user_id|401|403)(?:_|$)/;
+
+// Recognize complete safe reads instead of enumerating unsafe SQL. Only a literal
+// statement on one relation, filtered first by the company and bound to a company
+// variable, qualifies. Prefixed or split strings, joins, disjunctions and other
+// bindings don't match, so they keep both reviewers. So do new tables and views.
+const column = String.raw`(?:\*|[\w.]+(?:::\w+)?(?:\s+as\s+\w+)?)`;
+const columns = String.raw`(?<cols>${column}(?:\s*,\s*${column})*)`;
+const company = String.raw`(?:\w+\.)?company_id\s*=\s*%(?:\(company(?:_id)?\))?s`;
+const filter = String.raw`[\w.]+\s*(?:=|<>|!=|<=?|>=?|\bi?like\b|\bis\b)\s*(?:%s|%\(\w+\)s|true|false|null|not\s+null|\d+|'[^'"\n]*')`;
+const ending = String.raw`(?:\s+order\s+by\s+[\w.]+(?:\s+(?:asc|desc))?(?:\s*,\s*[\w.]+(?:\s+(?:asc|desc))?)*)?(?:\s+limit\s+(?:\d+|%s))?\s*;?\s*`;
+const scopedSql = String.raw`select\s+${columns}\s+from\s+(?:public\.)?\w+(?:\s+(?:as\s+)?\w+)?\s+where\s+(?:${company}|\(\s*${company}\s*\))(?:\s+and\s+${filter})*${ending}`;
+const globalSql = String.raw`select\s+${columns}\s+from\s+(?:public\.)?(?:global_flags|provider_calendar)(?:\s+where\s+${filter}(?:\s+and\s+${filter})*)?${ending}`;
+const binding = String.raw`(?:[(\[]\s*company(?:_id)?\s*(?:,\s*[\w.]+\s*)*,?\s*[)\]]|\{\s*["']company(?:_id)?["']\s*:\s*company(?:_id)?\s*(?:,\s*["']\w+["']\s*:\s*[\w.]+\s*)*,?\s*\})`;
+const call = (sql, args) => new RegExp(String.raw`\.execute\(\s*(?<quote>"""|'''|"|')\s*${sql}\k<quote>\s*${args}\s*,?\s*\)`, 'gi');
+const safeCalls = [call(scopedSql, String.raw`,\s*${binding}`), call(globalSql, String.raw`(?:,\s*[(\[][\w\s.,]*[)\]])?`)];
+const safeSql = [scopedSql, globalSql].map(sql => new RegExp(String.raw`^\s*${sql}$`, 'i'));
+const queryLeft = /\.\s*(?:execute\w*|query|raw|copy\w*)\s*\(|\bselect\b[\s\S]*?\bfrom\b|\bjoin\s+[\w.]+(?:\s+(?:as\s+)?\w+)?\s+(?:on|using)\b/i;
+const imports = /^[ \t]*from[ \t]+[\w.]+[ \t]+import\b|\bfrom\s*['"][^'"\n]+['"]/gim;
+// Static tags are not comparisons. Tags with expressions or handlers stay visible.
+const staticTag = /<\/?[a-z][\w-]*(?:\s+(?!on)[\w:@-]+(?:=(?:"[^"{}]*"|'[^'{}]*'))?)*\s*\/?>/gi;
+const literal = /"""[^{]*?"""|'''[^{]*?'''|"[^"{\n]*"|'[^'{\n]*'/g;
+const operator = /[-+*/<>]|[!=]=|=\s*\d|(?<!\{)%(?!\})/;
+const calculation = /\b(?:sum|avg|round|decimal|float|int|number|parse_?float|parse_?int|min|max|abs|pow|divmod)\s*\(/i;
 const movement = /(?:^|_)(?:execute|execution|submit|send|process|initiate|perform|create|cancel)(?:_|$)/;
 
+// A name anywhere in the file can feed a calculation on another line. A monetary
+// value may be selected, copied under the same name or displayed, nothing else.
 function financialLogic(content, terms) {
   if (/\b(?:sum|avg|round|decimal)\s*\(/i.test(content) || /(?:^|_)(?:refund|transaction)(?:_|$)/.test(terms)) return true;
-  if (/(?:payment|pagamento|boleto|bill|payout)/.test(terms) &&
-      movement.test(terms.replace(/(?:^|_)execute_select_|(?:cursor|conn|connection|db)_execute_/g, '_'))) return true;
+  if (/(?:payment|pagamento|boleto|bill|payout)/.test(terms) && movement.test(terms)) return true;
   if (!money.test(terms)) return false;
-  // Check destinations too: the operands in total_centavos = units * count
-  // need not be monetary. A projection alone is not a calculation.
-  for (const line of words(content).split('\n')) {
-    if (/^\s*(\w+)\s*=\s*(?:\w+\.)+\1\s*$/.test(line)) continue;
-    if (/\b(?:float|int|number|parse_float|parse_int)\s*\(/.test(line) && money.test(line.replace(/\W+/g, '_'))) return true;
-    for (const [, left, right] of line.matchAll(/\b(\w+)(?=\s*(?::\s*[\w.]+\s*)?(?:[+*/<>=-]|!=))|(?:[+*/<>-]|[!<>=]=)\s*(\w+)/g)) {
-      if (money.test(left ?? right)) return true;
-    }
+  if (calculation.test(content) || operator.test(content.replace(literal, '""').replace(/[-=]>/g, ' '))) return true;
+  for (const [, name, value] of words(content).matchAll(/\b(\w+)["'\]]*\s*(?::[^=\n]+)?=(?!=)\s*([^\n]*)/g)) {
+    if (money.test(name) && !new RegExp(String.raw`^(?:\w+\.)+${name}\s*$`).test(value)) return true;
   }
   return false;
 }
 
-// Only a positive, parameterized WHERE predicate proves scope for a simple read.
-// Don't let a literal, comment, another query or a disjunction stand in for it.
-function unsafeRead(content) {
-  if (/^\s*(?:or\s+|set\s+\w+\s*=)/im.test(content)) return true;
-  if (/\bcompany_id\b/i.test(content) && /\brequest\s*(?:\.|\[)/i.test(content)) return true;
-  if (!/\b(?:select|from|join)\b/i.test(content)) return false;
-  // Keep quote boundaries (including Python f/r prefixes). Ignore only the
-  // module clause of imports, not a SQL expression later on the same line.
-  const code = content.replace(/^[ \t]*from[ \t]+[\w.]+[ \t]+import\b/gim, '')
-    .replace(/^([ \t]*(?:import|export)\b[^;\n]*?)\bfrom\s*['"][^'"\n]+['"]/gm, '$1')
-    .replace(/\.(?:join|from|select)\s*\(/gi, '(');
-  for (const sql of code.split(/;|(?=\bselect\b)/i)) {
-    const source = /\b(from|join)\b\s*/i.exec(sql);
-    if (!source) {
-      if (/^select\b/i.test(sql)) return true;
-      continue;
-    }
-    const tail = sql.slice(source.index + source[0].length);
-    const where = tail.search(/\bwhere\b/i);
-    const relations = where < 0 ? tail : tail.slice(0, where);
-    if (!/^select\b/i.test(sql) || /^join$/i.test(source[1]) || /\b(?:join|from)\b|,/i.test(relations)) return true;
-    if (globalTable.test(tail)) continue;
-    if (where < 0 || /\b(?:or|not|case|union)\b|--|\/\*|[{}]/i.test(sql)) return true;
-    const bound = boundCompany.exec(tail.slice(where));
-    if (!bound || bound.index !== 0 || Boolean(bound[1]) !== Boolean(bound[2])) return true;
-  }
-  return false;
+function sensitiveLogic(source, lower, reasons) {
+  const isSql = lower.endsWith('.sql');
+  let content = source;
+  // Selected columns still count: a scoped read can expose a password hash.
+  for (const safe of isSql ? safeSql : safeCalls) content = content.replace(safe, ' $<cols> ');
+  if (isSql && content === source) reasons.add('risk:integrity');
+  const terms = words(content).replace(/\bcompany_id\b/g, '').replace(/[^a-z0-9]+/g, '_');
+  if (security.test(terms) || accessGuard.test(terms) || tenantPredicate.test(content) ||
+      queryLeft.test(content.replace(imports, ' ')) ||
+      (/\bcompany_id\b/i.test(source) && /\brequest\b|\broute\s*\(/i.test(source))) reasons.add('risk:security');
+  // Domain nouns also occur in search results, labels and projections. Keep the
+  // broader filename floors, but look for operations on those values in content.
+  const operations = terms.replace(/(?:payments?|pagamentos?|boletos?|bills?)(?=_|$)/g, '');
+  if (payments.test(operations) || financialLogic(content.replace(staticTag, ' '), terms)) reasons.add('risk:financial');
+  if (writes.test(content)) reasons.add('risk:integrity');
 }
 const words = text => text.replace(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g, '_').toLowerCase();
 
@@ -169,16 +169,8 @@ function riskFor(change, lower, reasons) {
   if (critical.test(path) || money.test(path) || payments.test(path)) reasons.add('risk:financial');
   else if (change.copyOnly && template.test(lower) && !security.test(path) && !identityData.test(path) && !testFile.test(lower)) return 'R0';
   const content = change.content ?? '';
-  const terms = words(content).replace(/%\((?:company|company_id)\)s|\bcompany_id\b/g, '').replace(/[^a-z0-9]+/g, '_');
-  if (security.test(terms) || accessGuard.test(terms) || change.tenantRisk || unsafeRead(content) ||
-      /\bor\s+(?:true\b|1\s*=\s*1\b)/i.test(content) ||
-      (tenantPredicate.test(content) && !boundCompany.test(content))) reasons.add('risk:security');
-  // Domain nouns also occur in search results, labels and projections. Keep the
-  // broader filename floors, but look for operations on those values in content.
-  const operations = terms.replace(/(?:payments?|pagamentos?|boletos?|bills?|from_(?:public_)?(?:global_flags|provider_calendar))(?=_|$)/g, '');
-  if (payments.test(operations) || financialLogic(content, terms)) reasons.add('risk:financial');
-  if (change.writeRisk || writes.test(content) || (lower.endsWith('.sql') && (!content.trim() ||
-      /\b(?:insert|update|delete|merge|create|replace|copy|call|execute)\b/i.test(content)))) reasons.add('risk:integrity');
+  if (change.tenantRisk) reasons.add('risk:security');
+  for (const source of change.sources ?? [content]) sensitiveLogic(source, lower, reasons);
   if (testFile.test(lower)) return 'R2';
   return uiFile.test(lower) && !dynamicUI.test(content) ? 'R1' : 'R2';
 }
