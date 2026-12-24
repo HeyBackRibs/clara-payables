@@ -9,6 +9,20 @@ from payables import calendar, db, safety
 from payables.seed import DEMO_PASSWORD, DEMO_USERS, seed
 
 
+def _assert_upgrade_blocked(conn: psycopg.Connection) -> None:
+    with pytest.raises(db.LegacyWorkspaceError, match="calendar"), conn.transaction():
+        db.migrate(conn)
+    assert conn.execute("SELECT to_regclass('public.safety_calendar')").fetchone() == (
+        None,
+    )
+    assert (
+        conn.execute(
+            "SELECT version FROM schema_migrations WHERE version >= '030'"
+        ).fetchall()
+        == []
+    )
+
+
 def test_upgrade_requires_original_calendar_and_allows_restart(
     _cluster: psycopg.Connection,
 ) -> None:
@@ -49,24 +63,38 @@ def test_upgrade_requires_original_calendar_and_allows_restart(
                                 WHERE business_date='2026-12-24'""")
                 observed, changed = calendar.resolve(conn, requested, at)
                 assert observed == effective and changed != version
-            with (
-                pytest.raises(db.LegacyWorkspaceError, match="calendar"),
-                conn.transaction(),
-            ):
-                db.migrate(conn)
             with conn.transaction():
-                assert conn.execute(
-                    "SELECT to_regclass('public.safety_calendar')"
-                ).fetchone() == (None,)
-                assert (
-                    conn.execute(
-                        "SELECT version FROM schema_migrations WHERE version >= '030'"
-                    ).fetchall()
-                    == []
-                )
+                _assert_upgrade_blocked(conn)
                 conn.execute("""UPDATE provider_calendar SET boleto_cutoff_time='17:00'
                                 WHERE business_date='2026-12-24'""")
                 assert calendar.resolve(conn, requested, at) == (effective, version)
+
+            # Repairing a gap cannot supply a version for a historic refusal.
+            with conn.transaction(force_rollback=True):
+                missing = conn.execute("""DELETE FROM provider_calendar
+                    WHERE business_date='2026-12-26' RETURNING *""").fetchone()
+                with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
+                    calendar.resolve(conn, requested, at)
+                refusal = conn.execute(
+                    """INSERT INTO boundary_audit_logs
+                       (audit_id,company_id,boundary,decided_at_sp,rail_classification,accepted,
+                        action,requested_date,rejection_code,calendar_version)
+                       VALUES ('refused','clara-demo','validation',%s,'boleto',false,
+                               'quote',%s,'CALENDAR_UNAVAILABLE',NULL) RETURNING *""",
+                    (at, requested),
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO provider_calendar VALUES (%s,%s,%s,%s,%s,%s)", missing
+                )
+                assert calendar.resolve(conn, requested, at) == (effective, version)
+                _assert_upgrade_blocked(conn)
+                assert (
+                    conn.execute(
+                        "SELECT * FROM boundary_audit_logs WHERE audit_id='refused'"
+                    ).fetchone()
+                    == refusal
+                )
+
             with conn.transaction():
                 db.migrate(conn)
                 assert conn.execute(

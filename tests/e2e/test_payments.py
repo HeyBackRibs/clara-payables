@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Page, expect
 
 SAMPLE = Path(__file__).resolve().parents[2] / "payables/static/sample-boleto.xml"
@@ -20,6 +21,23 @@ def _confirm(page: Page, effect: str, *, try_wrong_code: bool = False) -> None:
     confirm.click()
 
 
+def _assert_session(page: Page, role: str) -> None:
+    expect(page.locator(".profile")).to_contain_text(f"{role}@clara.test")
+    assert page.request.get("/?company_id=foreign").status == 403
+    if role != "operator":
+        expect(page.get_by_role("button", name="New Payment")).to_have_count(0)
+        assert page.request.get("/weekly").status == 403
+    if role != "approver":
+        payment = page.locator("tr[data-payment]").get_attribute("data-payment")
+        token = page.locator('form[action="/logout"] [name="csrf_token"]').input_value()
+        response = page.request.post(
+            f"/payments/{payment}/reject",
+            form={"csrf_token": token, "reason": "INCORRECT_AMOUNT"},
+        )
+        assert response.status == 403 and response.json()["error"] == "FORBIDDEN"
+
+
+@pytest.mark.usefixtures("stage_zero")
 def test_typed_draft_requires_an_independent_decision(site):
     page = site.page
     page.get_by_label("Role").select_option("admin")
@@ -61,12 +79,14 @@ def test_typed_draft_requires_an_independent_decision(site):
 
     view = page.get_by_role("button", name="View payment for Embalagens Demo")
     view.click()
+    _assert_session(page, "operator")
     details = page.get_by_role("dialog", name="Payment details")
     expect(details.get_by_role("button", name="Cancel payment")).to_be_visible()
     expect(details.get_by_role("button", name="Approve and Pay")).to_have_count(0)
     details.get_by_role("button", name="Close").click()
 
     site.login("admin")
+    _assert_session(page, "admin")
     page.get_by_role("button", name="Approval settings").click()
     settings = page.get_by_role("dialog", name="Approval settings")
     expect(settings.get_by_label("Approval policy")).to_have_value("one_approver")
@@ -78,7 +98,7 @@ def test_typed_draft_requires_an_independent_decision(site):
     details.get_by_role("button", name="Close").click()
 
     site.login("approver")
-    expect(page.get_by_role("button", name="New Payment")).to_have_count(0)
+    _assert_session(page, "approver")
     page.get_by_role("button", name="Pending Approval").click()
     view.click()
     expect(details).to_contain_text("Execution is paused")
