@@ -7,14 +7,16 @@ from . import authorization, balances, batches, reservation, settlement
 from .capture import _audit
 from .db import connect, lock_flags
 from .decisions import DecisionError, decision_time
+from .schedule_rules import in_slot
 
 
 def lock(conn, company, pid, *, batch_id=None):
-    execution_enabled, _ = lock_flags(conn, company)
+    execution_enabled, schedule_enabled = lock_flags(conn, company)
     batch = batches.lock_batch(conn, company, batch_id) if batch_id else None
     p = authorization.payment(conn, company, pid, batch_id=batch_id)
     p["batch"] = batch
     p["execution_enabled"] = execution_enabled
+    p["schedule_enabled"] = schedule_enabled
     return p
 
 
@@ -56,6 +58,16 @@ def fence(conn, p, now, reason, changed_quote=None, *, available=None):
     )
 
 
+def _stop_reason(p):
+    if p["batch"] and p["batch"]["authorization_invalidated_at_sp"]:
+        return "AMOUNT_CHANGED"
+    if not p["execution_enabled"]:
+        return "EXECUTION_PAUSED_BY_FLAG"
+    if p["is_scheduled"] and (not p["schedule_enabled"] or p["schedule_paused"]):
+        return "SCHEDULING_DISABLED"
+    return None
+
+
 def _stop_batch(conn, batch, now, reason):
     company, bid = batch["company_id"], batch["batch_id"]
     if reason == "AMOUNT_CHANGED":
@@ -63,6 +75,12 @@ def _stop_batch(conn, batch, now, reason):
             """UPDATE payment_batches SET authorization_invalidated_at_sp=%s
                WHERE company_id=%s AND batch_id=%s AND authorization_invalidated_at_sp IS NULL""",
             (now, company, bid),
+        )
+        # Their original failure already released the hold.
+        conn.execute(
+            """UPDATE payments SET status='FAILED' WHERE company_id=%s AND batch_id=%s
+               AND status='RETRY_SCHEDULED'""",
+            (company, bid),
         )
     # Still compete on the adapter key, even for a live DISPATCHING owner.
     remaining = conn.execute(
@@ -86,10 +104,9 @@ def finish(conn, p, now, outcome):
     batch = p["batch"]
     if not batch or batch["status"] != "PROCESSING":
         return
-    if outcome == "AMOUNT_CHANGED" or batch["authorization_invalidated_at_sp"]:
-        _stop_batch(conn, batch, now, "AMOUNT_CHANGED")
-    elif not p["execution_enabled"]:
-        _stop_batch(conn, batch, now, "EXECUTION_PAUSED_BY_FLAG")
+    reason = "AMOUNT_CHANGED" if outcome == "AMOUNT_CHANGED" else _stop_reason(p)
+    if reason:
+        _stop_batch(conn, batch, now, reason)
     settlement.complete_batch(conn, batch, now)
 
 
@@ -100,12 +117,16 @@ def committed_payload(p):
     return p
 
 
+def _outside_slot(p, now):
+    return p["is_scheduled"] and not in_slot(now, p["settlement"], p["is_noon_retry"])
+
+
 def _check_time(conn, p, action, bill, now, dates):
     expired = now >= p["dispatch_lease_expires_at_sp"]
     # Batch rollover invalidates every member, even when this owner's lease also expired.
     if not expired or p["batch_id"]:
         authorization.check_terms(conn, p, action, bill, now, dates)
-    if expired:
+    if expired or _outside_slot(p, now):
         raise DecisionError("DISPATCH_FENCED_UNSENT")
 
 
@@ -115,10 +136,9 @@ def check(conn, p, action):
     changed = None
     try:
         batch = p["batch"]
-        if batch and batch["authorization_invalidated_at_sp"]:
-            raise DecisionError("AMOUNT_CHANGED")
-        if not p["execution_enabled"]:
-            raise DecisionError("EXECUTION_PAUSED_BY_FLAG")
+        reason = _stop_reason(p)
+        if reason:
+            raise DecisionError(reason)
         if batch and (
             batch["status"] != "PROCESSING"
             or not batches.valid_binding(conn, batch, before_send=True)
@@ -126,7 +146,14 @@ def check(conn, p, action):
             raise DecisionError("AMOUNT_CHANGED")
         if (
             not p["authorized_at_sp"]
-            or p["scheduled"]
+            or p["scheduled"] != p["is_scheduled"]
+            or p["requested"] != p["requested_date"]
+            or p["settlement"] != p["effective_settlement_date"]
+            or not p["review_quote_id"]
+            or (
+                p["rule"] == "one_approver"
+                and p["approved_by_user_id"] != p["approver"]
+            )
             or p["quote_error"]
             or p["reviewed_code"] != p["canonical_payment_code"]
             or p["payload_hash"] != reservation.fingerprint(p)
@@ -215,19 +242,16 @@ def _record(conn, p, key, response, now):
     ).fetchone()
     if not decision:
         dates = {"effective": p["settlement"]}
-        if p["batch"] and p["batch"]["authorization_invalidated_at_sp"]:
-            reason = "AMOUNT_CHANGED"
-        elif not p["execution_enabled"]:
-            reason = "EXECUTION_PAUSED_BY_FLAG"
-        elif now >= p["dispatch_lease_expires_at_sp"]:
+        reason = _stop_reason(p)
+        if not reason:
+            if now < p["dispatch_lease_expires_at_sp"] and not _outside_slot(p, now):
+                return result(p)
             reason = "DISPATCH_FENCED_UNSENT"
             if p["batch"]:
                 try:
                     batches.check_calendar(conn, p["batch"], now, dates)
                 except DecisionError as exc:
                     reason = str(exc)
-        else:
-            return result(p)
         audit(conn, p, "dispatch", now, reason, **dates)
         return fence(conn, p, now, reason)
     if decision[0] != "ACCEPTED" or response.status_code == 404:

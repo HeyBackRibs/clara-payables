@@ -16,6 +16,7 @@ from payables.__main__ import main
 from payables.adapter import local_registry
 from payables.app import create_app
 from payables.db import connect
+from payables.scheduler import run_due
 from payables.seed import DEMO_USERS, seed
 
 NOW = datetime(2026, 12, 24, 12, tzinfo=ZoneInfo("America/Sao_Paulo"))
@@ -111,7 +112,7 @@ def auto(client: FlaskClient) -> FlaskClient:
     return client
 
 
-def _review(client: FlaskClient) -> dict:
+def _review(client: FlaskClient, **timing) -> dict:
     draft = _post(client, "/drafts")["draft_id"]
     _post(client, f"/drafts/{draft}/lookup", **FORM)
     _post(client, f"/drafts/{draft}/save", **FORM)
@@ -120,7 +121,7 @@ def _review(client: FlaskClient) -> dict:
         "/mock-registry/boletos/quote",
         draft_id=draft,
         canonical_payment_code=CODE,
-        timing="now",
+        **(timing or {"timing": "now"}),
     )
 
 
@@ -172,6 +173,7 @@ def _evidence(
     unknown_count=2,
     reversed_payment=False,
     number=1,
+    sent_at=NOW,
 ) -> None:
     attempt, key, settled, decision, sent = db.execute(
         """
@@ -181,7 +183,7 @@ def _evidence(
     """,
         (pid,),
     ).fetchone()
-    assert (decision, sent) == ("ACCEPTED", NOW)
+    assert (decision, sent) == ("ACCEPTED", sent_at)
     assert (settled is None) == bool(failure)
     expected = [
         ("HOLD", 10210, 9790),
@@ -310,6 +312,113 @@ def _evidence(
                     payload["cost_event_id"]
                     and payload["clearing_cogs_centavos"] is None
                 )
+
+
+MORNING = NOW.replace(hour=8)
+
+
+def _schedule(client, db, *, approval=False):
+    db.execute("""
+        UPDATE global_flags SET ap_scheduled_payments_enabled=true;
+        UPDATE companies SET ap_scheduled_payments_enabled=true;
+    """)
+    db.commit()
+    client.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(day=23)
+    review = _review(client, timing="schedule", settlement_date="2026-12-24")
+    pid = review["payment_id"]
+    path = f"/payments/{pid}/confirm"
+    result = _post(client, path, **_challenge(client, review))
+    if approval:
+        assert result["status"] == "PENDING_APPROVAL"
+        _sign_in(client, "approver")
+        result = _post(client, path, **_challenge(client, review, "approve"))
+        _sign_in(client, "operator")
+    assert result["status"] == "SCHEDULED"
+    return pid
+
+
+def test_scheduled_approval_transfers_once_at_noon(client, db, database_url):
+    pid = _schedule(client, db, approval=True)
+    _outcome(db, "PROVIDER_INTERNAL_ERROR")
+    run_due(database_url, clock=lambda: MORNING - timedelta(seconds=1))
+    assert db.execute("SELECT status, attempt_id FROM payments").fetchall() == [
+        ("SCHEDULED", None)
+    ]
+    assert not db.execute(
+        "SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchone()
+
+    run_due(database_url, clock=lambda: MORNING)
+    assert db.execute("SELECT status, rejection_code FROM payments").fetchall() == [
+        ("RETRY_SCHEDULED", "PROVIDER_INTERNAL_ERROR")
+    ]
+    _evidence(db, pid, failure="PROVIDER_INTERNAL_ERROR", sent_at=MORNING)
+    db.execute("DELETE FROM mock_payment_outcomes")
+    db.commit()
+    run_due(database_url, clock=lambda: NOW - timedelta(seconds=1))
+    assert db.execute("SELECT status FROM payments").fetchall() == [
+        ("RETRY_SCHEDULED",)
+    ]
+    for _ in range(2):
+        run_due(database_url, clock=lambda: NOW)
+
+    [(replacement,)] = db.execute(
+        """
+        SELECT r.payment_id FROM payments r JOIN payments p
+          ON r.supersedes_payment_id=p.payment_id AND r.company_id=p.company_id
+        WHERE p.payment_id=%s AND p.status='FAILED' AND r.status='PAID'
+          AND r.is_noon_retry AND r.is_scheduled AND r.batch_id IS NULL
+          AND r.attempt_id<>p.attempt_id AND r.idempotency_key<>p.idempotency_key
+          AND r.review_quote_id<>p.review_quote_id AND r.draft_id=p.draft_id
+          AND r.authorized_terms_hash=p.authorized_terms_hash
+          AND r.authorized_at_sp=p.authorized_at_sp AND r.approved_by_user_id='demo-002'
+        """,
+        (pid,),
+    ).fetchall()
+    _evidence(db, pid, failure="PROVIDER_INTERNAL_ERROR", sent_at=MORNING)
+    _evidence(db, replacement, number=2)
+    assert db.execute("""
+        SELECT event_name, payload->>'payment_id' FROM outbox_events
+        WHERE event_name IN ('ap_payment_approved','ap_payment_submitted') ORDER BY event_name
+    """).fetchall() == [("ap_payment_approved", pid), ("ap_payment_submitted", pid)]
+    client.application.config["QUOTE_CLOCK"] = lambda: NOW
+    details = client.get(f"/payments/{replacement}/approval").json
+    assert details["expense_details"] == FORM["expense_details"]
+
+
+def test_cancel_scheduled_retry_before_noon(auto, db, database_url):
+    pid = _schedule(auto, db)
+    _outcome(db, "PROVIDER_INTERNAL_ERROR")
+    run_due(database_url, clock=lambda: MORNING)
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW - timedelta(seconds=1)
+    assert _post(auto, f"/payments/{pid}/cancel")["status"] == "CANCELED"
+    run_due(database_url, clock=lambda: NOW)
+    assert db.execute("SELECT payment_id, status FROM payments").fetchall() == [
+        (pid, "CANCELED")
+    ]
+    _evidence(db, pid, failure="PROVIDER_INTERNAL_ERROR", sent_at=MORNING)
+
+
+def test_scheduled_timeout_reconciles_original_while_disabled(auto, db, database_url):
+    pid = _schedule(auto, db)
+    _outcome(db, "REGISTRY_TIMEOUT")
+    run_due(database_url, clock=lambda: MORNING)
+    db.execute("""
+        UPDATE global_flags SET ap_payment_execution_enabled=false;
+        UPDATE companies SET ap_scheduled_payments_enabled=false;
+    """)
+    db.commit()
+    run_due(database_url, clock=lambda: NOW)
+    assert db.execute(
+        "SELECT payment_id, status, dispatch_state FROM payments"
+    ).fetchall() == [(pid, "PROCESSING", "DISPATCH_SENT_UNKNOWN")]
+    assert db.execute(
+        "SELECT entry_type FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchall() == [("HOLD",)]
+    _update(db, pid, "PAID")
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW
+    assert _post(auto, f"/payments/{pid}/reconcile")["status"] == "PAID"
+    _evidence(db, pid, uncertain="REGISTRY_TIMEOUT", unknown_count=1, sent_at=MORNING)
 
 
 @pytest.mark.preflight
