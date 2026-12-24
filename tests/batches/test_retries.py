@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from uuid import uuid4
 
 import pytest
 
@@ -219,6 +220,73 @@ def test_retry_leaves_unknown_sibling_held_and_only_latest_failure_retryable(
         JOIN ledger_entries l USING (company_id, payment_id) WHERE p.bill_id='bill-1'
     """).fetchall() == [("PROCESSING", "HOLD", 10210)]
     assert sends == [10210, 9790, 9790]
+
+
+def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
+    run, db, other_operator, sends
+):
+    run.policy("none")
+    source = run.review()
+    for bill in ("bill-1", "bill-2"):
+        run.fault(bill, "INVALID_PAYEE_DATA")
+    assert run.confirm(source, run.code(source)).json["status"] == "FAILED"
+    path = f"/batches/{source}/retry"
+    first = run.post(path).json["batch_id"]
+    narrowed = run.review(["bill-2"], prior=first)
+    assert run.post(path).json["batch_id"] == narrowed
+    assert db.execute(
+        """SELECT retry_of_batch_id,item_count,total_centavos FROM payment_batches
+        WHERE batch_id=%s""",
+        (narrowed,),
+    ).fetchone() == (source, 1, 9790)
+    code = run.code(narrowed)
+    owner, run.client = run.client, other_operator
+    later = run.review(["bill-2"])
+    assert run.confirm(later, run.code(later)).json["status"] == "FAILED"
+    _denied(run.confirm(narrowed, code, owner), "BILL_UNAVAILABLE")
+    assert sends == [10210, 9790, 9790]
+    assert not db.execute(
+        "SELECT FROM payments WHERE batch_id=%s", (narrowed,)
+    ).fetchall()
+
+
+def test_failed_quote_keeps_evidence_and_an_unrelated_bill_needs_an_explicit_new_run(
+    run, db, sends
+):
+    run.policy("none")
+    source = run.review(["bill-2"])
+    run.fault("bill-2", "INVALID_PAYEE_DATA")
+    run.confirm(source, run.code(source))
+    db.execute(
+        "INSERT INTO mock_quote_failures VALUES ('clara-demo','bill-2','REGISTRY_TIMEOUT')"
+    )
+    db.commit()
+    failed = run.post(f"/batches/{source}/retry").json["batch_id"]
+    _denied(run.post(f"/batches/{failed}/code", action="submit"), "REVIEW_REQUIRED")
+    assert db.execute(
+        """SELECT b.status,b.total_centavos,q.rejection_code,a.accepted FROM payment_batches b
+        JOIN registry_quotes q USING (company_id,batch_id)
+        JOIN boundary_audit_logs a ON a.audit_id=q.quote_id::text WHERE b.batch_id=%s""",
+        (failed,),
+    ).fetchall() == [("DRAFT", None, "REGISTRY_TIMEOUT", False)]
+    fields = {
+        "bill_id": "bill-1",
+        "prior_batch_id": failed,
+        "week_start": "2026-12-21",
+        "requested_date": "2026-12-24",
+    }
+    denied = run.post("/weekly/review", **fields, request_id=str(uuid4()))
+    assert denied.status_code == 409 and "BILL_UNAVAILABLE" in denied.text
+    assert (
+        run.post(
+            "/weekly/review", **fields, request_id=str(uuid4()), new_run="yes"
+        ).status_code
+        == 303
+    )
+    assert db.execute(
+        "SELECT retry_of_batch_id,total_centavos FROM payment_batches WHERE status='DRAFT'"
+    ).fetchall() == [(None, 10210)]
+    assert sends == [9790]
 
 
 def test_retry_rejects_foreign_actor_overrides_and_unrelated_open_review(

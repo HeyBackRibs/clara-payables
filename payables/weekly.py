@@ -95,6 +95,7 @@ def _selection(form):
             "request_id",
             "prior_batch_id",
             "bill_id",
+            "new_run",
         }
         or any(
             (k != "bill_id" and len(values) != 1) or any("\x00" in v for v in values)
@@ -122,9 +123,12 @@ def _save(conn, company, user, start, requested, audit):
     form = request.form
     key, ids = _selection(form)
     prior = form.get("prior_batch_id", "")
-    payload = _digest(
-        [company, user, start.isoformat(), requested.isoformat(), prior, ids]
-    )
+    if form.get("new_run") not in (None, "yes"):
+        raise DecisionError("INVALID_FORM", 400)
+    binding = [company, user, start.isoformat(), requested.isoformat(), prior, ids]
+    if "new_run" in form:
+        binding.append("new_run")
+    payload = _digest(binding)
     # lock_flags already serialized this company's writers. Lock the whole selection
     # before the current draft and any individual payments for those bills.
     conn.execute(
@@ -133,7 +137,7 @@ def _save(conn, company, user, start, requested, audit):
         (company, ids),
     )
     rows = conn.execute(
-        """SELECT batch_id, request_id, payload_hash, status FROM payment_batches
+        """SELECT batch_id, request_id, payload_hash, status, retry_of_batch_id FROM payment_batches
         WHERE company_id=%s AND requester_user_id=%s AND request_id IS NOT NULL
           AND (request_id=%s OR (week_start=%s AND status='DRAFT'))
         ORDER BY batch_id FOR UPDATE""",
@@ -141,7 +145,9 @@ def _save(conn, company, user, start, requested, audit):
     ).fetchall()
     current = ""
     replay = False
-    for batch_id, request_id, saved, status in rows:
+    source = None
+    for batch_id, request_id, saved, status, retry_of in rows:
+        source = retry_of
         if request_id == key:
             if status != "DRAFT":
                 raise DecisionError("STALE_REVIEW")
@@ -160,6 +166,13 @@ def _save(conn, company, user, start, requested, audit):
     )
     choices = {row["bill_id"]: row for row in week_bills(conn, company, user, start)}
     audit["at"] = now = decision_time()
+    if "new_run" in form:
+        source = None
+    scope = None
+    if source:
+        scope = sorted(_retry_bills(conn, company, source, choices.values()))
+        if not set(ids).issubset(scope):
+            raise DecisionError("STALE_REVIEW" if replay else "BILL_UNAVAILABLE")
     if replay:
         # Reuse the immutable quotes, but never acknowledge a stale result as current.
         snapshot = _saved(conn, company, user, start, now, choices)
@@ -195,6 +208,8 @@ def _save(conn, company, user, start, requested, audit):
         key,
         payload,
         current,
+        retry_of=source,
+        scope=scope,
     )
 
 
@@ -211,6 +226,7 @@ def _create(
     payload,
     current=None,
     retry_of=None,
+    scope=None,
 ):
     now = audit["at"]
     if requested < now.date():
@@ -230,8 +246,8 @@ def _create(
     conn.execute(
         """INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key,
          request_id, payload_hash, week_start, requested_date, effective_settlement_date,
-         requester_user_id, status, item_count, total_centavos, retry_of_batch_id)
-         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL,%s)""",
+         requester_user_id, status, item_count, total_centavos, retry_of_batch_id, retry_scope)
+         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL,%s,%s)""",
         (
             company,
             batch,
@@ -244,6 +260,7 @@ def _create(
             user,
             len(ids),
             retry_of,
+            scope,
         ),
     )
     _event(
@@ -304,6 +321,12 @@ def retry_candidates(conn, batch):
         batch["requester_user_id"],
         batch["week_start"],
     )
+    return _retry_bills(
+        conn, company, batch["batch_id"], week_bills(conn, company, user, start)
+    )
+
+
+def _retry_bills(conn, company, source, bills):
     failed = {
         row[0]
         for row in conn.execute(
@@ -312,7 +335,7 @@ def retry_candidates(conn, batch):
              AND p.rejection_code NOT IN ('ALREADY_PAID_ELSEWHERE','EXPIRED_OR_CANCELED_BOLETO')
              AND NOT EXISTS (SELECT FROM payments s WHERE s.company_id=p.company_id
                               AND s.supersedes_payment_id=p.payment_id)""",
-            (company, batch["batch_id"]),
+            (company, source),
         )
     }
     if not failed:
@@ -321,7 +344,7 @@ def retry_candidates(conn, batch):
     # external settlement, canonical duplicates and all outstanding claims.
     return {
         row["bill_id"]: row
-        for row in week_bills(conn, company, user, start)
+        for row in bills
         if row["bill_id"] in failed and not row["error"] and not row["draft_id"]
     }
 
@@ -337,35 +360,56 @@ def retry(conn, batch, audit):
     if not choices:
         raise DecisionError("NO_RETRYABLE_ITEMS")
     current = conn.execute(
-        """SELECT batch_id, retry_of_batch_id FROM payment_batches
+        """SELECT batch_id, retry_of_batch_id, retry_scope FROM payment_batches
            WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
              AND request_id IS NOT NULL AND status='DRAFT'""",
         (company, user, start),
     ).fetchone()
+    audit["at"] = now = decision_time()
+    audit["requested"] = now.date()
+    scope = ids = sorted(choices)
+    result = {"status": "DRAFT", "week_start": start.isoformat()}
     if current:
-        if current[1] != source:
+        bid, retry_of, offered = current
+        if retry_of != source:
             raise DecisionError("REVIEW_IN_PROGRESS")
-        bid = current[0]
-    else:
-        audit["at"] = now = decision_time()
-        audit["requested"] = now.date()
-        ids = sorted(choices)
-        payload = _digest([company, user, source, now.date().isoformat(), ids])
-        _create(
-            conn,
-            company,
-            user,
-            start,
-            now.date(),
-            audit,
-            choices,
-            ids,
-            uuid4(),
-            payload,
-            retry_of=source,
-        )
-        bid = audit["batch_id"]
-    return {"batch_id": bid, "status": "DRAFT", "week_start": start.isoformat()}
+        saved = _saved(conn, company, user, start, now, choices)
+        # Preserve explicit removals; only newly eligible failures join the selection.
+        selected = set(saved["quotes"])
+        if offered:
+            ids = (
+                sorted((selected & choices.keys()) | (choices.keys() - set(offered)))
+                or scope
+            )
+        if (
+            offered == scope
+            and not saved["stale"]
+            and saved["requested_date"] == now.date()
+            and saved["total_centavos"] is not None
+        ):
+            audit.update(
+                batch_id=bid,
+                effective=saved["effective_settlement_date"],
+                version=saved["version"],
+            )
+            return {**result, "batch_id": bid}
+    payload = _digest([company, user, source, now.date().isoformat(), ids])
+    _create(
+        conn,
+        company,
+        user,
+        start,
+        now.date(),
+        audit,
+        choices,
+        ids,
+        uuid4(),
+        payload,
+        current=current[0] if current else None,
+        retry_of=source,
+        scope=scope,
+    )
+    return {**result, "batch_id": audit["batch_id"]}
 
 
 def review(conn, company, user):
@@ -406,7 +450,8 @@ def _saved(conn, company, user, start, now, choices):
     with conn.cursor(row_factory=dict_row) as cur:
         batch = cur.execute(
             """SELECT batch_id, requested_date, effective_settlement_date,
-                   item_count, total_centavos, reviewed_terms_hash, authorization_invalidated_at_sp
+                   item_count, total_centavos, reviewed_terms_hash, authorization_invalidated_at_sp,
+                   retry_of_batch_id
             FROM payment_batches
             WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
               AND request_id IS NOT NULL AND status='DRAFT'""",

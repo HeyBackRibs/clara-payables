@@ -97,8 +97,11 @@ and unresolved attempts stay out. A new price is required for each item.
 
 Review the selection, then submit and confirm again under the current policy.
 The original debits and results remain unchanged. Each new attempt has a
-fresh key and links to the failed payment. Reopening the same retry returns
-its saved draft. A different open review for the week is never overwritten.
+fresh key and links to the failed payment. Reopening an unchanged retry returns
+its saved draft. A changed day or newly confirmed failure refreshes prices.
+Narrowing the selection keeps its source batch. To include other bills, select
+**Start a separate run** before Review. A different open review for the week
+is never overwritten by Retry Failed Items.
 
 ### Recover after an interruption
 

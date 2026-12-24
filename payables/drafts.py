@@ -78,7 +78,7 @@ _PAYMENT_BLOCK = sql.SQL("""
               JOIN public.ledger_entries l USING (company_id, payment_id)
               WHERE r.company_id = p.company_id AND r.attempt_id = p.attempt_id
                 AND r.payment_id = p.payment_id AND r.status = 'DEFINITIVE_FAILED'
-                AND l.entry_type = 'RELEASE'
+                AND l.entry_type = 'RELEASE' AND l.amount_centavos = p.amount_centavos
           )
       ) THEN 'UNRESOLVED'
       WHEN p.payment_id IS DISTINCT FROM %s AND (
