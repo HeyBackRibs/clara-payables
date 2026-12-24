@@ -1,0 +1,146 @@
+"""Read-only adoption measures: principal by due date, activity by settlement."""
+
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from .boletos import canonical
+from .calendar import SP
+
+_UNKNOWN = "INSUFFICIENT_DATA"
+
+
+def _percent(part: int, total: int) -> str:
+    return f"{Decimal(part * 100) / total:.2f}" if total else _UNKNOWN
+
+
+def _unique(companies: set[str], rows: list[dict], field: str) -> dict:
+    result = {}
+    for row in rows:
+        if row["company_id"] in companies:
+            key = row["company_id"], row[field]
+            if result.setdefault(key, row) != row:
+                raise ValueError("Conflicting historical identity")
+    return result
+
+
+def _eligible(bill: dict, flags: dict) -> bool | None:
+    if bill["type"] == "pix":
+        return flags.get((bill["company_id"], bill["due_date"].isoformat()))
+    try:
+        canonical(bill["payment_code"], bill["type"])
+    except ValueError:
+        return False
+    return True
+
+
+def _share(due: int | None, paid: int | None) -> dict:
+    return {
+        "paid_centavos": paid if paid is not None else _UNKNOWN,
+        "due_centavos": due if due is not None else _UNKNOWN,
+        "share_pct": _percent(paid, due) if paid is not None and due else _UNKNOWN,
+    }
+
+
+def adoption(
+    companies: set[str],
+    bills: list[dict],
+    payments: list[dict],
+    start: date,
+    end: date,
+    as_of: datetime,
+    entitlements: list[dict] | None,
+) -> dict:
+    flags = {}
+    for entry in entitlements or ():
+        if entry["company_id"] not in companies:
+            continue
+        key = entry["company_id"], entry["date"]
+        enabled = entry.get("enabled")
+        if (
+            not isinstance(enabled, bool)
+            or flags.setdefault(key, enabled) is not enabled
+        ):
+            flags[key] = None
+
+    principal = _unique(companies, bills, "bill_id")
+    active = [set() for _ in range(0, (end - start).days + 1, 7)]
+    uncertain = [set() for _ in active]
+    paid, unconfirmed = set(), set()
+    settled = {}
+    complete = True
+    for payment in _unique(companies, payments, "payment_id").values():
+        if payment["status"] != "PAID" or payment["paid_from"] == "other_bank":
+            continue
+        company = payment["company_id"]
+        key = company, payment["bill_id"]
+        if key not in principal:
+            raise ValueError("Missing historical bill")
+        stamp = payment["settled_at_sp"]
+        if stamp is not None and stamp > as_of:
+            continue
+        if stamp is None:
+            unconfirmed.add(key)
+            complete = False
+            for week in uncertain:
+                week.add(company)
+            continue
+        confirmed = payment["paid_from"] == "clara_conta"
+        if confirmed:
+            paid.add(key)
+        else:
+            unconfirmed.add(key)
+        day = stamp.astimezone(SP).date()
+        if start <= day <= end:
+            index = (day - start).days // 7
+            if not confirmed:
+                uncertain[index].add(company)
+                complete = False
+                continue
+            active[index].add(company)
+            item = payment["rail"], principal[key]["amount_centavos"]
+            if settled.setdefault(key, item) != item:
+                complete = False
+
+    due = collected = eligible_due = eligible_paid = 0
+    observed_known = eligible_known = entitlement_known = True
+    for key, bill in principal.items():
+        if not start <= bill["due_date"] <= end:
+            continue
+        amount = bill["amount_centavos"]
+        received = amount if key in paid else 0
+        known = key in paid or key not in unconfirmed
+        due += amount
+        collected += received
+        observed_known &= known
+        eligible = _eligible(bill, flags)
+        if eligible is None:
+            entitlement_known = False
+            eligible_known &= known and not received
+        elif eligible:
+            eligible_due += amount
+            eligible_paid += received
+            eligible_known &= known
+
+    weekly = []
+    for index, payers in enumerate(active):
+        known = uncertain[index] <= payers
+        count = len(payers)
+        weekly.append(
+            {
+                "start": (start + timedelta(weeks=index)).isoformat(),
+                "active": count if known else _UNKNOWN,
+                "active_pct": _percent(count, len(companies)) if known else _UNKNOWN,
+                "target_met": count >= 32
+                if known and len(companies) == 40
+                else _UNKNOWN,
+            }
+        )
+    return {
+        "observed": _share(due, collected if observed_known else None),
+        "eligible": _share(
+            eligible_due if entitlement_known else None,
+            eligible_paid if eligible_known else None,
+        ),
+        "weekly": weekly,
+        "settled": list(settled.values()) if complete else None,
+    }

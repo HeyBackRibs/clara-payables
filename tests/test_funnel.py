@@ -1,0 +1,160 @@
+from datetime import date, datetime, time, timedelta
+from uuid import uuid4
+
+import pytest
+
+from payables.calendar import SP
+from payables.funnel import funnel
+
+FRIDAY = date(2026, 1, 9)
+MONDAY = FRIDAY + timedelta(days=3)
+HOURS = True, time(9), time(17)
+CALENDAR = {
+    FRIDAY: HOURS,
+    FRIDAY + timedelta(days=1): (False, None, None),
+    FRIDAY + timedelta(days=2): (False, None, None),
+    MONDAY: HOURS,
+}
+UNKNOWN = "INSUFFICIENT_DATA"
+
+
+def event(name, at, batch=None, **payload):
+    return {
+        "company_id": "co",
+        "event_id": str(uuid4()),
+        "event_name": f"ap_{name}",
+        "occurred_at_sp": at,
+        "batch_id": batch,
+        "payload": payload,
+    }
+
+
+def submit(payment, batch=None, rule="one_approver", at="2026-01-09T15:00-03:00"):
+    return event(
+        "payment_submitted",
+        at,
+        batch,
+        payment_id=payment,
+        draft_id=f"d-{payment}",
+        bill_id=f"b-{payment}",
+        approval_rule=rule,
+    )
+
+
+def report(events, calendar=CALENDAR, sources=None, cancellations=()):
+    return funnel(
+        {"co"},
+        events,
+        calendar,
+        sources or {},
+        FRIDAY - timedelta(days=6),
+        FRIDAY + timedelta(days=83),
+        datetime(2026, 4, 3, tzinfo=SP),
+        cancellations,
+    )
+
+
+def test_two_starts_abandoned_and_typed_switched_to_upload():
+    at = "2026-01-09T14:00-03:00"
+    closed = event("payment_draft_started", at, draft_id="closed", source="unselected")
+    opened = event("payment_draft_started", at, draft_id="d-a", source="unselected")
+    events = [
+        closed,
+        opened,
+        opened,
+        event("registry_quote_fetched", at, draft_id="d-a", bill_id="typed"),
+        event("bill_uploaded", at, draft_id="d-a", cost_event_id="1"),
+        event("bill_uploaded", at, draft_id="d-a", cost_event_id="2"),
+        submit("a", at="2026-01-12T09:00-03:00"),
+        submit("weekly-without-modal"),
+    ]
+    weeks = report(events, sources={("co", "typed"): "typed", ("co", "b-a"): "upload"})
+    assert len(weeks) == 13
+    first = weeks[0]
+    assert (first["starts"], first["submitted"], first["uploaded"]) == (2, 1, 1)
+    assert first["conversion_pct"] == "50.00"
+    assert first["conversion_target_met"] is False
+    assert first["by_source"] == {
+        "unselected": {"starts": 1, "submitted": 0},
+        "upload": {"starts": 1, "submitted": 1},
+        "typed": {"starts": 0, "submitted": 0},
+        "dda": {"starts": 0, "submitted": 0},
+    }
+    assert weeks[1]["conversion_pct"] == UNKNOWN
+    assert weeks[1]["pending"] == 1
+    missing = report(events)[0]
+    assert missing["by_source"] == UNKNOWN
+    assert missing["conversion_pct"] == "50.00"
+
+
+def test_three_hour_batch_counts_once_across_weekend_and_week_boundary():
+    at = "2026-01-12T13:00Z"
+    approved = event(
+        "batch_approved", at, "run", batch_id="run", approval_rule="one_approver"
+    )
+    events = [approved, approved]
+    for member in "abc":
+        events.append(submit(member, "run"))
+        events.append(event("payment_approved", at, "run", payment_id=member))
+    first = report(events)[0]
+    assert first["median_hours"] == "3.00"
+    assert first["approval_target_met"] is True
+    assert first["pending"] == 0
+    # A second, one-hour request exposes any repeated batch observations.
+    events += [
+        submit("solo"),
+        event("payment_approved", "2026-01-09T16:00-03:00", payment_id="solo"),
+    ]
+    assert report(events)[0]["median_hours"] == "2.00"
+
+
+@pytest.mark.parametrize(
+    "missing", [None, (True, None, time(17)), (True, time(9), None)]
+)
+def test_incomplete_calendar_blocks_median_even_with_another_valid_approval(missing):
+    calendar = CALENDAR.copy()
+    if missing is None:
+        del calendar[FRIDAY + timedelta(days=1)]
+    else:
+        calendar[MONDAY] = missing
+    events = [
+        submit("a"),
+        event("payment_approved", "2026-01-12T10:00-03:00", payment_id="a"),
+        submit("b"),
+        event("payment_approved", "2026-01-09T16:00-03:00", payment_id="b"),
+    ]
+    first = report(events, calendar)[0]
+    assert first["median_hours"] == first["approval_target_met"] == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("at", "hours", "met"),
+    [
+        ("2026-01-12T15:00-03:00", "8.00", True),
+        ("2026-01-12T15:00:01-03:00", "8.00", False),
+        (None, UNKNOWN, UNKNOWN),
+    ],
+)
+def test_target_uses_unrounded_duration_and_requires_approval_time(at, hours, met):
+    first = report([submit("a"), event("payment_approved", at, payment_id="a")])[0]
+    assert first["median_hours"] == hours
+    assert first["approval_target_met"] == met
+
+
+def test_pending_rejected_and_canceled_are_distinct_from_automatic_and_approved():
+    at = "2026-01-09T16:00-03:00"
+    events = [
+        submit("a", "run"),
+        submit("b", "run"),
+        event("payment_rejected", at, "run", payment_id="a"),
+        event("payment_rejected", at, "run", payment_id="b"),
+        submit("c"),
+        submit("d"),
+        event("approval_policy_updated", at, reassigned_payment_id="d"),
+        submit("auto", rule="none"),
+    ]
+    cancellations = [{"company_id": "co", "payment_id": "c", "canceled_at_sp": at}]
+    first = report(events, cancellations=cancellations)[0]
+    assert (first["pending"], first["rejected"], first["canceled"]) == (1, 1, 1)
+    assert first["median_hours"] == first["approval_target_met"] == UNKNOWN
+    assert report(events, cancellations=None)[0]["pending"] == UNKNOWN

@@ -1,0 +1,183 @@
+from datetime import date, timedelta
+
+import pytest
+
+from payables.economics import economics
+
+_START = date(2026, 1, 1)
+_END = date(2026, 3, 31)
+_UNKNOWN = "INSUFFICIENT_DATA"
+_COGS = "variable_rail_and_registry_cogs_brl"
+_SETTLED = [("boleto", 100_000), ("pix", 200_000), ("boleto", 300_000)]
+
+
+def _report(evidence, settled=_SETTLED):
+    return economics({"a", "b"}, settled, _START, _END, evidence)
+
+
+@pytest.fixture
+def evidence():
+    def entry(key, kind, amount, day, company="a"):
+        return {
+            "company_id": company,
+            "entry_id": key,
+            "payment_id": None if kind == "FUNDING" else "p",
+            "entry_type": kind,
+            "amount_centavos": amount,
+            "created_at_sp": f"{_START + timedelta(days=day)}T12:00:00-03:00",
+        }
+
+    snapshots = []
+    for i in range(90):
+        for company in ("a", "b"):
+            held = 1000 if company == "a" and i == 0 else 0
+            posted = 99_000 if company == "a" and i == 1 else 100_000
+            snapshots.append(
+                {
+                    "company_id": company,
+                    "at_sp": f"{_START + timedelta(days=i)}T23:59:00-03:00",
+                    "posted_centavos": posted,
+                    "active_holds_centavos": held,
+                    "available_centavos": posted - held,
+                    "prefund_centavos": 50_000
+                    if company == "b"
+                    else (30_000 if i < 45 else 70_000),
+                }
+            )
+    charge = {
+        "company_id": "a",
+        "cost_event_id": "one",
+        "incurred_at_sp": "2026-01-01T03:00:00Z",
+        "component": "timeout",
+        "source_ref": "attempt",
+        "amount_centavos": 125,
+    }
+    return {
+        "snapshots": snapshots + [snapshots[0].copy()],
+        "ledger": [
+            entry("r", "REVERSAL", 1000, 2),
+            entry("d", "DEBIT", 1000, 1),
+            entry("h", "HOLD", 1000, 0),
+            entry("fa", "FUNDING", 100_000, -1),
+            entry("fb", "FUNDING", 100_000, -1, "b"),
+        ],
+        "costs": [
+            charge,
+            charge.copy(),
+            dict(
+                charge,
+                cost_event_id="two",
+                incurred_at_sp="2026-04-01T02:59:59Z",
+                amount_centavos=175,
+            ),
+            dict(charge, cost_event_id="before", incurred_at_sp="2026-01-01T02:59:59Z"),
+            dict(charge, cost_event_id="after", incurred_at_sp="2026-04-01T03:00:00Z"),
+            dict(charge, cost_event_id="other", company_id="other"),
+        ],
+        "attribution_bps": 6000,
+        "annual_spread_bps": 1200,
+        "recurring_centavos": 450,
+        "build_centavos": 1200,
+    }
+
+
+def test_reconcile_all_daily_closes_and_count_incurred_charges_once(evidence):
+    result = _report(evidence)
+    assert result["settled_tpv_brl"] == "6000.00"
+    assert result["average_ticket_brl"] == "2000.00"
+    assert result["rail_mix"] == {
+        "boleto": {"count": 2, "pct": "66.67"},
+        "pix": {"count": 1, "pct": "33.33"},
+    }
+    assert result["reconciled_company_days"] == 180
+    assert result["avg_float_balance_brl"] == "1000.00"
+    assert result["implied_float_days"] == "15.00"
+    assert result["float_yield_revenue_brl"] == "18.00"
+    assert result[_COGS] == "3.00"
+    assert result["unit_cogs_brl"] == "1.00"
+    assert result["gross_profit_brl"] == "15.00"
+    assert result["operating_contribution_brl"] == "10.50"
+    assert result["net_contribution_brl"] == "-1.50"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"amount_centavos": 126},
+        {"amount_centavos": None},
+        {"amount_centavos": False},
+        {"component": "retry"},
+        {"source_ref": ""},
+        {"incurred_at_sp": "2025-12-31T18:00:00Z"},
+    ],
+)
+def test_ambiguous_charge_blocks_cost_dependent_results_only(evidence, change):
+    evidence["costs"][1].update(change)
+    result = _report(evidence)
+    assert (
+        result[_COGS]
+        == result["unit_cogs_brl"]
+        == result["gross_profit_brl"]
+        == _UNKNOWN
+    )
+    assert result["float_yield_revenue_brl"] == "18.00"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"posted_centavos": 99_001, "available_centavos": 99_001},
+        {"active_holds_centavos": 1, "available_centavos": 98_999},
+        {"available_centavos": 98_999},
+        {"prefund_centavos": 99_001},
+        {"prefund_centavos": -1},
+        {"active_holds_centavos": False},
+        {"at_sp": "2026-01-02T23:59:00"},
+    ],
+)
+def test_unreconciled_day_invalidates_float_not_expenses(evidence, change):
+    evidence["snapshots"][2].update(change)
+    result = _report(evidence)
+    assert result["avg_float_balance_brl"] == result["net_contribution_brl"] == _UNKNOWN
+    assert result[_COGS] == "3.00"
+
+
+def test_repeated_day_cannot_stand_in_for_a_missing_close(evidence):
+    evidence["snapshots"].pop(1)
+    result = _report(evidence)
+    assert result["reconciled_company_days"] == 179
+    assert result["avg_float_balance_brl"] == _UNKNOWN
+
+
+def test_conflicting_close_or_ledger_copy_is_not_additional_evidence(evidence):
+    evidence["snapshots"][-1]["prefund_centavos"] = 0
+    assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
+    evidence["snapshots"].pop()
+    evidence["ledger"].append(evidence["ledger"][0].copy())
+    assert _report(evidence)["avg_float_balance_brl"] == "1000.00"
+    evidence["ledger"][-1]["amount_centavos"] = True
+    assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
+
+
+def test_verified_zero_is_not_missing(evidence):
+    evidence["attribution_bps"] = 0
+    evidence["costs"] = [dict(evidence["costs"][0], amount_centavos=0)]
+    result = _report(evidence)
+    assert result["gross_profit_brl"] == "0.00"
+    assert result["operating_contribution_brl"] == "-4.50"
+
+
+def test_missing_or_invalid_inputs_are_not_zero(evidence):
+    assert _report({}, None)["settled_tpv_brl"] == _UNKNOWN
+    assert _report({})[_COGS] == _UNKNOWN
+    result = _report(evidence, [])
+    assert result["unit_cogs_brl"] == result["implied_float_days"] == _UNKNOWN
+    assert result[_COGS] == "3.00"
+    result = _report(dict(evidence, build_centavos=True), [("boleto", -1)])
+    assert result["settled_tpv_brl"] == result["net_contribution_brl"] == _UNKNOWN
+    assert result["operating_contribution_brl"] == "10.50"
+    for key, value in (("attribution_bps", 10_001), ("annual_spread_bps", None)):
+        assert (
+            _report(dict(evidence, **{key: value}))["float_yield_revenue_brl"]
+            == _UNKNOWN
+        )
