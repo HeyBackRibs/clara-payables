@@ -1,11 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import cli from '../../scripts/headgate-cli-review.js';
 
+const risks = ['R0', 'R1', 'R2', 'R3'];
 const levels = ['trivial', 'fast-standard', 'standard', 'complex'];
 
-export function receipt({ risk, complexity, policy }) {
-  const { targets } = cli.resolveExecutionPlan({ complexity });
-  return { risk, complexity, policy, reviewers: targets.map(({ provider, model, effort }) => ({ provider, model, effort })) };
+function meetsFloor(order, actual, required) {
+  const floor = order.indexOf(required);
+  return floor !== -1 && order.indexOf(actual) >= floor;
+}
+
+export function receipt({ risk, complexity, route, policy }) {
+  if (!levels.includes(route)) throw Error('Missing or invalid review route');
+  const { targets } = cli.resolveExecutionPlan({ complexity, route });
+  return { risk, complexity, route, policy, reviewers: targets.map(({ provider, model, effort }) => ({ provider, model, effort })) };
 }
 
 // The pinned runtime preserves this structured block when converting findings into inline comments.
@@ -29,8 +36,9 @@ function evidence(row, context) {
   if (data?.head_sha !== context.head || data.pr !== context.number || data.reconciliation_failed !== false ||
       !Array.isArray(data.entries)) return null;
   const proof = data.clara_review;
-  if (!proof || !/^R[0-3]$/.test(proof.risk) || proof.risk < context.risk ||
-      levels.indexOf(proof.complexity) < levels.indexOf(context.complexity) ||
+  if (!proof || !meetsFloor(risks, proof.risk, context.risk) ||
+      !meetsFloor(levels, proof.complexity, context.complexity) ||
+      !meetsFloor(levels, proof.route, context.route) ||
       !isDeepStrictEqual(proof, receipt({ ...proof, policy: context.policy }))) return null;
   return data;
 }
@@ -117,7 +125,7 @@ export function gateEvidence(reviews, context) {
   const data = evidence(latest, context);
   if (!data) return { pending: 'Review does not cover the current policy or reviewer set. Run HeadGate in audit mode.' };
   if (latest.state !== 'COMMENTED' || context.risk !== 'R3') return { rows };
-  // A COMMENTED verdict alone does not prove that both reviewers' findings are advisory.
+  // A COMMENTED verdict alone does not prove that all findings are advisory.
   const current = findings(latest, context);
   if (!current || current.some(f => !['medium', 'low', 'info'].includes(f?.severity))) {
     return { pending: 'R3 requires a valid HeadGate ledger without blocking findings.' };

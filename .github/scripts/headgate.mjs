@@ -48,7 +48,7 @@ function status(state, description, evaluated) {
   if (!eligible(current)) throw Error('PR closed or changed during review');
   let url = `https://github.com/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   if (evaluated) {
-    const latest = snapshot(current, openPulls(), reviewRows(number), requirements);
+    const latest = snapshot(current, openPulls(), reviewRows(number), { policy: reviewPolicy() });
     if (latest.stamp !== evaluated.stamp) {
       state = 'pending';
       description = 'Review inputs changed during evaluation. Awaiting replay.';
@@ -107,9 +107,9 @@ async function review(changes, risk) {
   const registry = load('headgate_finding_registry.json');
   env.HEADGATE_FINDING_REGISTRY = join(ctx, 'headgate_finding_registry.json');
   const unresolved = registry.status !== 'ok' || registry.entries.some(e => e.active);
-  const { complexity } = classify(changes, { labels: overrides(source), audit: mode === 'audit', unresolved });
+  const { complexity, route } = classify(changes, { labels: overrides(source), audit: mode === 'audit', unresolved });
   env.HEADGATE_COMPLEXITY = complexity;
-  env.HEADGATE_CLI_TIMEOUT_MS = complexity === 'complex' ? '1200000' : '600000';
+  env.HEADGATE_CLI_TIMEOUT_MS = route === 'complex' ? '1200000' : '600000';
   env.HEADGATE_FAST_LATENCY_SLO_MS = String(Number(prepared.latency_budget_seconds) * 1000);
   const preflight = ctl('submit-preflight', { GH_TOKEN: app, PREFLIGHT_FILE: join(ctx, 'headgate_preflight.json') });
   if (preflight.has_blocking === 'true') return;
@@ -121,14 +121,15 @@ async function review(changes, risk) {
     return 'handoff';
   }
   if (plan.proceed !== 'true') throw Error('Missing HeadGate review plan');
-  status('pending', `HeadGate ${risk} ${complexity} review in progress`);
-  exec('bash', ['scripts/mac-runner/setup-ai-clis.sh', '--check', complexity], { stdio: 'inherit' });
-  const result = await cli.run({ env, submitReview(_repo, _pr, payload) {
+  status('pending', `HeadGate ${risk} complexity=${complexity} route=${route} review in progress`);
+  exec('bash', ['scripts/mac-runner/setup-ai-clis.sh', '--check', route], { stdio: 'inherit' });
+  const result = await cli.run({ env, route, submitReview(_repo, _pr, payload) {
     const current = pr();
-    if (!eligible(current) || classify(changes, { labels: overrides(current) }).risk !== risk) {
+    if (!eligible(current) || overrides(current).join() !== overrides(source).join() ||
+        reviewPolicy().join() !== requirements.policy.join()) {
       throw Error('PR changed before review submission');
     }
-    const input = stampReview(payload.body, receipt({ ...requirements, complexity }));
+    const input = stampReview(payload.body, receipt({ ...requirements, complexity, route }));
     exec('headgatectl', ['submit-review', '--event', payload.event, '--body-stdin'], {
       input, env: { ...env, GH_TOKEN: app }, stdio: ['pipe', 'ignore', 'inherit'],
     });
@@ -172,10 +173,10 @@ async function main() {
   // on macOS can invoke the signed-in user's interactive Keychain helper.
   if (git('rev-parse', '--verify', `${head}^{commit}`) !== head) throw Error('Missing review head');
   const changes = changedFiles(base, head);
-  const { risk, complexity, reasons } = classify(changes, { labels: overrides(source) });
-  Object.assign(requirements, { risk, complexity, policy: reviewPolicy() });
+  const { risk, complexity, route, reasons } = classify(changes, { labels: overrides(source) });
+  Object.assign(requirements, { risk, complexity, route, policy: reviewPolicy() });
   env.RISK_TIER = risk;
-  console.log(`Clara policy: #${number} ${head} ${risk} ${reasons.join(', ')}`);
+  console.log(`Clara policy: #${number} ${head} ${risk} complexity=${complexity} route=${route} ${reasons.join(', ')}`);
   label(risk);
   if (changes.some(c => c.binary)) {
     return status('failure', 'Unreviewable binary content. Submit a reviewable text change.',

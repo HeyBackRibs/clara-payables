@@ -8,66 +8,130 @@ import { changedFiles, classify } from './classify-risk.mjs';
 
 const file = (path, lines = 1) => ({ path, lines });
 
-function check(changes, risk, complexity, options) {
+function check(changes, risk, complexity, route, options) {
   const result = classify(changes, options);
-  assert.deepEqual([result.risk, result.complexity], [risk, complexity], JSON.stringify(changes));
+  assert.deepEqual([result.risk, result.complexity, result.route], [risk, complexity, route], JSON.stringify(changes));
   assert.ok(result.reasons.some(reason => reason.startsWith('risk:')));
   assert.ok(result.reasons.some(reason => reason.startsWith('complexity:')));
 }
 
-test('ordinary documentation, UI, tests, data and cross-component changes', () => {
-  check([file('README.md'), file('docs/payment-rails.md'), file('artifacts/current-mvp/prd.md')], 'R0', 'trivial');
-  check([file('payables/static/tokens.css'), file('payables/templates/workspace.html')], 'R1', 'trivial');
-  check([file('tests/test_layout.py'), file('src/button.test.js')], 'R1', 'trivial');
-  check([file('data/requests.csv')], 'R2', 'standard');
-  check([file('tests/fixtures/example.json')], 'R2', 'standard');
-  check([file('web/index.html'), file('api/search.js')], 'R2', 'complex');
-  check([file('web/index.html'), file('data/requests.csv')], 'R2', 'complex');
+test('prose is editorial even when discussing security, money or governance', () => {
+  check(['README.md', 'docs/payment-rails.md', 'docs/SECURITY.md', 'docs/HeadGate.md', 'docs/governance.md',
+    '.github/notes.md', 'artifacts/current-mvp/prd.md', 'policy.md', 'locales/en.json'].map(path =>
+    ({ ...file(path), content: 'Update the payment approval and authorization rules' })), 'R0', 'trivial', 'trivial');
 });
 
-test('protected files require human review even in mixed or tiny changes', () => {
+test('presentation stays distinct from application code, data, queries and tests', () => {
+  check([file('payables/static/tokens.css'), file('payables/templates/workspace.html')], 'R1', 'trivial', 'trivial');
+  check([file('payables/static/approvals.css'), file('ui/Button.tsx')], 'R1', 'trivial', 'trivial');
+  for (const path of ['payables/search.py', 'payables/lib/new.py', 'tests/test_layout.py', 'src/button.test.js',
+    'data/requests.csv', 'tests/fixtures/example.json', 'web/search.js', 'queries/dashboard.py', 'tests/test_dashboard_layout.py']) {
+    check([file(path)], 'R2', 'trivial', 'fast-standard');
+  }
+  for (const path of ['queries/search.sql', 'sql/search.sql', 'payables/search.py']) {
+    const sql = 'SELECT name FROM products WHERE company_id = %s ORDER BY name LIMIT 10';
+    check([{ ...file(path), content: path.endsWith('.py') ? `cursor.execute("${sql}", (company_id,))` : sql }], 'R2', 'trivial', 'fast-standard');
+  }
+  for (const content of ['import { render } from "./layout.js"', 'export { render } from "./layout.js"']) {
+    check([{ ...file('web/search.js'), content }], 'R2', 'trivial', 'fast-standard');
+  }
+  check([file('web/index.html'), file('api/search.js')], 'R2', 'trivial', 'fast-standard');
+  check([file('web/index.html'), file('data/requests.csv')], 'R2', 'trivial', 'fast-standard');
+});
+
+test('ordinary tenant reads and domain vocabulary are application logic, not money movement', () => {
+  for (const content of [
+    'SELECT payment_id, balance_centavos FROM public.payments WHERE company_id = %s',
+    'SELECT u.email FROM users u WHERE u.company_id = %(company)s ORDER BY email',
+    'SELECT invoice_id, total_centavos FROM invoices WHERE company_id = %s',
+    'SELECT boleto FROM bills WHERE company_id = %s AND active = true',
+    'SELECT name FROM new_catalog WHERE company_id = %s',
+    'SELECT * FROM public.global_flags',
+    'SELECT * FROM provider_calendar',
+    'from layout import render',
+    'cursor.execute("SELECT name FROM companies WHERE company_id = %s", (company_id,))',
+    'cursor.execute("SELECT amount_centavos FROM payments WHERE company_id = %s", (company_id,))',
+    'return [payment for payment in payments if payment.visible]',
+    'return boleto.label, payment.balance',
+  ]) check([{ ...file('payables/search.py'), content }], 'R2', 'trivial', 'fast-standard');
+});
+
+test('scope bypasses, execution, secrets, financial computations and writes require human review', () => {
+  for (const content of [
+    'SELECT email FROM users', 'SELECT company_id, email FROM users',
+    'SELECT * FROM payment_overview',
+    'SELECT * FROM public.registry_reversals',
+    'SELECT * FROM mock_payment_updates',
+    'SELECT name FROM new_catalog',
+    'SELECT * FROM history.provider_calendar',
+    'SELECT * FROM history.global_flags',
+    'SELECT * FROM global_flags g JOIN new_catalog c ON c.id = g.id',
+    'SELECT * FROM provider_calendar p, new_catalog c WHERE p.id = c.id',
+    'UPDATE public.global_flags SET enabled = true',
+    'DELETE FROM provider_calendar',
+    'SELECT email FROM users WHERE company_id = company_id',
+    'SELECT email FROM users WHERE company_id = %s OR TRUE',
+    'SELECT email FROM users WHERE NOT (company_id = %s)',
+    'SELECT email FROM users -- WHERE company_id = %s',
+    'SELECT email FROM users WHERE email = \'WHERE company_id = %s\'',
+    'SELECT email FROM users; SELECT name FROM companies WHERE company_id = %s',
+    'SELECT password_hash FROM users WHERE company_id = %s',
+    'SELECT SUM(total_centavos) FROM invoices WHERE company_id = %s',
+    'net = amount_centavos - fee_centavos', 'execute_payment(request)',
+    'UPDATE payments SET status = %s WHERE company_id = %s',
+  ]) check([{ ...file('payables/search.py'), content }], 'R3', 'trivial', 'complex');
+});
+
+test('sensitive paths, loaded instructions and executable governance require both reviewers even when tiny', () => {
   for (const path of [
-    'payables/app.py', 'payables/seed.py', 'payables/db.py', 'payables/history.py', 'payables/lib/new.py',
+    'payables/app.py', 'payables/__main__.py', 'payables/seed.py', 'payables/db.py', 'payables/history.py',
+    'payables/weekly.py', 'payables/decisions.py', 'payables/adapter.py', 'payables/reservation.py',
+    'payables/recovery.py', 'payables/drafts.py', 'payables/dashboard.py', 'payables/eligibility.py', 'payables/capture.py',
     'sql/001_workspace.sql', 'custom/view.sql', 'migrations/001.py', 'fixtures/provider_calendar.csv',
     'fixtures/rejections.csv', 'fixtures/users.csv', 'tests/test_history.py', 'tests/test_seed.py', 'tests/test_schema.py',
-    'tests/conftest.py', 'tests/test_auth.py', 'tests/test_fees.py', 'tests/fixtures/bills.csv',
+    'tests/conftest.py', 'tests/test_auth.py', 'tests/test_fees.py', 'tests/fixtures/bills.csv', 'tests/test_invariants.py',
     'src/BRLFormatter.ts', 'lib/centavos.js', 'lib/fine.js', 'lib/interest.ts', 'lib/amount.js',
     'providers/registry.ts', 'lib/cut-off.js', 'lib/rails.ts', 'lib/idempotency.js', 'lib/ledger.js',
     'lib/reconciliation.ts', 'lib/transfer.js', 'lib/runBatch.js', 'lib/limits.ts', 'lib/scheduling.js',
     'lib/rollback.js', 'config/feature_flags.yaml', 'src/execute.ts', 'tests/test_utility_bill.py',
     'payables/templates/login.html', 'web/ApprovalDialog.jsx', 'web/OTPInput.tsx', 'web/PaymentForm.tsx',
     'web/PayNow.vue', 'web/BoletoUpload.vue', 'web/PixForm.tsx', 'src/auth/tokens.css', '.env.local',
-    'docs/SECURITY.md', 'auth/session.js', 'secrets.yaml', '.github/workflows/check.yml', '.github/notes.md',
-    '.omp/AGENTS.md', 'docs/HeadGate.md', '.headgate.yml', 'scripts/verify.sh', 'pyproject.toml', 'uv.lock',
+    'auth/session.js', 'secrets.yaml', '.github/workflows/check.yml', '.github/workflows/application-ci.yml',
+    '.omp/AGENTS.md', '.omp/rules/payables-invariants.md', '.headgate.yml', 'scripts/verify.sh', 'pyproject.toml', 'uv.lock',
     'requirements-dev.txt', 'package-lock.json', 'package.json', 'pnpm-lock.yaml', 'docs/CODEOWNERS',
-    'AGENTS.md', 'policy.md', 'docs/governance.md',
+    'AGENTS.md', '.github/copilot-instructions.md', 'payables/tenant.py', 'src/csrf.js', '.github/scripts/headgate.mjs',
   ]) {
-    check([file('README.md'), file(path, 0)], 'R3', 'complex', { labels: ['risk-override:R0'] });
+    check([file('README.md'), file(path, 0)], 'R3', 'trivial', 'complex', { labels: ['risk-override:R0'] });
   }
 });
 
-test('implementation thresholds exclude editorial and test lines, total thresholds do not', () => {
-  for (const [lines, risk, complexity] of [
-    [149, 'R1', 'trivial'], [150, 'R1', 'fast-standard'], [799, 'R1', 'fast-standard'],
-    [800, 'R2', 'standard'], [999, 'R2', 'standard'], [1000, 'R2', 'complex'],
-  ]) check([file('ui/styles.css', lines)], risk, complexity);
-  for (const [files, risk, complexity] of [
-    [4, 'R1', 'trivial'], [5, 'R1', 'fast-standard'], [10, 'R1', 'fast-standard'], [11, 'R2', 'standard'],
-  ]) check(Array.from({ length: files }, (_, i) => file(`src/color${i}.js`)), risk, complexity);
-  check([file('README.md', 399)], 'R0', 'trivial');
-  check([file('README.md', 400)], 'R0', 'fast-standard');
-  check([file('README.md', 1000), file('tests/test_layout.py', 1000)], 'R1', 'fast-standard');
+test('implementation thresholds, not risk, determine complexity', () => {
+  for (const [lines, complexity] of [
+    [49, 'trivial'], [50, 'fast-standard'], [149, 'fast-standard'], [150, 'standard'], [999, 'standard'], [1000, 'complex'],
+  ]) {
+    check([file('ui/styles.css', lines)], 'R1', complexity, complexity === 'trivial' ? 'trivial' : 'fast-standard');
+    check([file('src/search.js', lines)], 'R2', complexity, complexity === 'trivial' ? 'fast-standard' : complexity);
+    check([file('lib/ledger.py', lines)], 'R3', complexity, 'complex');
+  }
+  for (const [files, complexity] of [
+    [2, 'trivial'], [3, 'fast-standard'], [4, 'fast-standard'], [5, 'standard'], [14, 'standard'], [15, 'complex'],
+  ]) check(Array.from({ length: files }, (_, i) => file(`src/color${i}.js`)), 'R2', complexity,
+    complexity === 'trivial' ? 'fast-standard' : complexity);
+  check([file('README.md', 399)], 'R0', 'trivial', 'trivial');
+  check([file('README.md', 400)], 'R0', 'fast-standard', 'fast-standard');
+  check([file('README.md', 1000), file('tests/test_layout.py', 1000)], 'R2', 'fast-standard', 'fast-standard');
+  check([file('uv.lock', 2000), file('tests/test_ledger.py', 1000)], 'R3', 'fast-standard', 'complex');
 });
 
-test('audit, findings and overrides only raise review floors', () => {
+test('audit, findings and overrides raise review floors, never measured complexity', () => {
   const docs = [file('README.md')];
-  check(docs, 'R0', 'standard', { audit: true });
-  check(docs, 'R0', 'standard', { unresolved: true });
-  check(docs, 'R1', 'trivial', { labels: ['risk-override:R1', 'risk-override:R30'] });
-  check(docs, 'R2', 'standard', { labels: ['risk-override:R2', 'risk-override:R0'] });
-  check(docs, 'R3', 'complex', { labels: ['risk-override:R1', 'risk-override:R3', 'risk-override:R2'] });
-  check([file('data/requests.csv')], 'R2', 'standard', { labels: ['risk-override:R1'] });
-  check([file('src/payment.js')], 'R3', 'complex', { audit: true, unresolved: true });
+  check(docs, 'R0', 'trivial', 'standard', { audit: true });
+  check(docs, 'R0', 'trivial', 'standard', { unresolved: true });
+  check(docs, 'R1', 'trivial', 'trivial', { labels: ['risk-override:R1', 'risk-override:R30'] });
+  check(docs, 'R2', 'trivial', 'fast-standard', { labels: ['risk-override:R2', 'risk-override:R0'] });
+  check(docs, 'R3', 'trivial', 'complex', { labels: ['risk-override:R1', 'risk-override:R3', 'risk-override:R2'] });
+  check([file('data/requests.csv')], 'R2', 'trivial', 'fast-standard', { labels: ['risk-override:R1'] });
+  check([file('src/payment.js')], 'R3', 'trivial', 'complex', { audit: true, unresolved: true });
 });
 
 test('invalid manifests and non-SHA revisions fail closed', () => {
@@ -103,6 +167,40 @@ function repository(t) {
   };
 }
 
+test('Git distinguishes new scoped reads from removing or replacing their filter', t => {
+  const snapshot = repository(t);
+  writeFileSync('README.md', 'base');
+  const base = snapshot();
+  const query = 'SELECT payment_id FROM public.payments\nWHERE company_id = %s\n';
+  writeFileSync('search.sql', query);
+  const scoped = snapshot(base);
+  check(changedFiles(base, scoped), 'R2', 'trivial', 'fast-standard');
+  for (const replacement of ['', 'WHERE company_id = %(company)s\n', 'WHERE active = true\n']) {
+    writeFileSync('search.sql', query.replace('WHERE company_id = %s\n', replacement));
+    check(changedFiles(scoped, snapshot(scoped)), 'R3', 'trivial', 'complex');
+  }
+});
+
+test('Git distinguishes visible template copy from markup, controls and executable changes', t => {
+  const snapshot = repository(t);
+  const path = 'payables/templates/workspace.html';
+  mkdirSync('payables/templates', { recursive: true });
+  writeFileSync(path, '<h1>Payments</h1>\n');
+  const base = snapshot();
+  function replace(line) {
+    writeFileSync(path, `${line}\n`);
+    return changedFiles(base, snapshot(base));
+  }
+  check(replace('<h1>Review boletos</h1>'), 'R0', 'trivial', 'trivial');
+  check(replace('<h1>Choose from available layouts</h1>'), 'R0', 'trivial', 'trivial');
+  check(replace('<h1 class="title">Payments</h1>'), 'R1', 'trivial', 'trivial');
+  for (const line of ['<h1>{{ title }}</h1>', '<button>Payments</button>', '<script>render()</script>']) {
+    check(replace(line), 'R2', 'trivial', 'fast-standard');
+  }
+  check(replace('<input name="csrf_token">'), 'R3', 'trivial', 'complex');
+  check(replace('<p>{{ amount_centavos - fee_centavos }}</p>'), 'R3', 'trivial', 'complex');
+});
+
 test('real Git diff retains deleted critical paths and spaced names', t => {
   const snapshot = repository(t);
   writeFileSync('payments.js', 'one\ntwo\n');
@@ -111,8 +209,8 @@ test('real Git diff retains deleted critical paths and spaced names', t => {
   renameSync('payments.js', 'plain text.md');
   const head = snapshot(base);
   const changes = changedFiles(base, head);
-  assert.deepEqual(changes, [file('payments.js', 2), file('plain text.md', 2)]);
-  check(changes, 'R3', 'complex');
+  assert.deepEqual(changes, ['payments.js', 'plain text.md'].map(path => ({ ...file(path, 2), content: 'one\ntwo' })));
+  check(changes, 'R3', 'trivial', 'complex');
   writeFileSync('line\nbreak.md', 'x');
   assert.throws(() => changedFiles(base, snapshot(head)), /path/);
 });
@@ -129,11 +227,87 @@ test('Git binary markers require human review in mixed changes and on both sides
   const head = snapshot(base);
   const changes = changedFiles(base, head);
   const binary = { path: js, lines: 0, binary: true };
-  assert.deepEqual(changes, [file(css, 2), binary]);
-  check(changes, 'R3', 'complex', { labels: ['risk-override:R1'] });
+  assert.deepEqual(changes, [{ ...file(css, 2), content: 'body { margin: 0; }\nbody { margin: 1px; }' }, binary]);
+  check(changes, 'R3', 'trivial', 'complex', { labels: ['risk-override:R1'] });
 
   renameSync(js, 'notes.md');
   const renamed = changedFiles(head, snapshot(head));
   assert.deepEqual(renamed, [{ ...binary, path: 'notes.md' }, binary]);
-  for (const change of renamed) check([change], 'R3', 'complex');
+  for (const change of renamed) check([change], 'R3', 'trivial', 'complex');
+});
+
+test('Git evidence includes both signs, not context, hunk headings or file headers', t => {
+  const snapshot = repository(t);
+  const snippets = {
+    'search.py': '    WHERE company_id = current_company',
+    'result.sql': 'DELETE FROM products WHERE obsolete',
+    'detail.html': '<input name="csrf_token">',
+    'display.js': 'const value = principal + feeCentavos;',
+    'test_example.py': 'assert result.idempotency_key == original',
+    'filter.py': 'return row.tenantId == requested',
+  };
+  for (const [path, line] of Object.entries(snippets)) writeFileSync(path, line);
+  writeFileSync('other.py', 'def payment():\n    return 1\n');
+  const base = snapshot();
+  for (const path of Object.keys(snippets)) writeFileSync(path, 'plain');
+  writeFileSync('other.py', 'def payment():\n    return 2\n');
+  const middle = snapshot(base);
+  for (const [path, line] of Object.entries(snippets)) writeFileSync(path, line);
+  const head = snapshot(middle);
+  for (const change of [...changedFiles(base, middle), ...changedFiles(middle, head)]) {
+    if (change.path === 'other.py') check([change], 'R2', 'trivial', 'fast-standard');
+    else check([change], 'R3', 'trivial', 'complex');
+  }
+});
+
+test('only a complete, narrow, read-only hosted application workflow qualifies for one R3 reviewer', t => {
+  const snapshot = repository(t);
+  const path = '.github/workflows/application-ci.yml';
+  mkdirSync('.github/workflows', { recursive: true });
+  writeFileSync('README.md', 'old');
+  const base = snapshot();
+  writeFileSync('README.md', 'new');
+  const safe = `on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+`;
+  function workflow(content, parent = base) {
+    writeFileSync(path, content);
+    return changedFiles(parent, snapshot(parent));
+  }
+  const changes = workflow(safe);
+  check(changes, 'R3', 'trivial', 'standard');
+  for (const zone of ['UTC', 'America/Sao_Paulo']) {
+    check(workflow(safe.replace('pytest', `pytest\n        env:\n          TZ: ${zone}`)), 'R3', 'trivial', 'standard');
+  }
+  for (const opts of [{ labels: ['risk-override:R3'] }, { audit: true }, { unresolved: true }]) {
+    check(changes, 'R3', 'trivial', 'complex', opts);
+  }
+  for (const extra of ['.headgate.yml', 'src/search.py', 'tests/test_title.py', 'AGENTS.md', 'uv.lock']) {
+    check([...changes, file(extra)], 'R3', 'trivial', 'complex');
+  }
+  check(workflow(safe + '# note\n'.repeat(142)), 'R3', 'standard', 'complex');
+  writeFileSync(path, safe);
+  const existing = snapshot(base);
+  check(workflow(safe.replace('ubuntu-latest', 'ubuntu-24.04'), existing), 'R3', 'trivial', 'standard');
+  check(workflow(safe.replace('read', 'write'), existing), 'R3', 'trivial', 'complex');
+  check(workflow(safe.replace('pytest', 'echo ${{ secrets.KEY }}'), existing), 'R3', 'trivial', 'complex');
+  for (const unsafe of [
+    safe.replace('read', 'write'), safe.replace('pull_request', 'pull_request_target'),
+    safe.replace('ubuntu-latest', 'self-hosted'), safe.replace('  contents: read', '  id-token: write'),
+    safe.replace('pytest', 'echo ${{ secrets.KEY }}'), safe.replace('pytest', 'echo ${{ github.token }}'),
+    safe.replace('pytest', 'pytest\n        env:\n          X: ${{ toJSON(github) }}'),
+    safe.replace('pytest', 'pytest\n        env:\n          TZ: America/${{ github.workflow }}Sao_Paulo'),
+    safe.replace('pytest', 'pytest\n      - uses: actions/checkout@main'),
+    safe.replace('  contents: read', ''), safe.replace('ubuntu-latest', '${{ matrix.os }}'),
+  ]) check(workflow(unsafe), 'R3', 'trivial', 'complex');
+  writeFileSync(path, safe.replace('read', 'write'));
+  const privileged = snapshot(base);
+  check(workflow(safe, privileged), 'R3', 'trivial', 'complex');
+  check(workflow(safe.replace('read', 'write') + '# note\n', privileged), 'R3', 'trivial', 'complex');
 });

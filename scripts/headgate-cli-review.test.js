@@ -218,12 +218,16 @@ test('resolveExecutionPlan routes all 4 HeadGate complexities to the configured 
 
   assert.throws(() => cli.resolveExecutionPlan({ env: {} }), /Unsupported HEADGATE_COMPLEXITY/);
   assert.throws(() => cli.resolveExecutionPlan({ complexity: 'mega', env: {} }), /Unsupported HEADGATE_COMPLEXITY/);
+  for (const route of ['mega', '', null]) {
+    assert.throws(() => cli.resolveExecutionPlan({ complexity: 'standard', route }), /Unsupported review route/);
+  }
 });
 
 test('per-tier models and efforts cannot bypass the required provider pair', () => {
   const plan = cli.resolveExecutionPlan({
-    complexity: 'complex',
+    complexity: ' Complex ',
     env: {
+      HEADGATE_ROUTE: 'trivial',
       HEADGATE_CLI_PROVIDERS: 'agy',
       HEADGATE_COMPLEX_CODEX_MODEL: 'custom-model',
       HEADGATE_COMPLEX_CODEX_EFFORT: 'high',
@@ -892,6 +896,38 @@ test('convergence discards a successful reviewer when its required peer returns 
   assert.equal(res.status, 'INCONCLUSIVE');
   assert.equal(res.failures.length, 1);
   assert.match(res.failures[0], /Claude Code/);
+});
+
+test('R3 route selects required reviewers without changing complexity or granting approval', async () => {
+  const expected = makeExpected('sha_r3_routes');
+  for (const route of ['complex', 'standard']) {
+    const notices = [];
+    const submitted = [];
+    const result = await cli.run({
+      expected, ...makeCleanReconFixtures(expected), route, context: 'diff',
+      env: { HEADGATE_COMPLEXITY: 'fast-standard', RISK_TIER: 'R3' },
+      helpers: makeStubHelpers(), log: line => notices.push(line), logWarning: () => {},
+      submitReview: (_repo, _pr, payload) => submitted.push(payload.event),
+      spawn: (cmd, args) => {
+        if (cmd === '/bin/bash') return claudeResult(makeApproveMd(), 'claude-opus-5-6', { is_error: true });
+        assert.equal(cmd, 'codex');
+        assertFastCodex([cmd, ...args], route === 'complex' ? 'ultra' : 'xhigh');
+        fs.writeFileSync(args[args.indexOf('-o') + 1], makeApproveMd());
+        return { status: 0 };
+      },
+    });
+    assert.equal(result.complexity, 'fast-standard');
+    assert.equal(result.route, route);
+    assert.ok(notices[0].includes(`fast-standard, route: ${route}`));
+    if (route === 'complex') {
+      assert.deepEqual(result.providers, ['codex', 'claude']);
+      assert.deepEqual(submitted, ['REQUEST_CHANGES']);
+      assert.match(result.body, /Completed \(discarded due to required peer failure\):.*Codex/);
+    } else {
+      assert.deepEqual(result.providers, ['codex']);
+      assert.deepEqual(submitted, ['COMMENT']);
+    }
+  }
 });
 
 test('clean R3 reviews require a human even when both reviewers approve', async () => {

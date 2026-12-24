@@ -29,11 +29,11 @@ if [[ $# == 2 && $1 == --check ]]; then
     trivial|fast-standard) check_claude ;;
     standard) check_codex ;;
     complex) check_codex; check_claude ;;
-    *) fail 'Unknown review complexity.' ;;
+    *) fail 'Unknown review route.' ;;
   esac
   exit 0
 fi
-[[ $# == 0 ]] || fail 'Usage: setup-ai-clis.sh [--check COMPLEXITY]'
+[[ $# == 0 ]] || fail 'Usage: setup-ai-clis.sh [--check ROUTE]'
 
 base="$HOME/.local/share/clara-payables-runner"
 runner_home="$base/home"
