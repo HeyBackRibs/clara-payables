@@ -647,9 +647,14 @@ Open the [offline session index](docs/ai-sessions/index.html) locally in a
 browser. It contains the public build dialogue and tool names in São Paulo
 time, not tool arguments, results, hidden context or raw session files.
 
-`./scripts/omp-export-sessions.sh` refreshes the pages from local root
-sessions. Inspect them before sharing. Pattern-based redaction cannot
-recognize every sensitive detail. Never commit `.omp-sessions/` or pilot data.
+`./scripts/omp-export-sessions.sh` publishes only the primary conversations
+listed in `scripts/public-sessions.txt` (one reviewed filename per line,
+without `.jsonl`). Do not list worker sessions. A missing local source keeps
+its archived page. Removing a name from the list retires that page on refresh.
+Move any old embedded viewer files to private storage before exporting.
+
+Inspect the pages before sharing. Pattern-based redaction cannot recognize
+every sensitive detail. Never commit `.omp-sessions/` or pilot data.
 
 ## Checks
 

@@ -17,13 +17,22 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     script = Path("scripts/omp-export-sessions.sh")
     (tmp_path / script.parent).mkdir()
     shutil.copyfile(Path(__file__).resolve().parents[1] / script, tmp_path / script)
+    manifest = tmp_path / script.parent / "public-sessions.txt"
+    manifest.write_text("a\n")
     sessions = tmp_path / ".omp-sessions"
     sessions.mkdir()
     key_type = "PRIVATE KEY"
     key_body = "U3ludGhldGljS2V5"
+    bearer = "Q7w2R9m3X8p4"
+    basic = "VGVzdDpFeGFtcGxl"
     credentials = (
         f"Authorization: Bearer private-bearer-{'B' * 24}\n"
         "password=private-password-012345\n"
+        f"access_token: Bearer {bearer}\n"
+        f"TOKEN=Basic {basic}\n"
+        "**Password:** `private-value`\n"
+        "**Password**: `private-value`\n"
+        f"See task-breakdown.md using sk-{'X' * 32}\n"
         f"-----BEGIN {key_type}-----\n{key_body}\n-----END {key_type}-----"
     )
     entries = [
@@ -89,23 +98,35 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             for i, entry in enumerate(entries)
         )
     )
+    (sessions / "worker.jsonl").write_text(
+        source.read_text()
+        .replace("synthetic", "synthetic-worker")
+        .replace("Original request", "private-worker")
+    )
     command = ["bash", str(script)]
     subprocess.run(command, cwd=tmp_path, check=True)
     output = tmp_path / "docs/ai-sessions"
     pages = {p.name: p.read_text() for p in output.glob("*.html")}
     links = re.compile(r"""href=["']([^"']+\.html)["']""")
     (href,) = links.findall(pages["index.html"])
+    assert set(pages) == {"index.html", href.removeprefix("./")}
     transcript = pages[href.removeprefix("./")]
     assert "Original request" in transcript
     assert "Show &lt;script&gt;alert(1)&lt;/script&gt; &amp; notes" in transcript
     assert "Answer &lt;done&gt; &amp; more" in transcript
     assert "Final answer" in transcript
-    assert re.search(r"\bread\b", re.sub(r"<[^>]*>", " ", transcript))
+    assert "task-breakdown.md" in transcript
+    visible = re.sub(r"<[^>]*>", " ", transcript)
+    tool = re.search(r"\bread\b", visible)
+    assert tool and visible.index("Answer &lt;done&gt;") < tool.start()
     published = unquote("\n".join(pages.values())).lower()
     for marker in (
         "private-",
         "/users/",
         "github_pat_",
+        bearer.lower(),
+        basic.lower(),
+        "x" * 32,
         key_body.lower(),
         "<script",
         "base64",
@@ -116,6 +137,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     source.write_text(
         source.read_text().replace("Final answer", "Unpublished revision")
     )
+    manifest.write_text("a\nb\n")
     second = sessions / "b.jsonl"
     second.write_text('{"type":"session"\n')
     assert subprocess.run(command, check=False, cwd=tmp_path).returncode != 0
@@ -137,7 +159,14 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
 
     (output / ".gitkeep").touch()
     (output / "note.txt").write_text("Keep this note")
-    second.unlink()
+    archive = (output / href).read_bytes()
+    source.unlink()
+    subprocess.run(command, cwd=tmp_path, check=True)
+    assert set(links.findall(index.read_text())) == {href, second_href}
+    assert (output / href).read_bytes() == archive
+    assert "Second request" in second_page.read_text()
+
+    manifest.write_text("a\n")
     subprocess.run(command, cwd=tmp_path, check=True)
     assert not second_page.exists()
     assert links.findall(index.read_text()) == [href]

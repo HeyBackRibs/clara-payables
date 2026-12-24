@@ -3,6 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The OMP viewer embeds the full session as base64. Never publish that payload.
 exec python3 - "$ROOT" <<'PY'
+import fcntl
 import json
 import re
 import sys
@@ -14,10 +15,14 @@ from zoneinfo import ZoneInfo
 
 root = Path(sys.argv[1])
 out = root / "docs/ai-sessions"
-sources = sorted((root / ".omp-sessions").glob("*.jsonl"))
-if not sources:
-    sys.exit("No root sessions found; existing export unchanged.")
-if out.parent.is_symlink() or out.is_symlink() or sources[0].parent.is_symlink():
+# Serialize selection, staging and cleanup, including concurrent refreshes.
+lock = (root / "scripts/omp-export-sessions.sh").open("rb")
+fcntl.flock(lock, fcntl.LOCK_EX)
+sessions = root / ".omp-sessions"
+selection = (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines()
+if not selection:
+    sys.exit("No public sessions selected; existing export unchanged.")
+if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
     sys.exit("Use local session and export directories, not links.")
 
 zone = ZoneInfo("America/Sao_Paulo")
@@ -25,10 +30,10 @@ private = re.compile(r"""(?ix)
     -----BEGIN[^\n]*PRIVATE[ ]KEY-----.*?(?:-----END[^\n]*PRIVATE[ ]KEY-----|\Z)
     | (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
     | (?:postgres(?:ql)?://|/private/var/|/tmp/|https?://[^\s/]+@)\S+
-    | (?:sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
+    | (?<![a-z0-9])(?:sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
     | \b(?:Bearer|Basic)\s+\S+
-    | \b[\w-]*(?:API[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD)["']?\s*[:=]\s*
-      (?:"[^"]*"|'[^']*'|[^\s,;}]+)
+    | \b[\w-]*(?:API[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD)["'`*_]*\s*[:=][`*_]*\s*
+      (?:(?:Bearer|Basic)\s+)?(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}]+)
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
     | [a-z0-9/+_=-]{100,}
 """, re.DOTALL)
@@ -43,7 +48,7 @@ header = """<!doctype html><html lang="en"><meta charset="utf-8">
 color:#142744;overflow-wrap:anywhere}h1{font-size:1.5rem}p{white-space:pre-wrap}
 time,details{color:#435570;font-size:.9rem}a{color:#254e99}</style><main>
 """
-notice = ("Root sessions · São Paulo time. Public dialogue and tool names only. "
+notice = ("Selected sessions · São Paulo time. Public dialogue and tool names only. "
           "Private context, tool inputs and results are omitted. Review before sharing.")
 
 
@@ -68,6 +73,7 @@ def render(source, target):
 
         for line in lines:
             entry = json.loads(line)
+            calls = []
             if entry["type"] == "custom_message" and entry.get("customType") == "skill-prompt":
                 role, text = "user", entry["details"]["args"]
             elif entry["type"] == "message":
@@ -81,14 +87,16 @@ def render(source, target):
                 else:
                     text = "\n".join(p["text"] for p in parts if p["type"] == "text")
                     for p in parts:
-                        if p["type"] == "toolCall":
+                        if role == "assistant" and p["type"] == "toolCall":
                             name = p["name"]
-                            tools.append(redact(name) if re.fullmatch("[a-z_]{1,32}", name) else "tool")
+                            calls.append(redact(name) if re.fullmatch("[a-z_]{1,32}", name) else "tool")
             else:
                 continue
             if not text.strip() or internal.search(text):
+                tools.extend(calls)
                 continue
             flush_tools()
+            tools.extend(calls)
             stamp = datetime.fromisoformat(entry["timestamp"])
             if stamp.utcoffset() is None:
                 sys.exit("Missing timestamp offset; existing export unchanged.")
@@ -109,33 +117,44 @@ with TemporaryDirectory(dir=out) as tmp:
     stage = Path(tmp)
     links = []
     names = {"index.html"}
-    for source in sources:
-        name = source.stem + ".html"
-        if (source.is_symlink() or not source.is_file() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", source.stem)
-                or name.lower() in names or private.search(source.stem)):
+    # Unmarked viewer pages can embed an entire private session. Never silently retain one.
+    archived = set()
+    for old in out.iterdir():
+        if old.suffix.lower() not in (".html", ".htm"):
+            continue
+        if old.is_symlink() or not old.is_file():
+            sys.exit("Unsafe output path; existing export unchanged.")
+        if old.name == "index.html":
+            continue
+        with old.open("rb") as stream:
+            if not stream.read(1024).startswith((header + " " + marker).encode()):
+                sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
+        archived.add(old.name)
+    for stem in selection:
+        name = stem + ".html"
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem)
+                or name.lower() in names or private.search(stem)):
             sys.exit("Unsafe session filename; existing export unchanged.")
         names.add(name.lower())
-        render(source, stage / name)
-        links.append(f'<li><a href="{name}">{source.stem}</a></li>')
+        source = sessions / (stem + ".jsonl")
+        if source.is_symlink() or (source.exists() and not source.is_file()):
+            sys.exit("Unsafe session source; existing export unchanged.")
+        if source.is_file():
+            render(source, stage / name)
+        elif name not in archived:
+            sys.exit("Selected session has no source or archive; existing export unchanged.")
+        links.append(f'<li><a href="{name}">{stem}</a></li>')
     index = stage / "index.html"
     index.write_text(header + "<h1>AI Session History</h1>" + notice + "<ul>"
                      + "\n".join(links) + "</ul></main></html>", encoding="utf-8")
-    # Never remove an unrelated neighbor when a root session disappears.
-    stale = []
-    for old in out.glob("*.html"):
-        if old.name.lower() not in names and not old.is_symlink() and old.is_file():
-            with old.open("rb") as stream:
-                if marker.encode() in stream.read(1024):
-                    stale.append(old)
-    for page in stage.iterdir():
-        target = out / page.name
-        if target.is_symlink() or (target.exists() and not target.is_file()):
-            sys.exit("Unsafe output path; existing export unchanged.")
-    for source in sources:
-        page = stage / (source.stem + ".html")
-        page.replace(out / page.name)
+    for stem in selection:
+        page = stage / (stem + ".html")
+        if page.exists():
+            page.replace(out / page.name)
     index.replace(out / index.name)
-    for old in stale:
-        old.unlink()
-print(f"Exported {len(sources)} public session(s) to {out}/index.html")
+    # Only removal from the explicit list retires an archive, not a missing local log.
+    for name in archived:
+        if name.lower() not in names:
+            (out / name).unlink()
+print(f"Exported {len(selection)} public session(s) to {out}/index.html")
 PY
