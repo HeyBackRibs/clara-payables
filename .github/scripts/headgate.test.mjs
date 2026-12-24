@@ -169,6 +169,7 @@ for (const [path, text, scenario] of [
   const result = run({ reviews: [], scenario });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.published, /complexity=trivial route=complex/);
+  assert.ok(result.stdout.includes(`  R3 ${path === 'payment.py' ? 'unlisted' : 'governance'}: ${path}\n`), result.stdout);
   assert.equal(readFileSync(file('check'), 'utf8').trim(), '--check complex');
   const calls = readFileSync(file('calls'), 'utf8').trim().split('\n').sort();
   assert.deepEqual(calls, ['/bin/bash:1200000', 'codex:1200000']);

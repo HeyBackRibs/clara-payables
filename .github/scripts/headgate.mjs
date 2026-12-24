@@ -173,10 +173,11 @@ async function main() {
   // on macOS can invoke the signed-in user's interactive Keychain helper.
   if (git('rev-parse', '--verify', `${head}^{commit}`) !== head) throw Error('Missing review head');
   const changes = changedFiles(base, head);
-  const { risk, complexity, route, reasons } = classify(changes, { labels: overrides(source) });
+  const { risk, complexity, route, files } = classify(changes, { labels: overrides(source) });
   Object.assign(requirements, { risk, complexity, route, policy: reviewPolicy() });
   env.RISK_TIER = risk;
-  console.log(`Clara policy: #${number} ${head} ${risk} complexity=${complexity} route=${route} ${reasons.join(', ')}`);
+  console.log(`Clara policy: #${number} ${head} ${risk} complexity=${complexity} route=${route} ${overrides(source).join(' ')}`);
+  for (const { path, tier, rule } of files) console.log(`  ${tier} ${rule}: ${path}`);
   label(risk);
   if (changes.some(c => c.binary)) {
     return status('failure', 'Unreviewable binary content. Submit a reviewable text change.',
