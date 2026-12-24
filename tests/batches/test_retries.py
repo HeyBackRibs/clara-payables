@@ -281,6 +281,63 @@ def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
     assert sends == [10210, 9790, 9790, 10210]
 
 
+def test_new_run_cannot_requote_expired_sibling_from_retry(run, db, sends):
+    run.policy("none")
+    source = run.review()
+    run.fault("bill-1", "EXPIRED_OR_CANCELED_BOLETO")
+    run.fault("bill-2", "INVALID_PAYEE_DATA")
+    assert run.confirm(source, run.code(source)).json["status"] == "FAILED"
+    retry = run.post(f"/batches/{source}/retry").json["batch_id"]
+
+    denied = run.post(
+        "/weekly/review",
+        bill_id="bill-1",
+        prior_batch_id=retry,
+        week_start="2026-12-21",
+        requested_date="2026-12-24",
+        request_id=str(uuid4()),
+        new_run="yes",
+    )
+    assert denied.status_code == 409 and "BILL_UNAVAILABLE" in denied.text
+    assert db.execute(
+        "SELECT batch_id, bill_id FROM registry_quotes WHERE batch_id<>%s", (source,)
+    ).fetchall() == [(retry, "bill-2")]
+    assert db.execute("SELECT count(attempt_id) FROM payments").fetchone() == (2,)
+    assert db.execute(
+        "SELECT count(*) FROM ledger_entries WHERE entry_type='HOLD'"
+    ).fetchone() == (2,)
+    assert sends == [10210, 9790]
+
+
+def test_canceled_retry_requires_ordinary_review_and_fresh_approval(run, db, sends):
+    run.policy("none")
+    source = run.review(["bill-2"])
+    run.fault("bill-2", "INVALID_PAYEE_DATA")
+    assert run.confirm(source, run.code(source)).json["status"] == "FAILED"
+    db.execute("DELETE FROM mock_payment_outcomes")
+    run.policy("one_approver")
+    path = f"/batches/{source}/retry"
+    retry = run.post(path).json["batch_id"]
+    assert run.confirm(retry, run.code(retry)).json["status"] == "PENDING_APPROVAL"
+    assert run.post(f"/batches/{retry}/cancel").json["status"] == "CANCELED"
+    _denied(run.post(path), "NO_RETRYABLE_ITEMS")
+
+    fresh = run.review(["bill-2"])
+    assert run.confirm(fresh, run.code(fresh)).json["status"] == "PENDING_APPROVAL"
+    assert sends == [9790]
+    run.login("approver")
+    approval = run.code(fresh, "approve")
+    for _ in range(2):
+        assert run.confirm(fresh, approval).json["status"] == "SETTLED"
+    assert sends == [9790, 9790]
+    assert db.execute(
+        """SELECT old.batch_id, old.status FROM payments p
+           JOIN payments old ON old.payment_id=p.supersedes_payment_id
+           WHERE p.batch_id=%s AND p.status='PAID'""",
+        (fresh,),
+    ).fetchall() == [(retry, "CANCELED")]
+
+
 def test_failed_quote_keeps_evidence_and_an_unrelated_bill_needs_an_explicit_new_run(
     run, db, sends
 ):

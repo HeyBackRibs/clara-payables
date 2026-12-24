@@ -103,7 +103,9 @@ Narrowing the selection keeps its source batch. If none of your selected
 items are still eligible, choose again in Weekly Payment Run rather than
 automatically adding anything you removed. To include other bills, select
 **Start a separate run** before Review. A different open review for the week
-is never overwritten by Retry Failed Items.
+is never overwritten by Retry Failed Items. After a submitted replacement
+is rejected or canceled, use a regular weekly review with fresh consent.
+The replacement owns the link to the failed attempt even if it never sent.
 
 ### Recover after an interruption
 

@@ -393,6 +393,8 @@ def retry(conn, batch, audit):
             )
             return {**result, "batch_id": bid}
         ids = sorted(refreshed)
+        # A temporarily unavailable item must not lose its explicit removal.
+        scope = sorted(choices.keys() | set(offered or ()))
     payload = _digest([company, user, source, now.date().isoformat(), ids])
     _create(
         conn,
