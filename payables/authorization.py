@@ -10,13 +10,13 @@ from .capture import _audit, _event, _quote_event
 from .decisions import DecisionError, decision_time
 
 
-def payment(conn, company, payment_id):
+def payment(conn, company, payment_id, *, batch_id=None):
     # The company is already locked. Take the bill before any payment row.
     if not conn.execute(
         """SELECT 1 FROM bills b JOIN payments p USING (company_id, bill_id)
-           WHERE p.company_id = %s AND p.payment_id = %s AND p.batch_id IS NULL
+           WHERE p.company_id = %s AND p.payment_id = %s AND p.batch_id IS NOT DISTINCT FROM %s
            FOR UPDATE OF b""",
-        (company, payment_id),
+        (company, payment_id, batch_id),
     ).fetchone():
         raise DecisionError("PAYMENT_NOT_FOUND", 404)
     with conn.cursor(row_factory=dict_row) as cur:
@@ -50,8 +50,9 @@ def payment(conn, company, payment_id):
                LEFT JOIN payment_drafts d ON d.company_id=p.company_id AND d.payment_id=p.payment_id
                LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
                LEFT JOIN payment_otp o ON o.company_id=p.company_id AND o.payment_id=p.payment_id
-               WHERE p.company_id=%s AND p.payment_id=%s AND p.batch_id IS NULL FOR UPDATE OF p""",
-            (company, payment_id),
+               WHERE p.company_id=%s AND p.payment_id=%s AND p.batch_id IS NOT DISTINCT FROM %s
+               FOR UPDATE OF p""",
+            (company, payment_id, batch_id),
         ).fetchone()
 
 
@@ -169,6 +170,13 @@ def eligible_bill(conn, p):
     return bill
 
 
+def terms_hash(bill_id, payee_document, amount, settlement):
+    terms = "|".join(
+        (bill_id, payee_document, "boleto", str(amount), settlement.isoformat())
+    )
+    return sha256(terms.encode()).hexdigest()
+
+
 def check_terms(conn, p, action, bill, now, audit):
     if p["submitted_at_sp"] and p["submitted_at_sp"] > now:
         raise DecisionError("TERMS_CHANGED")
@@ -187,16 +195,7 @@ def check_terms(conn, p, action, bill, now, audit):
         or bill["amount_centavos"] != p["principal"]
     ):
         raise DecisionError("TERMS_CHANGED")
-    terms = "|".join(
-        (
-            p["bill_id"],
-            p["payee_document"],
-            "boleto",
-            str(p["total"]),
-            effective.isoformat(),
-        )
-    )
-    digest = sha256(terms.encode()).hexdigest()
+    digest = terms_hash(p["bill_id"], p["payee_document"], p["total"], effective)
     if action != "submit" and (
         digest != p["authorized_terms_hash"] or p["total"] != p["amount_centavos"]
     ):
@@ -207,6 +206,11 @@ def check_terms(conn, p, action, bill, now, audit):
 def requote(conn, p, bill, user, now, version):
     company = p["company_id"]
     draft = {"bill": bill, "payment_id": p["payment_id"]}
+    batch_id = p.get("batch_id")
+    if batch_id is not None:
+        draft.update(
+            batch_id=batch_id, draft_id=p["draft_id"], payment_id=None, is_recheck=True
+        )
     result = registry.quote(
         conn, company, draft, p["requested"], p["settlement"], p["scheduled"], now
     )
@@ -225,10 +229,11 @@ def requote(conn, p, bill, user, now, version):
         requested=p["requested"],
         effective=p["settlement"],
         version=version,
+        batch_id=batch_id,
     )
     if error:
         raise DecisionError(error)
-    _quote_event(conn, company, p["draft_id"], result, now)
+    _quote_event(conn, company, p["draft_id"], result, now, batch_id=batch_id)
     return result
 
 

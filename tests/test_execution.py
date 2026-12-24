@@ -34,6 +34,9 @@ def test_payment_key_is_bound_to_target_and_exact_authorized_payload():
         "total": 9_007_199_254_740_993,
     }
     original = reservation.fingerprint(p)
+    first = reservation.fingerprint({**p, "batch_id": "first"})
+    assert first != original
+    assert first != reservation.fingerprint({**p, "batch_id": "second"})
     assert reservation.payload(p)["amount_centavos"] == 9_007_199_254_740_993
     for change in (
         {"company_id": "other"},

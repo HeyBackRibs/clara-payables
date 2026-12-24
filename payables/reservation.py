@@ -25,6 +25,8 @@ def payload(p):
 
 def fingerprint(p):
     binding = [p["company_id"], p["payment_id"], p["authorized_terms_hash"], payload(p)]
+    if p.get("batch_id") is not None:
+        binding.append(p["batch_id"])
     return sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 

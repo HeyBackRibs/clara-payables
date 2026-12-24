@@ -53,12 +53,13 @@ def _status(conn, company, key):
 def _pay(conn, company, data, owner):
     key = data.get("idempotency_key")
     row = conn.execute(
-        "SELECT payment_id FROM payments WHERE company_id=%s AND idempotency_key=%s AND batch_id IS NULL",
+        "SELECT payment_id, batch_id FROM payments WHERE company_id=%s AND idempotency_key=%s",
         (company, key),
     ).fetchone()
     if not row:
         return {"error": "PAYMENT_NOT_FOUND"}, 404
-    p = dispatch.lock(conn, company, row[0])
+    p = dispatch.lock(conn, company, row[0], batch_id=row[1])
+    original = dispatch.committed_payload(p)
     try:
         boletos.canonical(
             data.get("canonical_payment_code"), data.get("rail", "boleto")
@@ -70,8 +71,8 @@ def _pay(conn, company, data, owner):
         if (
             not p["review_quote_id"]
             or type(data.get("amount_centavos")) is not int
-            or data != reservation.payload(p)
-            or p["payload_hash"] != reservation.fingerprint(p)
+            or data != reservation.payload(original)
+            or p["payload_hash"] != reservation.fingerprint(original)
         ):
             error = "IDEMPOTENCY_PAYLOAD_CONFLICT"
         elif not owner or owner != p["dispatch_owner_id"]:
@@ -106,6 +107,10 @@ def _pay(conn, company, data, owner):
             (now, company, p["payment_id"]),
         )
         settlement.attempted(conn, p, now)
+        if p["batch_id"] and mock["outcome"] == "AMOUNT_CHANGED":
+            # A lost HTTP reply must not leave the next member authorized.
+            settlement.resolve(conn, p, now, "AMOUNT_CHANGED")
+            dispatch.finish(conn, p, now, "AMOUNT_CHANGED")
     return _status(conn, company, key)
 
 

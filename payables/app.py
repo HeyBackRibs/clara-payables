@@ -6,7 +6,7 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, dispatch, weekly
+from . import approvals, batches, dispatch, weekly
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
@@ -253,7 +253,9 @@ def create_app(dsn: str | None = None) -> Flask:
             else:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             member = conn.execute(
-                """SELECT c.name FROM users u JOIN companies c USING (company_id)
+                """SELECT c.name, c.ap_payment_execution_enabled AND EXISTS (
+                       SELECT FROM global_flags WHERE ap_payment_execution_enabled
+                   ) FROM users u JOIN companies c USING (company_id)
                    WHERE u.company_id=%s AND u.user_id=%s AND u.email=%s
                      AND u.active AND u.role='operator'"""
                 + (" FOR SHARE OF u" if writing else ""),
@@ -275,6 +277,7 @@ def create_app(dsn: str | None = None) -> Flask:
                 "workspace.html",
                 csrf_token=_csrf_token(),
                 company_name=member[0],
+                execution_enabled=member[1],
                 email=session["email"],
                 role="operator",
                 account=False,
@@ -325,6 +328,27 @@ def create_app(dsn: str | None = None) -> Flask:
             return capture(
                 conn, _COMPANY, user, draft_id, action, upload, schedule_enabled
             )
+
+    @app.get("/batches/<batch_id>", defaults={"operation": "view"})
+    @app.post(
+        "/batches/<batch_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile):operation>"
+    )
+    def batch(batch_id: str, operation: str) -> ResponseReturnValue:
+        if session.get("company_id") != _COMPANY:
+            abort(403)
+        with connect(dsn) as conn:
+            decision = batches.handle(conn, _COMPANY, batch_id, operation)
+        if not isinstance(decision, list):
+            return decision
+        # Only the commit that acquired every hold returns send permissions.
+        if operation == "reconcile":
+            for pid, key in decision:
+                dispatch.reconcile(dsn, registry, _COMPANY, pid, key, batch_id=batch_id)
+        else:
+            for claim in decision:
+                dispatch.send(dsn, registry, _COMPANY, claim, batch_id=batch_id)
+        with connect(dsn) as conn:
+            return batches.handle(conn, _COMPANY, batch_id, "view")
 
     @app.route(
         "/approval-settings",
