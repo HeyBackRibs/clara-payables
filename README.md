@@ -457,6 +457,15 @@ not zero. Do not infer Pix eligibility from payment history or an operational
 flag. The read-only report needs 40 companies and no quarantine. Request
 themes are non-exclusive keyword matches, not verified customer intent.
 
+**Historical payment safety** compares the bill-ID metric with a second
+view that counts a validated cobrança code once per company. It converts
+44-digit barcodes only inside this comparison, checks the 47-digit line,
+and withholds the comparison on conflicting payee, installment, amount or
+due date. Other rails and unverified codes keep their original bill IDs.
+Repeated `PAID` records are investigation leads, not proof of duplicate
+ledger debits. No history row can trip the demo kill switch or authorize
+a payment. Live capture still requires a valid 47-digit line.
+
 Pass `--evidence path.json` only for independently verified, complete inputs
 for that same snapshot. Supply only the sections available. Use integer
 centavos and basis points, ISO dates and offset timestamps. Arrays use
@@ -488,6 +497,85 @@ until no events remain. Then use `pilot-report --through YYYY-MM-DD --workspace`
 to inspect only the demo's draft funnel and approvals. Repeat publication after
 interruption; delivery does not initiate payments. Missing deliveries or
 quarantined events block the view. This is not evidence of pilot adoption.
+
+## Payment safety and rollback
+
+Before upgrading a populated workspace to migration 030, stop all writers,
+reconcile in-flight payments and back up the database and original provider
+calendar. `init` restores decision evidence only if the original calendar
+version matches every consulted day. If it cannot verify the historical
+calendar, it aborts the upgrade. Restore the exact original calendar from
+backup and retry. If versions conflict or evidence is absent (including an
+old missing-calendar refusal), preserve the old workspace and its logs for
+reconciliation and initialize a **separate, empty demo database**. Do not
+copy payment instructions, edit audit history or reset migration records.
+Later calendar edits never re-score prior decisions.
+
+In the local rehearsal database, start **two separate supervised processes**
+before enabling any payment path. Both read committed sources, not analytics.
+Run recovery separately even when execution is paused.
+
+```sh
+uv run python -m payables safety evaluate --continuous
+uv run python -m payables safety watch --continuous
+```
+
+Each pass repeats after 15 seconds. Without `--continuous` each command runs
+once. Route the watchdog's `paged: true` output and any process failure to
+Payments on-call. A page is recorded in `safety_actions`; the demo does not
+send notifications to an external service. A one-shot page or missed deadline
+exits 1. Inspect **Admin → Payments → Payment safety** or run
+`uv run python -m payables safety status`. Supply `--sla-seconds` only if the
+provider has verified a timeout SLA. An unknown result keeps its hold.
+
+The evaluator disables the global master for a safety breach or fewer than
+90% successful first attempts among at least 20 resolved in a rolling hour.
+A reversal removes a success, not a dispatch. The watchdog checks for an
+unhandled breach, missing heartbeat, stalled source progress including
+expiries, unreadable evidence or missing switch verification. A stalled
+evaluator does not hold the master lock while scanning evidence. An intervening
+stop or restart invalidates its snapshot. Fault cases must be assigned to
+`safety_faults` before submitting the bill; they remain in safety checks.
+
+If automation fails, use the independent switch immediately. It prompts for
+the local admin password, never a payment code.
+
+```sh
+uv run python -m payables safety stop --email admin@clara.test
+uv run python -m payables recover
+```
+
+Verify the master and every execution gate within **300 seconds of the
+original breach**, not the alert. The controller and admin panel report only
+when the committed master was verified off. That read-back does not prove
+end-to-end denial. Each disposable drill runs real batch, member, individual,
+schedule and retry operations, checks their persisted denials and uses the
+last confirmation to score the deadline. The two scheduler probes use
+independent provider clocks at 08:00 and 12:00; the incident clock measures
+when each result was verified. Never probe with real payments.
+Repeat recovery to reconcile late results and drain remaining
+work. Do not resend, undo paid items, or release unknown holds.
+
+After a recorded stop, direct master re-enablement is blocked. Require a
+cleared trigger, complete evidence, terminal attempts, successful regressions,
+and distinct Product and Engineering sign-off references. Admin attests to
+the external sign-offs; this demo cannot authenticate external approvals.
+Never restart to clear a safety incident that still has unresolved evidence.
+
+```sh
+uv run python -m payables safety restart --email admin@clara.test \
+  --product "$PRODUCT_SIGNOFF" --engineering "$ENGINEERING_SIGNOFF" --regressions-passed
+```
+
+For a non-rate incident, investigate each finding and resolve its cause.
+Run `safety status` and check the active incident. After remediation review,
+add `--remediation "$FIX_REFERENCE" --clearance "$CLEARANCE_DIGEST"` to the
+restart command, using the current `clearance_digest`. A new finding invalidates
+the digest. The restart records the exact evidence covered by the references;
+a new breach of the same kind still stops execution. No reference can waive a
+ledger difference, an active rate breach, unresolved work or missing evidence.
+
+A restart does not resume paused schedules or authorize promotion.
 
 ## Checks
 

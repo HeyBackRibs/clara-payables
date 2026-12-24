@@ -323,15 +323,16 @@ def capture(
                     raise drafts.DraftError("SCHEDULING_DISABLED")
                 try:
                     effective, version = calendar.resolve(conn, requested, now)
-                except ValueError as exc:
-                    raise drafts.DraftError("CALENDAR_UNAVAILABLE") from exc
-                result = registry.quote(
-                    conn, company, draft, requested, effective, scheduled, now
-                )
-                # A registry refusal is evidence to commit, not a failed local transaction.
-                error = result.get("error")
-                if not error:
-                    _quote_event(conn, company, draft_id, result, now)
+                except ValueError:
+                    # Keep the calendar lock until the denial's evidence is frozen.
+                    error = "CALENDAR_UNAVAILABLE"
+                else:
+                    result = registry.quote(
+                        conn, company, draft, requested, effective, scheduled, now
+                    )
+                    error = result.get("error")
+                    if not error:
+                        _quote_event(conn, company, draft_id, result, now)
             elif action in ("cancel", "discard"):
                 result = drafts.cancel(
                     conn, company, user, draft_id, saved=action == "cancel"
