@@ -55,13 +55,8 @@ def quote(
                    WHERE quote_id = %s AND company_id = %s AND bill_id = %s)""",
         (*identity, bill["due_date"], settlement, reviewed_id, *identity),
     ).fetchone()
-    rates_changed = False
     if not bill["late_terms_verified"]:
         fine_rate, daily = mock_terms(bill["amount_centavos"])
-        rates_changed = (fine_rate, daily) != (
-            bill["fine_centavos"],
-            bill["daily_interest_centavos"],
-        )
         bill = {**bill, "fine_centavos": fine_rate, "daily_interest_centavos": daily}
     total, fine, interest, error, late = price(bill, settlement, charge_from)
     error = fault or error
@@ -139,5 +134,7 @@ def quote(
     }
     if reviewed_id is not None:
         # A zero applied fine or interest can conceal a different nominal rate or date.
-        result["terms_changed"] = rates_changed or original_start != charge_from
+        result["terms_changed"] = (
+            not bill["late_terms_verified"] or original_start != charge_from
+        )
     return result

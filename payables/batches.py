@@ -133,11 +133,11 @@ def valid_binding(conn, b, *, before_send=False):
                 live.type=q.rail AND NOT live.is_historical_import
                 AND live.payee_document=q.payee_document AND live.due_date=q.due_date
                 AND live.amount_centavos=q.principal_centavos
+                AND coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
                 AND live.daily_interest_centavos=q.daily_interest_centavos
                 AND coalesce(q.charge_from,q.due_date)=public.boleto_charge_date(q.due_date,q.settlement_date)
-                AND (q.settlement_date<=coalesce(q.charge_from,q.due_date) OR (
-                    coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
-                    AND live.fine_centavos=q.fine_centavos))
+                AND (q.settlement_date<=coalesce(q.charge_from,q.due_date)
+                    OR live.fine_centavos=q.fine_centavos)
             ))) IS TRUE)
         FROM payments p JOIN payment_batches b USING (company_id,batch_id)
         JOIN bills live USING (company_id,bill_id)

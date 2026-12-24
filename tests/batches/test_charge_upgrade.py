@@ -109,16 +109,22 @@ def _open_code(index):
 
 
 @pytest.mark.parametrize(
-    "batch_amount,single_amount,daily",
-    [(1999, 10001, 3), (25, 25, 0)],  # At 25 only the nominal fine changes.
+    "batch_amount,single_amount,daily,verified_first",
+    [
+        (1999, 10001, 3, None),
+        (25, 25, 0, None),  # At 25 only the nominal fine changes.
+        pytest.param(25, 25, 0, True, id="verified-first"),
+        pytest.param(25, 25, 0, False, id="unverified-first"),
+    ],
 )
 def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
-    legacy, sends, batch_amount, single_amount, daily
+    legacy, sends, batch_amount, single_amount, daily, verified_first
 ):
     conn, dsn = legacy
     run = Run(conn, dsn)
     run.policy("none")
     now = run.now
+    bill_ids = []
     for code, amount, due in (
         (_open_code(1), batch_amount, "2026-12-24"),
         (_open_code(2), batch_amount, "2026-12-24"),
@@ -135,6 +141,7 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
             payee_document="00000000000004",
         )
         assert saved.status_code == 200, saved.text
+        bill_ids.append(saved.json["bill_id"])
 
     pid = saved.json["payment_id"]  # The last draft is reserved individually.
     # Before 032 an on-time review recorded the typed bill's placeholder rates.
@@ -162,6 +169,12 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
             FROM payments p JOIN bills b USING (company_id,bill_id) WHERE NOT b.late_terms_verified""",
             {"pid": pid},
         )
+        if verified_first is not None:
+            conn.execute(
+                """UPDATE bills SET late_terms_verified=true, fine_centavos=0,
+                       daily_interest_centavos=0 WHERE bill_id=%s""",
+                (bill_ids[0],),
+            )
         conn.execute("""
             UPDATE payments p SET review_quote_id=q.quote_id FROM registry_quotes q
             WHERE p.payment_id=q.payment_id
@@ -174,6 +187,13 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
         available = reservation.funds(conn, COMPANY, p["total"], now.date())
         single = reservation.claim(conn, p, now, available)
         first, second = _release_batch(conn, now)
+        if verified_first is not None:
+            (verified_pid,) = conn.execute(
+                "SELECT payment_id FROM payments WHERE batch_id='legacy' AND bill_id=%s",
+                (bill_ids[0],),
+            ).fetchone()
+            if (first.payment_id == verified_pid) != verified_first:
+                first, second = second, first
 
     with conn.transaction():
         db.migrate(conn)
@@ -190,15 +210,21 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
                 assert not sends
 
     assert conn.execute("""
-        SELECT q.quote_centavos,q.fine_centavos,q.daily_interest_centavos,q.charge_from,
+        SELECT p.payment_id,q.quote_centavos,q.fine_centavos,q.daily_interest_centavos,q.charge_from,
                a.decision,p.attempted_at_sp,l.entry_type,l.amount_centavos
         FROM payments p JOIN registry_quotes q ON q.quote_id=p.review_quote_id
         JOIN adapter_acceptance a ON a.idempotency_key=p.idempotency_key
         JOIN ledger_entries l ON l.payment_id=p.payment_id
-        ORDER BY q.quote_centavos,p.payment_id,l.entry_type
+        ORDER BY p.payment_id,l.entry_type
     """).fetchall() == [
-        (amount, 0, 0, None, "FENCED_UNSENT", None, kind, amount)
-        for amount in (batch_amount, batch_amount, single_amount)
+        (claim_id, amount, 0, 0, None, "FENCED_UNSENT", None, kind, amount)
+        for claim_id, amount in sorted(
+            [
+                (first.payment_id, batch_amount),
+                (second.payment_id, batch_amount),
+                (pid, single_amount),
+            ]
+        )
         for kind in ("HOLD", "RELEASE")
     ]
     assert conn.execute(
