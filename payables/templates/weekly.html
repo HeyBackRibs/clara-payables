@@ -6,7 +6,7 @@
   <span>{{ bill.payee_document|document }} · {{ bill.source|capitalize }}</span>
 {%- endmacro %}
 {% set quoted = review and not review.stale and not error %}
-<p class="results">Review boleto amounts for a payment date. This saves a draft only. No funds are reserved and no payments are scheduled.</p>
+<p class="results">Review saves a draft only. No funds are reserved and no payments are scheduled.{% if not execution_enabled %} Batch submission is paused because payment execution is disabled.{% endif %}</p>
 <form class="week-picker" action="/weekly" method="get">
   <label>Week containing<input type="date" name="week_start" value="{{ week_start }}" required></label>
   <button class="control">View week</button>
@@ -33,6 +33,8 @@
       {% if review.total_centavos is not none %}
         <strong>Review saved</strong>
         <span class="review-total">Total <strong>{{ review.total_centavos|brl }}</strong></span>
+        <button class="primary" id="submit-batch" type="button" aria-haspopup="dialog" data-batch="{{ review.batch_id }}" {% if not execution_enabled or requested_date != today %}disabled{% endif %}>Submit Batch</button>
+        {% if requested_date != today %}<span>Only batches with today’s payment date in São Paulo can be submitted.</span>{% endif %}
       {% else %}
         <strong>Review incomplete</strong>
         {% if review.quotes|length != selected|length or review.quotes.values()|selectattr('quote_centavos', 'none')|first is defined %}

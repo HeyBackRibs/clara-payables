@@ -23,6 +23,8 @@ function updateSelection() {
 function invalidate() {
   if (!results.length || results[0].hidden) return;
   for (const result of results) result.hidden = true;
+  const batch = document.getElementById('submit-batch');
+  if (batch) batch.disabled = true;
   document.getElementById('review-again').hidden = false;
 }
 
@@ -34,11 +36,13 @@ form.addEventListener('change', event => {
   updateSelection();
 });
 date.addEventListener('input', invalidate);
+document.querySelector('.week-picker input').addEventListener('input', invalidate);
 form.addEventListener('submit', event => {
   if (submit.disabled) {
     event.preventDefault();
     return;
   }
+  invalidate();
   form.setAttribute('aria-busy', 'true');
   submit.disabled = true;
   submit.textContent = 'Reviewing…';

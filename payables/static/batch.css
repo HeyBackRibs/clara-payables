@@ -1,0 +1,24 @@
+/* Hallmark · component: batch review · genre: modern-minimal · theme: Cobalt
+ * states: default · hover · focus · active · disabled · loading · error · success
+ * Hallmark · pre-emit critique: P5 H5 E4 S5 R5 V4 */
+tr[data-batch] { cursor: pointer; }
+#batch-dialog fieldset { overflow-wrap: anywhere; }
+#batch-items { padding: 0; margin: 0 0 var(--space-md); }
+#batch-items li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-xs) var(--space-sm);
+  border-top: 1px solid var(--color-rule);
+  padding-top: var(--space-sm);
+}
+#batch-items span { grid-column: 1 / -1; justify-self: start; }
+#batch-items span:not(.status) { font-size: 0.8125rem; color: var(--color-muted); }
+#batch-dialog form { margin-top: var(--space-md); grid-template-columns: minmax(0, 1fr); }
+#batch-dialog [aria-invalid="true"] { border-color: var(--color-error); }
+#batch-mock-code { font: 600 1.125rem var(--font-code); letter-spacing: 0.12em; color: var(--color-ink); }
+#cancel-batch, #reject-batch button { color: var(--color-error); }
+@media (max-width: 32rem) {
+  #batch-items li { grid-template-columns: minmax(0, 1fr); }
+  #batch-terms { grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); }
+  #batch-terms dd { text-align: left; margin-bottom: var(--space-xs); }
+}
