@@ -268,11 +268,6 @@ def test_rollover_reprices_after_cutoff_and_never_rounds_large_amounts(
     client: FlaskClient, db: Connection, saved: dict
 ) -> None:
     form = {**NOW, "draft_id": saved["draft_id"]}
-    db.execute("""
-        INSERT INTO provider_calendar VALUES
-        ('2026-12-18', true, '08:00', '18:00', '17:00', 'America/Sao_Paulo')
-    """)
-    db.commit()
     client.application.config["QUOTE_CLOCK"] = lambda: datetime(
         2026, 12, 18, 16, tzinfo=UTC
     )

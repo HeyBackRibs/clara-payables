@@ -2,9 +2,9 @@
 
 Local demo of one Clara Conta workspace and a separate historical CSV importer.
 Pay Now uses a private mock registry and simulated funds only. Execution is off
-by default. The seeded calendar,
-business hours and cutoffs are synthetic examples in `America/Sao_Paulo`, not
-provider figures.
+by default. The demo uses the supplied August–December 2026 business days
+and boleto cutoffs in `America/Sao_Paulo`. The 08:00–18:00 business hours
+and four January rollover dates are simulated.
 
 ## Start the demo
 
@@ -201,8 +201,13 @@ money. No funds are reserved. Every review fetches a new quote.
 
 **Schedule Date** appears only when both the global and company
 `ap_scheduled_payments_enabled` flags are on. Choose a future São Paulo
-date. The provider calendar covers 21 December 2026 through 4 January
-2027. A missing date blocks review. On a business day, the cutoff is
+date. The demo calendar covers 1 August 2026 through 4 January 2027.
+Run `uv run python -m payables init` to extend the original 15-day demo
+calendar. This also makes 31 December a business day. `init` leaves
+custom calendars intact, even if you loaded one before creating the
+demo company. Verify existing rows as well as gaps against your provider:
+the supplied 31 December row is **open until 17:00 São Paulo**, not closed.
+On a business day, the cutoff is
 inclusive. After it or on a closed day the quote uses the next business
 day. Interest counts calendar days, including weekends. The sample XML
 settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three

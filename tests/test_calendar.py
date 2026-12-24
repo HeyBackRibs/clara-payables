@@ -27,6 +27,23 @@ def test_local_decision_date_and_inclusive_cutoff(db: Connection) -> None:
         resolve(db, today, midnight.replace(tzinfo=None))
 
 
+def test_provider_calendar_boundaries_and_year_end_cutoff(db: Connection) -> None:
+    seed(db)
+    before = datetime(2026, 7, 31, 10, tzinfo=SP)
+    with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
+        resolve(db, before.date(), before)
+
+    saturday = datetime(2026, 8, 1, 10, tzinfo=SP)
+    assert resolve(db, saturday.date(), saturday)[0] == date(2026, 8, 3)
+    holiday = datetime(2026, 9, 7, 10, tzinfo=SP)
+    assert resolve(db, holiday.date(), holiday)[0] == date(2026, 9, 8)
+
+    cutoff = datetime(2026, 12, 31, 17, tzinfo=SP)
+    assert resolve(db, cutoff.date(), cutoff)[0] == cutoff.date()
+    late = cutoff + timedelta(seconds=1)
+    assert resolve(db, cutoff.date(), late)[0] == date(2027, 1, 4)
+
+
 def test_holiday_and_weekend_follow_only_the_consulted_rows(db: Connection) -> None:
     seed(db)
     holiday = date(2026, 12, 25)

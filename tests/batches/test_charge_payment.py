@@ -1,6 +1,7 @@
 import pytest
 
 TYPED = "00190000330000000000000000000000116700000001999"
+EARLIER = "00190000330000000000000000000000516560000001999"
 SATURDAY = "00190000330000000000000000000000716720000010001"
 QUOTE = "/mock-registry/boletos/quote"
 
@@ -37,29 +38,44 @@ def _paid_once(db, sends, pid, principal, fine, interest, total):
 
 
 @pytest.mark.parametrize(
-    "verified, fine, daily, interest, total",
-    [(False, 40, 1, 4, 2043), (True, 0, 0, 0, 1999)],
+    "code, due, pay_day, days_late, verified, fine, daily, interest, total",
+    [
+        (TYPED, "2026-12-24", 28, 4, False, 40, 1, 4, 2043),
+        (TYPED, "2026-12-24", 28, 4, True, 0, 0, 0, 1999),
+        (EARLIER, "2026-12-10", 24, 14, False, 40, 1, 14, 2053),
+    ],
 )
 def test_overdue_typed_boleto_pays_registry_terms_once(
-    run, db, sends, verified, fine, daily, interest, total
+    run,
+    db,
+    sends,
+    code,
+    due,
+    pay_day,
+    days_late,
+    verified,
+    fine,
+    daily,
+    interest,
+    total,
 ):
     run.policy("none")
-    run.now = run.now.replace(day=28)
+    run.now = run.now.replace(day=pay_day)
     draft = run.post("/drafts").json["draft_id"]
-    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=TYPED)
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=code)
     assert lookup.json["bill"] is None
-    saved = _save(run, draft, TYPED, "19,99", "2026-12-24")
+    saved = _save(run, draft, code, "19,99", due)
     if verified:
         db.execute(
             "UPDATE bills SET late_terms_verified=true WHERE bill_id=%s",
             (saved["bill_id"],),
         )
         db.commit()
-    review = {"draft_id": draft, "canonical_payment_code": TYPED, "timing": "now"}
+    review = {"draft_id": draft, "canonical_payment_code": code, "timing": "now"}
     forged = run.post(QUOTE, **review, fine_centavos="1", daily_interest_centavos="9")
     assert (forged.status_code, forged.json["error"]) == (400, "INVALID_FORM")
     quote = run.post(QUOTE, **review).json
-    assert (quote["days_late"], quote["quote_centavos"]) == (4, str(total))
+    assert (quote["days_late"], quote["quote_centavos"]) == (days_late, str(total))
     assert db.execute(
         """SELECT late_terms_verified, fine_centavos, daily_interest_centavos
            FROM bills WHERE bill_id=%s""",
@@ -78,7 +94,7 @@ def test_overdue_typed_boleto_pays_registry_terms_once(
             code=otp["mock_code"],
         )
         assert paid.json["status"] == "PAID"
-    _paid_once(db, sends, pid, 1999, fine, interest, total)
+        _paid_once(db, sends, pid, 1999, fine, interest, total)
 
 
 @pytest.fixture
