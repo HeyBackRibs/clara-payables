@@ -1,5 +1,6 @@
 """Deliver committed local observations without exporting restricted source data."""
 
+import json
 import re
 from datetime import date, datetime
 
@@ -483,7 +484,13 @@ def _valid(conn, event):
 
 def _consume(conn, event):
     event_id = event["event_id"]
-    if not _valid(conn, event):
+    try:
+        event["payload"] = json.loads(event["payload"])
+    except (ValueError, RecursionError, OverflowError):
+        valid = False
+    else:
+        valid = _valid(conn, event)
+    if not valid:
         reason = "INVALID_EVENT"
     else:
         inserted = conn.execute(
@@ -516,7 +523,7 @@ def publish(dsn=None, *, limit=100) -> int:
         raise ValueError("limit must be a positive integer")
     with connect(dsn) as source, source.cursor(row_factory=dict_row) as rows:
         rows.execute(
-            """SELECT event_id, company_id, batch_id, event_name, business_key, payload,
+            """SELECT event_id, company_id, batch_id, event_name, business_key, payload::text,
                       CASE WHEN occurred_at_sp >= timestamptz '0001-01-01 00:00:00'
                              AND occurred_at_sp < timestamptz '10000-01-01 00:00:00+00'
                            THEN occurred_at_sp END AS occurred_at_sp

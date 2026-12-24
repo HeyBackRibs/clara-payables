@@ -174,6 +174,38 @@ def test_distinct_same_rail_payments_conflict_even_across_weeks(offset, active):
     assert [week["active"] for week in report["weekly"][:2]] == active
 
 
+@pytest.mark.parametrize(
+    "offset, active",
+    [
+        (-1, [UNKNOWN, 0]),
+        (90, [UNKNOWN, 0]),
+        (7, [UNKNOWN, UNKNOWN]),
+        (1, [1, 0]),
+        (None, [UNKNOWN, UNKNOWN]),
+    ],
+)
+def test_unknown_source_can_compete_with_confirmed_payment(offset, active):
+    rival = _paid("a", payment_id="p2", paid_from=None)
+    if offset is None:
+        rival["settled_at_sp"] = None
+    else:
+        rival["settled_at_sp"] += timedelta(days=offset)
+    bills = [_bill("a", 10)]
+    payments = [rival, _paid("a")]
+    report = adoption({"a"}, bills, payments, START, END, AS_OF, [])
+    assert report["observed"]["paid_centavos"] == 10
+    assert report["eligible"]["paid_centavos"] == 10
+    assert report["settled"] is None
+    assert [week["active"] for week in report["weekly"][:2]] == active
+
+    bills.append(_bill("a", 20, bill_id="other"))
+    payments.append(_paid("a", bill_id="other", payment_id="p3"))
+    report = adoption({"a"}, bills, payments, START, END, AS_OF, [])
+    assert report["weekly"][0]["active"] == 1
+    assert report["weekly"][1]["active"] == active[1]
+    assert report["settled"] is None
+
+
 def test_independent_payment_resolves_only_its_own_week():
     bills = [_bill("a", 10), _bill("a", 20, bill_id="other")]
     payments = [

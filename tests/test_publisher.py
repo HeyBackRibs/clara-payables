@@ -105,6 +105,33 @@ def test_disallowed_fields_values_and_keys_stay_in_restricted_outbox(db):
     )
 
 
+def test_oversized_json_integer_does_not_block_neighbor_or_replay(db):
+    seed(db)
+    dashboard.record_view(db, COMPANY, "admin", "drafts", 0)
+    good = db.execute("SELECT event_id FROM outbox_events").fetchone()[0]
+    bad = uuid4()
+    db.execute(
+        """INSERT INTO outbox_events
+           SELECT %s,company_id,NULL,event_name,%s,occurred_at_sp - interval '1 second',
+                  jsonb_set(payload,'{pending_count}',repeat('9',5000)::jsonb),NULL
+           FROM outbox_events""",
+        (bad, f"{COMPANY}:{bad}"),
+    )
+    db.execute("""CREATE TRIGGER crash BEFORE UPDATE ON outbox_events
+                  FOR EACH STATEMENT EXECUTE FUNCTION reject_mutation()""")
+    db.commit()
+    with pytest.raises(errors.CheckViolation):
+        publish()
+    db.execute("DROP TRIGGER crash ON outbox_events")
+    db.commit()
+    assert publish() == 2
+    assert publish() == 0
+    assert db.execute("SELECT event_id FROM report_events").fetchall() == [(good,)]
+    assert db.execute("SELECT * FROM event_quarantine").fetchall() == [
+        (bad, "INVALID_EVENT")
+    ]
+
+
 def test_out_of_range_timestamp_does_not_block_valid_neighbor(db):
     seed(db)
     dashboard.record_view(db, COMPANY, "admin", "drafts", 0)

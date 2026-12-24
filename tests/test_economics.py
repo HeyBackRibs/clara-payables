@@ -200,6 +200,18 @@ def test_conflicting_close_or_ledger_copy_is_not_additional_evidence(evidence):
     assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
 
 
+@pytest.mark.parametrize("position", [0, -1])
+def test_post_window_entry_cannot_reuse_opening_funding_id(evidence, position):
+    ledger = evidence["ledger"]
+    funding = ledger[-2]
+    ledger.insert(position, dict(funding, created_at_sp="2026-04-01T03:00:00Z"))
+    result = _report(evidence)
+    assert result["avg_float_balance_brl"] == _UNKNOWN
+    assert result["float_yield_revenue_brl"] == _UNKNOWN
+    assert result["settled_tpv_brl"] == "6000.00"
+    assert result[_COGS] == "3.00"
+
+
 def test_verified_zero_is_not_missing(evidence):
     evidence["attribution_bps"] = 0
     evidence["costs"] = [dict(evidence["costs"][0], amount_centavos=0)]

@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -107,6 +108,37 @@ def test_pilot_replay_preserves_source_units_and_local_time(
         """SELECT pix_available, boleto_cutoff_time::text, business_close_time
            FROM history.provider_calendar"""
     ).fetchone() == (True, "17:00:00", None)
+
+
+@pytest.mark.parametrize("declare_again", [False, True])
+def test_snapshot_cannot_be_extended_or_replaced(db, pilot, declare_again):
+    through = date(2026, 3, 31)
+    payments = pilot / "payments.csv"
+    payments.write_text(
+        payments.read_text().replace("unknown,,mobile", "failed,,mobile")
+    )
+    with (pilot / "companies.csv").open("a") as file:
+        for i in range(38):
+            file.write(f"co-{i},{i},tech,small,1,none,no\n")
+    expected = import_history(db, pilot, through=through)
+    db.commit()
+    declared = through if declare_again else None
+    assert import_history(db, pilot, through=declared) == expected
+    db.commit()
+    requests = pilot / "requests.csv"
+    original = requests.read_text()
+    for replacement in ("new,Customer Happiness", "r,Sales"):
+        requests.write_text(original.replace("r,Customer Happiness", replacement))
+        with pytest.raises(ValueError, match="new database"):
+            import_history(db, pilot, through=declared)
+        db.commit()
+        assert db.execute(
+            "SELECT request_id,source_team FROM history.requests"
+        ).fetchall() == [("r", "customer_happiness")]
+        assert not db.execute("SELECT 1 FROM history.quarantine").fetchall()
+        assert db.execute(
+            "SELECT through_date FROM history.snapshot_coverage"
+        ).fetchall() == [(through,)]
 
 
 @pytest.mark.parametrize("owner", ["b", "missing"])

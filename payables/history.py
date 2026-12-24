@@ -269,26 +269,29 @@ def import_history(
                     )
             except (OSError, UnicodeError, csv.Error) as error:
                 raise ValueError(f"Cannot read {source}.csv") from error
-        if through is not None:
-            if through >= datetime.now(SP).date():
+        original = conn.execute(
+            "SELECT through_date,row_counts FROM history.snapshot_coverage"
+        ).fetchone()
+        if original or through is not None:
+            if through is not None and through >= datetime.now(SP).date():
                 raise ValueError("Coverage must end on a completed São Paulo day")
-            counts = {
-                source: values["accepted_rows"] for source, values in report.items()
-            }
-            if counts == history_counts(conn) and not any(
-                v["quarantined_rows"] for v in report.values()
-            ):
-                original = conn.execute(
-                    "SELECT through_date,row_counts FROM history.snapshot_coverage"
+            counts = {name: rows["accepted_rows"] for name, rows in report.items()}
+            clean = (
+                counts == history_counts(conn)
+                and not conn.execute(
+                    "SELECT 1 FROM history.quarantine LIMIT 1"
                 ).fetchone()
-                if original is None:
-                    conn.execute(
-                        "INSERT INTO history.snapshot_coverage (through_date,row_counts) VALUES (%s,%s)",
-                        (through, Jsonb(counts)),
-                    )
-                elif original != (through, counts):
+            )
+            if original:
+                # Even an import with no date must not append to a sealed snapshot.
+                if not clean or original != (through or original[0], counts):
                     raise ValueError(
                         "Use a new database for another reporting snapshot"
                     )
+            elif clean:
+                conn.execute(
+                    "INSERT INTO history.snapshot_coverage (through_date,row_counts) VALUES (%s,%s)",
+                    (through, Jsonb(counts)),
+                )
         conn.execute("SET LOCAL history.importing = 'off'")
     return report

@@ -76,15 +76,19 @@ def _float_days(companies, evidence, start, end):
     # Include opening funding and pre-window holds. Resolve timestamp ties in ledger order.
     order = ("FUNDING", "HOLD", "DEBIT", "RELEASE", "REVERSAL")
     entries = {}
+    outside = set()
     for company, at, row in _rows(companies, evidence.get("ledger"), "created_at_sp"):
+        key = row.get("entry_id")
         if at.date() > end:
+            if _text(key):
+                outside.add(key)
             continue
         # Later days cover earlier post-close entries, but not the last day's.
         if at.date() == end:
             close = closes.get((company, end))
             if close and at > close[0]:
                 raise ValueError
-        key, kind = row.get("entry_id"), row.get("entry_type")
+        kind = row.get("entry_type")
         payment, amount = row.get("payment_id"), row.get("amount_centavos")
         if not _text(key) or not _amount(amount) or not amount or kind not in order:
             raise ValueError
@@ -95,6 +99,8 @@ def _float_days(companies, evidence, start, end):
         entry = at, order.index(kind), company, payment, amount
         if entries.setdefault(key, entry) != entry:
             raise ValueError
+    if not outside.isdisjoint(entries):
+        raise ValueError
 
     posted, held = Counter(), Counter()
     states = {}

@@ -65,7 +65,7 @@ def adoption(
     principal = _unique(companies, bills, "bill_id")
     active = [set() for _ in range(0, (end - start).days + 1, 7)]
     uncertain = [set() for _ in active]
-    paid, unconfirmed = {}, set()
+    paid, unconfirmed = {}, {}
     settled = []
     complete = True
     for payment in _unique(companies, payments, "payment_id").values():
@@ -79,7 +79,7 @@ def adoption(
         if stamp is not None and stamp > as_of:
             continue
         if stamp is None:
-            unconfirmed.add(key)
+            unconfirmed.setdefault(key, set()).add(None)
             complete = False
             for week in uncertain:
                 week.add(company)
@@ -91,7 +91,7 @@ def adoption(
                 (index, payment["rail"], payment["amount_centavos"])
             )
         else:
-            unconfirmed.add(key)
+            unconfirmed.setdefault(key, set()).add(index)
             if index is not None:
                 uncertain[index].add(company)
                 complete = False
@@ -99,8 +99,9 @@ def adoption(
     for key, confirmations in paid.items():
         company, _ = key
         index, rail, amount = confirmations[0]
-        if len(confirmations) > 1:
+        if len(confirmations) > 1 or key in unconfirmed:
             weeks = {week for week, _, _ in confirmations}
+            weeks.update(unconfirmed.get(key, ()))
             if weeks == {None}:
                 continue
             complete = False

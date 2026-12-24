@@ -1,6 +1,6 @@
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -9,9 +9,11 @@ from payables.__main__ import main
 from payables.calendar import SP
 from payables.history import import_history
 from payables.pilot import _themes, html_report, report
+from payables.publisher import publish
 from payables.seed import seed
-from tests import test_funnel, test_pilot_headers
+from tests import test_authorization, test_funnel, test_pilot_headers
 
+authorization_client = test_authorization.client
 pilot_export = test_pilot_headers.pilot
 
 
@@ -179,6 +181,18 @@ def test_html_shows_exact_target_despite_rounding():
     )
     assert "8.00 h" in html and "Approval target</dt><dd>Missed" in html
     assert "Conversion target</dt><dd><em>Unavailable" in html
+
+
+def test_requester_cancellation_closes_individual_approval(authorization_client, db):
+    payment = test_authorization._pending(authorization_client)
+    path = f"/payments/{payment['payment_id']}/cancel"
+    assert test_authorization._post(authorization_client, path)["status"] == "CANCELED"
+    publish()
+    now = test_authorization.NOW
+    with patch("payables.pilot.datetime") as clock:
+        clock.now.return_value = now + timedelta(days=1)
+        week = report(db, now.date(), workspace=True)["workflow"][-1]
+    assert (week["canceled"], week["rejected"], week["pending"]) == (1, 0, 0)
 
 
 def test_workflow_waits_for_delivery_and_keeps_abandonment(db, capsys):
