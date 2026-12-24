@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from flask import request, request_started
 from psycopg import sql
 
 from payables import dispatch
@@ -76,6 +77,47 @@ def test_restart_moves_past_permanent_timeout(run, db, database_url):
     assert _statuses(db) == [("PROCESSING", "PROCESSING")] * 2
     sweep(database_url, clock=lambda: run.now, limit=1)
     assert _statuses(db) == [("PROCESSING", "PROCESSING"), ("PAID", "SETTLED")]
+
+
+def test_crash_during_first_lookup_resumes_at_next_payment(
+    run, db, database_url, sends
+):
+    class ProcessExit(BaseException):
+        pass
+
+    run.policy("none")
+    _pending(run, "bill-1")
+    _pending(run, "bill-2")
+    (held,), (paid,) = db.execute(
+        "SELECT idempotency_key FROM payments ORDER BY payment_id"
+    ).fetchall()
+    db.execute(
+        "INSERT INTO mock_payment_updates (idempotency_key, outcome) VALUES (%s, 'PAID')",
+        (paid,),
+    )
+    db.commit()
+    lookups = []
+
+    def interrupt(sender, **kwargs):
+        if request.method == "GET":
+            lookups.append(request.path)
+            if len(lookups) == 1:
+                raise ProcessExit
+
+    with request_started.connected_to(interrupt):
+        with pytest.raises(ProcessExit):
+            sweep(database_url, clock=lambda: run.now)
+        sweep(database_url, clock=lambda: run.now)
+
+    assert lookups[:2] == [
+        f"/mock-registry/boletos/status/{held}",
+        f"/mock-registry/boletos/status/{paid}",
+    ]
+    assert _statuses(db) == [("PROCESSING", "PROCESSING"), ("PAID", "SETTLED")]
+    assert db.execute("""
+        SELECT entry_type FROM ledger_entries WHERE payment_id IS NOT NULL ORDER BY payment_id, entry_type
+    """).fetchall() == [("HOLD",), ("DEBIT",), ("HOLD",)]
+    assert len(sends) == 2
 
 
 @pytest.mark.parametrize("ready", [False, True])

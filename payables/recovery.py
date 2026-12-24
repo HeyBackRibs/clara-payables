@@ -36,25 +36,23 @@ class RecoveryError(Exception):
 
 
 def _page(dsn, queue, query, limit):
-    # Commit the rotating position before any registry I/O. This is not a claim.
+    # Commit each position immediately before its item, even on a short page.
+    # This is not a claim: no transaction or lock spans the registry call.
     with connect(dsn) as conn:
-        conn.execute("SET LOCAL lock_timeout='2s'")
-        cursor = conn.execute(
-            """INSERT INTO recovery_cursors(company_id,queue) VALUES (%s,%s)
-               ON CONFLICT DO NOTHING""",
-            (_COMPANY, queue),
-        )
-        (last,) = cursor.execute(
-            "SELECT last_id FROM recovery_cursors WHERE company_id=%s AND queue=%s FOR UPDATE",
+        conn.autocommit = True
+        conn.execute("SET lock_timeout='2s'")
+        position = conn.execute(
+            "SELECT last_id FROM recovery_cursors WHERE company_id=%s AND queue=%s",
             (_COMPANY, queue),
         ).fetchone()
-        rows = conn.execute(query, (_COMPANY, last, limit)).fetchall()
-        if rows:
+        last = position[0] if position else ""
+        for row in conn.execute(query, (_COMPANY, last, limit)):
             conn.execute(
-                "UPDATE recovery_cursors SET last_id=%s WHERE company_id=%s AND queue=%s",
-                (rows[-1][0], _COMPANY, queue),
+                """INSERT INTO recovery_cursors(company_id,queue,last_id) VALUES (%s,%s,%s)
+                   ON CONFLICT (company_id,queue) DO UPDATE SET last_id=excluded.last_id""",
+                (_COMPANY, queue, row[0]),
             )
-    return rows
+            yield row
 
 
 def _finalize(dsn, bid):
@@ -76,23 +74,21 @@ def sweep(dsn=None, *, clock=None, limit=25):
     with registry.application.app_context():
         for queue, query in (("payment", _PAYMENTS), ("batch", _BATCHES)):
             try:
-                rows = _page(dsn, queue, query, limit)
+                for row in _page(dsn, queue, query, limit):
+                    try:
+                        if queue == "payment":
+                            pid, key, bid = row
+                            dispatch.reconcile(
+                                dsn, registry, _COMPANY, pid, key, batch_id=bid
+                            )
+                        else:
+                            _finalize(dsn, row[0])
+                    except (psycopg.Error, ValueError, OSError) as exc:
+                        # Never print provider payloads, keys or database error details.
+                        _log.error("Recovery %s failed: %s", queue, type(exc).__name__)
+                        failed += 1
             except psycopg.Error as exc:
                 _log.error("Recovery %s selection failed: %s", queue, exc.sqlstate)
                 failed += 1
-                continue
-            for row in rows:
-                try:
-                    if queue == "payment":
-                        pid, key, bid = row
-                        dispatch.reconcile(
-                            dsn, registry, _COMPANY, pid, key, batch_id=bid
-                        )
-                    else:
-                        _finalize(dsn, row[0])
-                except (psycopg.Error, DecisionError) as exc:
-                    # Never print provider payloads, keys or database error details.
-                    _log.error("Recovery %s failed: %s", queue, type(exc).__name__)
-                    failed += 1
     if failed:
         raise RecoveryError(f"Recovery had {failed} failure(s); inspect and run again.")
