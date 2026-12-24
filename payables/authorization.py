@@ -47,7 +47,8 @@ def payment(conn, company, payment_id, *, batch_id=None):
                    WHEN p.submitted_at_sp IS NULL THEN c.approver_user_id ELSE p.designated_approver_id END
                LEFT JOIN installments s ON s.company_id=b.company_id AND s.installment_id=b.installment_id
                LEFT JOIN invoices i ON i.company_id=s.company_id AND i.invoice_id=s.invoice_id
-               LEFT JOIN payment_drafts d ON d.company_id=p.company_id AND d.payment_id=p.payment_id
+               LEFT JOIN payment_drafts d ON d.company_id=p.company_id AND d.payment_id=
+                   CASE WHEN p.is_noon_retry THEN p.supersedes_payment_id ELSE p.payment_id END
                LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
                LEFT JOIN payment_otp o ON o.company_id=p.company_id AND o.payment_id=p.payment_id
                WHERE p.company_id=%s AND p.payment_id=%s AND p.batch_id IS NOT DISTINCT FROM %s
@@ -81,6 +82,8 @@ def details(p, now):
         "approval_rule": p["rule"],
         "rejection_code": p["rejection_code"],
         "is_scheduled": p["scheduled"],
+        "schedule_enabled": p["schedule_enabled"],
+        "schedule_paused": p["schedule_paused"],
         "execution_enabled": p["execution_enabled"],
         "locked": bool(p["locked_until_sp"] and p["locked_until_sp"] > now),
     }
@@ -118,7 +121,7 @@ def require_unreserved(conn, p, error="PAYMENT_RESERVED"):
         raise DecisionError(error)
 
 
-def _lock_review(conn, p, action, scheduled_enabled):
+def _lock_review(conn, p, action):
     if p["rule"] not in ("none", "one_approver"):
         raise DecisionError("UNSUPPORTED_APPROVAL_POLICY")
     if action == "submit":
@@ -141,8 +144,10 @@ def _lock_review(conn, p, action, scheduled_enabled):
     if p["reviewed_code"] != p["canonical_payment_code"]:
         raise DecisionError("TERMS_CHANGED")
     require_unreserved(conn, p)
-    if p["scheduled"] and not scheduled_enabled:
+    if p["scheduled"] and not p["schedule_enabled"]:
         raise DecisionError("SCHEDULING_DISABLED")
+    if p["schedule_paused"] and p["execution_enabled"]:
+        raise DecisionError("REVIEW_REQUIRED")
     return eligible_bill(conn, p)
 
 
@@ -185,7 +190,9 @@ def check_terms(conn, p, action, bill, now, audit):
     except ValueError as exc:
         raise DecisionError("CALENDAR_UNAVAILABLE") from exc
     audit["effective"] = effective
-    if effective != p["settlement"] or (p["scheduled"] and effective <= now.date()):
+    if effective != p["settlement"] or (
+        action in ("submit", "approve") and p["scheduled"] and effective <= now.date()
+    ):
         raise DecisionError("TERMS_CHANGED")
     if effective > bill["due_date"] and not bill["late_terms_verified"]:
         raise DecisionError("LATE_TERMS_UNKNOWN")
@@ -319,7 +326,7 @@ def _record(conn, p, action, digest, now):
     return "AUTHORIZED" if final and not p["scheduled"] else status
 
 
-def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
+def authorize(conn, p, user, operation, form, audit):
     action = form.get("action")
     company, pid = p["company_id"], p["payment_id"]
     challenge = form.get("challenge_id", "")
@@ -345,7 +352,7 @@ def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
     ):
         raise DecisionError("REVIEW_REQUIRED")
     try:
-        bill = _lock_review(conn, p, action, scheduled_enabled)
+        bill = _lock_review(conn, p, action)
         # Waiting for a membership or payment lock can cross expiry or cutoff.
         audit["at"] = now = decision_time()
         if p["locked_until_sp"] and p["locked_until_sp"] > now:
@@ -359,6 +366,8 @@ def authorize(conn, p, user, operation, form, scheduled_enabled, audit):
     # A code shown for rehearsal must never authorize a send after a flag change.
     execute = immediate and p["execution_enabled"]
     intent = f"pay:{digest}" if execute else digest
+    if p["scheduled"]:
+        intent = f"schedule:{p['execution_enabled']}:{p['schedule_paused']}:{digest}"
     if operation == "code":
         issued = otp.issue(
             conn, company, pid, user, action, p["review_quote_id"], intent, now

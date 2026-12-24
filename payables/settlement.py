@@ -8,6 +8,7 @@ from psycopg import sql
 from .balances import balance
 from .calendar import SP
 from .capture import _event
+from .schedule_rules import eligible_retry
 
 
 def _attempt(p):
@@ -229,6 +230,8 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None, available=None):
     provider = status
     if decision == "FENCED_UNSENT":
         provider = None if p["dispatch_state"] == "RESERVED_UNSENT" else decision
+    elif decision == "ACCEPTED" and eligible_retry(p, now, outcome):
+        status = "RETRY_SCHEDULED"
 
     # Resolution needs the immutable observation first; measure the ledger only after posting.
     observation = _append(
@@ -241,11 +244,15 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None, available=None):
         settled,
         quote,
     )
+    # A stop can precede the first definitive reply for an accepted send.
+    pause_retry = status == "RETRY_SCHEDULED" and not (
+        p["execution_enabled"] and p["schedule_enabled"]
+    )
     conn.execute(
         """UPDATE payments SET status=%s, rejection_code=%s, settled_at_sp=%s,
-           dispatch_state='TERMINAL'
+           dispatch_state='TERMINAL', schedule_paused=schedule_paused OR %s
            WHERE company_id=%s AND payment_id=%s AND status='PROCESSING'""",
-        (status, error, settled, company, pid),
+        (status, error, settled, pause_retry, company, pid),
     )
     _post(conn, p, now, "DEBIT" if paid else "RELEASE", available)
     _logged(conn, p, now, observation)
@@ -283,7 +290,7 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None, available=None):
 
 
 UNRESOLVED_MEMBER = sql.SQL(
-    "p.status NOT IN ('PAID','REVERSED','FAILED') OR p.dispatch_state IS DISTINCT FROM 'TERMINAL'"
+    "p.status NOT IN ('PAID','REVERSED','FAILED','CANCELED') OR p.dispatch_state IS DISTINCT FROM 'TERMINAL'"
 )
 
 

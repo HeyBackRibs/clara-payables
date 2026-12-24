@@ -45,7 +45,19 @@ _ERRORS = {
 def _decide(conn, p, user, op, form, now):
     company, pid = p["company_id"], p["payment_id"]
     status = p["display_status"]
-    if op in ("cancel", "reject", "reassign"):
+    if op == "cancel" and status == "RETRY_SCHEDULED":
+        # The failed morning attempt already released its hold.
+        if (
+            p["dispatch_state"] != "TERMINAL"
+            or p["rejection_code"] != "PROVIDER_INTERNAL_ERROR"
+            or not conn.execute(
+                """SELECT 1 FROM ledger_entries WHERE company_id=%s AND payment_id=%s
+                   AND entry_type='RELEASE' AND amount_centavos=%s""",
+                (company, pid, p["amount_centavos"]),
+            ).fetchone()
+        ):
+            raise DecisionError("NOT_CANCELABLE")
+    elif op in ("cancel", "reject", "reassign"):
         authorization.require_unreserved(
             conn, p, "NOT_CANCELABLE" if op == "cancel" else "PAYMENT_RESERVED"
         )
@@ -83,7 +95,12 @@ def _decide(conn, p, user, op, form, now):
         )
         status = "REJECTED"
     elif op == "cancel":
-        if status not in ("PENDING_APPROVAL", "AUTHORIZED", "SCHEDULED"):
+        if status not in (
+            "PENDING_APPROVAL",
+            "AUTHORIZED",
+            "SCHEDULED",
+            "RETRY_SCHEDULED",
+        ):
             raise DecisionError("NOT_CANCELABLE")
         conn.execute(
             "UPDATE payments SET status='CANCELED' WHERE company_id=%s AND payment_id=%s",
@@ -134,14 +151,13 @@ def handle(conn, company, operation, payment_id):
                 raise DecisionError("FORBIDDEN", 403)
             audit.update(requested=p["requested"], effective=p["settlement"])
             p["execution_enabled"] = execution_enabled
+            p["schedule_enabled"] = schedule_enabled
         if operation == "reconcile":
-            if not p["attempt_number"] or not p["review_quote_id"] or p["scheduled"]:
+            if not p["attempt_number"] or not p["review_quote_id"]:
                 raise DecisionError("NO_ATTEMPT")
             result = p["idempotency_key"]
         elif operation in ("code", "confirm"):
-            result = authorization.authorize(
-                conn, p, user, operation, form, schedule_enabled, audit
-            )
+            result = authorization.authorize(conn, p, user, operation, form, audit)
         elif not writing:
             now = decision_time()
             return (

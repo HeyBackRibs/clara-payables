@@ -121,7 +121,7 @@ def _audit(
         boundary = "validation"
     elif action in ("start", "save", "cancel", "discard"):
         boundary = "capture"
-    elif action in ("reserve", "dispatch", "pay", "reconcile"):
+    elif action in ("reserve", "dispatch", "pay", "reconcile", "schedule", "retry"):
         boundary = "execution"
     else:
         boundary = "authorization"

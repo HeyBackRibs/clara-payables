@@ -111,7 +111,7 @@ def available_bill(
     identity = (company, bill["bill_id"])
     # Lock existing payments before checking for status changes or concurrent debits.
     payments = cur.execute(
-        """SELECT payment_id, status, supersedes_payment_id FROM public.payments
+        """SELECT payment_id, status, attempt_id, supersedes_payment_id FROM public.payments
            WHERE company_id = %s AND bill_id = %s ORDER BY payment_id FOR UPDATE""",
         identity,
     ).fetchall()
@@ -138,8 +138,10 @@ def _predecessor(payments: list[dict], reviewing: str | None) -> str | None:
         parent = payment["supersedes_payment_id"]
         if payment["payment_id"] == reviewing:
             reviewed_parent = parent
-        elif payment["status"] == "FAILED" or (
-            parent is not None and payment["status"] in ("CANCELED", "REJECTED")
+        elif (
+            payment["status"] == "FAILED"
+            or (payment["status"] == "CANCELED" and payment["attempt_id"] is not None)
+            or (parent is not None and payment["status"] in ("CANCELED", "REJECTED"))
         ):
             predecessors[payment["payment_id"]] = parent
     tips = predecessors.keys() - predecessors.values()

@@ -28,7 +28,8 @@ _MATCHING = r"""
     JOIN public.bills b USING (company_id, bill_id)
     LEFT JOIN public.installments i USING (company_id, installment_id)
     LEFT JOIN public.invoices inv USING (company_id, invoice_id)
-    LEFT JOIN public.payment_drafts d ON d.company_id = p.company_id AND d.payment_id = p.payment_id
+    LEFT JOIN public.payment_drafts d ON d.company_id = p.company_id AND d.payment_id =
+        CASE WHEN p.is_noon_retry THEN p.supersedes_payment_id ELSE p.payment_id END
     WHERE p.company_id = %(company)s
       AND (%(status)s = '' OR p.display_status = %(status)s)
       AND (%(rail)s = '' OR p.rail = %(rail)s)
@@ -94,7 +95,7 @@ def payments(
                 SELECT p.payment_id, p.draft_id, p.requester_user_id, p.designated_approver_id, p.batch_id,
                        coalesce(inv.payee_name, b.payee_name) AS payee_name, b.payee_document,
                        coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos,
-                       p.display_status AS status, p.review_quote_id IS NOT NULL AS has_quote
+                       p.display_status AS status, p.schedule_paused, p.review_quote_id IS NOT NULL AS has_quote
                 """
                 + _MATCHING
                 + """

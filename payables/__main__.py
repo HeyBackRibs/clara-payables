@@ -11,6 +11,7 @@ from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
 from .recovery import RecoveryError, sweep
+from .scheduler import run_due
 from .seed import seed
 
 
@@ -18,6 +19,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m payables")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    commands.add_parser(
+        "schedule", help="Run due São Paulo schedules and eligible noon retries once"
+    )
     commands.add_parser(
         "recover", help="Reconcile interrupted payments once, without resending"
     )
@@ -27,6 +31,9 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.command == "schedule":
+            run_due()
+            return
         if args.command == "recover":
             sweep()
             return

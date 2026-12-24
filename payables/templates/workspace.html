@@ -167,7 +167,7 @@
           {% for row in payments %}
             {% set owner = role == 'operator' and row.requester_user_id == session.user_id %}
             {% set designated = role == 'approver' and row.designated_approver_id == session.user_id and row.requester_user_id != session.user_id %}
-            {% set executed = row.has_quote and row.status in ('PROCESSING', 'PAID', 'FAILED', 'REVERSED') %}
+            {% set executed = row.has_quote and row.status in ('PROCESSING', 'RETRY_SCHEDULED', 'PAID', 'FAILED', 'REVERSED') %}
             {% set reviewable = not row.batch_id and row.rail == 'boleto' and (executed or row.status in ('PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'REJECTED')) and (owner or designated or role == 'admin') %}
             {% set batch_member = row.batch_id and row.has_quote and row.status != 'DRAFT' and row.rail == 'boleto' and (owner or designated or role == 'admin') %}
             <tr {% if batch_member %}data-batch="{{ row.batch_id }}"{% elif reviewable %}data-payment="{{ row.payment_id }}"{% endif %}>
@@ -187,7 +187,7 @@
               <td data-label="Rail">{{ row.rail|capitalize }}</td>
               <td data-label="Source">{{ row.source|capitalize }}</td>
               <td data-label="Due date"><time datetime="{{ row.due_date }}">{{ row.due_date.strftime('%d/%m/%Y') }}</time></td>
-              <td data-label="Status"><span class="status {{ row.status|lower }}">{{ row.status|replace('_', ' ')|capitalize }}{% if row.status in ('AUTHORIZED', 'SCHEDULED') %} · paused{% endif %}</span></td>
+              <td data-label="Status"><span class="status {{ row.status|lower }}">{{ row.status|replace('_', ' ')|capitalize }}{% if row.status == 'AUTHORIZED' or (row.schedule_paused and row.status in ('PENDING_APPROVAL', 'SCHEDULED', 'RETRY_SCHEDULED')) %} · paused{% endif %}</span></td>
             </tr>
           {% else %}
             <tr><td colspan="6" class="empty">

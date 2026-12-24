@@ -20,7 +20,7 @@ _WEEK = sql.SQL("""
     ), due AS (
         SELECT * FROM codes WHERE due_date BETWEEN %s AND %s::date + 6
     ), claims AS (
-        SELECT p.bill_id, p.payment_id, p.status, p.display_status, p.supersedes_payment_id,
+        SELECT p.bill_id, p.payment_id, p.status, p.display_status, p.supersedes_payment_id, p.attempt_id,
                CASE WHEN p.status = 'DRAFT' AND p.requester_user_id = %s
                          AND p.batch_id IS NULL AND p.submitted_at_sp IS NULL
                     THEN p.draft_id END AS draft_id,

@@ -119,7 +119,7 @@ def _selection(form):
     return key, ids
 
 
-def _save(conn, company, user, start, requested, audit):
+def _save(conn, company, user, start, requested, audit, schedule_enabled):
     form = request.form
     key, ids = _selection(form)
     prior = form.get("prior_batch_id", "")
@@ -211,6 +211,7 @@ def _save(conn, company, user, start, requested, audit):
         current,
         retry_of=source,
         scope=scope,
+        scheduled=schedule_enabled and requested > now.date(),
     )
 
 
@@ -228,6 +229,7 @@ def _create(
     current=None,
     retry_of=None,
     scope=None,
+    scheduled=False,
 ):
     now = audit["at"]
     if requested < now.date():
@@ -247,8 +249,8 @@ def _create(
     conn.execute(
         """INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key,
          request_id, payload_hash, week_start, requested_date, effective_settlement_date,
-         requester_user_id, status, item_count, total_centavos, retry_of_batch_id, retry_scope)
-         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL,%s,%s)""",
+         requester_user_id, status, item_count, total_centavos, retry_of_batch_id, retry_scope,is_scheduled)
+         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL,%s,%s,%s)""",
         (
             company,
             batch,
@@ -262,6 +264,7 @@ def _create(
             len(ids),
             retry_of,
             scope,
+            scheduled,
         ),
     )
     _event(
@@ -288,7 +291,7 @@ def _create(
             "batch_id": batch,
             "draft_id": draft_id,
         }
-        q = registry.quote(conn, company, draft, requested, effective, False, now)
+        q = registry.quote(conn, company, draft, requested, effective, scheduled, now)
         _audit(
             conn,
             company,
@@ -414,7 +417,7 @@ def retry(conn, batch, audit):
     return {**result, "batch_id": audit["batch_id"]}
 
 
-def review(conn, company, user):
+def review(conn, company, user, schedule_enabled):
     audit = {}
     start = error = None
     try:
@@ -426,7 +429,7 @@ def review(conn, company, user):
             request.form.get("requested_date", ""), "INVALID_SETTLEMENT_DATE"
         )
         audit["requested"] = requested
-        _save(conn, company, user, start, requested, audit)
+        _save(conn, company, user, start, requested, audit, schedule_enabled)
     except DecisionError as exc:
         error = exc
     rail = {
@@ -453,7 +456,7 @@ def _saved(conn, company, user, start, now, choices):
         batch = cur.execute(
             """SELECT batch_id, requested_date, effective_settlement_date,
                    item_count, total_centavos, reviewed_terms_hash, authorization_invalidated_at_sp,
-                   retry_of_batch_id
+                   retry_of_batch_id,is_scheduled
             FROM payment_batches
             WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
               AND request_id IS NOT NULL AND status='DRAFT'""",
@@ -478,6 +481,7 @@ def _saved(conn, company, user, start, now, choices):
         batch["authorization_invalidated_at_sp"] is not None
         or len(rows) != batch["item_count"]
         or requested < now.date()
+        or (batch["is_scheduled"] and requested <= now.date())
         or effective != batch["effective_settlement_date"]
         or reviewed_terms(rows, batch["effective_settlement_date"])
         != (batch["total_centavos"], batch["reviewed_terms_hash"])

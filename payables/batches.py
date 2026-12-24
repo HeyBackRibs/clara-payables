@@ -1,4 +1,4 @@
-"""Immediate weekly batches. Return dispatch ownership only to the committing caller."""
+"""Weekly approval and release. Only the committing caller gets send permission."""
 
 from datetime import timedelta
 from hashlib import sha256
@@ -16,6 +16,7 @@ from . import (
     otp,
     policy,
     reservation,
+    settlement,
     weekly,
 )
 from .capture import _MESSAGES, _audit, _event
@@ -31,7 +32,7 @@ _ERRORS = {
     "REVIEW_IN_PROGRESS": "You already have a review for this week. Open Weekly Payment Run to finish it.",
     "REVIEW_REQUIRED": "Review every boleto again before submitting this batch.",
     "AMOUNT_CHANGED": "Batch terms changed. Cancel any pending request and review again.",
-    "SCHEDULING_DISABLED": "Only immediate batches can be submitted. Review for today in São Paulo.",
+    "SCHEDULING_DISABLED": "Scheduled payments are paused. Review for today or cancel and reschedule when available.",
     "EXECUTION_PAUSED_BY_FLAG": "Batch execution is paused. No new payments were sent.",
     "BILL_UNAVAILABLE": "A boleto is already committed or unavailable. Review the selection again.",
 }
@@ -74,12 +75,14 @@ def _members(conn, b):
             """SELECT q.*, b.canonical_payment_code, b.type, b.source,
                  coalesce(i.payee_name,b.payee_name) AS payee_name,
                  p.payment_id AS pid, p.status, p.rejection_code AS failure, p.settled_at_sp,
-                 p.idempotency_key
+                 p.idempotency_key,p.schedule_paused
              FROM registry_quotes q JOIN bills b USING (company_id,bill_id)
              LEFT JOIN installments s ON s.company_id=b.company_id AND s.installment_id=b.installment_id
              LEFT JOIN invoices i ON i.company_id=s.company_id AND i.invoice_id=s.invoice_id
              LEFT JOIN payments p ON p.company_id=q.company_id AND p.batch_id=q.batch_id AND p.bill_id=q.bill_id
-             WHERE q.company_id=%s AND q.batch_id=%s AND NOT q.is_recheck ORDER BY q.bill_id""",
+             WHERE q.company_id=%s AND q.batch_id=%s AND NOT q.is_recheck
+             AND NOT EXISTS(SELECT FROM payments s WHERE s.company_id=p.company_id AND s.batch_id=p.batch_id
+                 AND s.supersedes_payment_id=p.payment_id) ORDER BY q.bill_id""",
             (b["company_id"], b["batch_id"]),
         ).fetchall()
 
@@ -95,6 +98,7 @@ def _binding(b):
             b["requested_date"].isoformat(),
             b["reviewed_terms_hash"],
             b["rule"],
+            *(["scheduled"] if b["is_scheduled"] else []),
         ]
     )
 
@@ -112,7 +116,8 @@ def valid_binding(conn, b, *, before_send=False):
     count, matching = conn.execute(
         """SELECT count(*), bool_and((
             p.review_quote_id IS NOT DISTINCT FROM q.quote_id AND q.quote_centavos = p.amount_centavos
-            AND p.rail='boleto' AND NOT p.is_scheduled AND p.submitted_at_sp=b.submitted_at_sp
+            AND p.rail='boleto' AND p.is_scheduled=b.is_scheduled AND p.is_scheduled=q.is_scheduled
+            AND p.submitted_at_sp=b.submitted_at_sp
             AND p.requester_user_id=b.requester_user_id AND p.approval_rule_snapshot=b.approval_rule_snapshot
             AND p.designated_approver_id IS NOT DISTINCT FROM b.designated_approver_id
             AND p.approved_by_user_id IS NOT DISTINCT FROM b.approved_by_user_id
@@ -132,13 +137,15 @@ def valid_binding(conn, b, *, before_send=False):
         JOIN bills live USING (company_id,bill_id)
         LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.batch_id=p.batch_id
              AND q.bill_id=p.bill_id AND NOT q.is_recheck
-        WHERE p.company_id=%s AND p.batch_id=%s""",
+        WHERE p.company_id=%s AND p.batch_id=%s AND NOT EXISTS (
+            SELECT FROM payments s WHERE s.company_id=p.company_id AND s.batch_id=p.batch_id
+              AND s.supersedes_payment_id=p.payment_id)""",
         (before_send, b["company_id"], b["batch_id"]),
     ).fetchone()
     return count == b["item_count"] and matching
 
 
-def _view(conn, b, enabled):
+def _view(conn, b, enabled, schedule_enabled):
     members = _members(conn, b)
     requester, approver, locked = conn.execute(
         """SELECT u.email,a.email,o.locked_until_sp
@@ -179,6 +186,9 @@ def _view(conn, b, enabled):
         "requester_email": requester,
         "approver_email": approver,
         "execution_enabled": enabled,
+        "is_scheduled": b["is_scheduled"],
+        "schedule_enabled": schedule_enabled,
+        "schedule_paused": any(bool(q["schedule_paused"]) for q in members),
         "can_retry": session["role"] == "operator"
         and session["user_id"] == b["requester_user_id"]
         and bool(weekly.retry_candidates(conn, b)),
@@ -196,8 +206,14 @@ def _view(conn, b, enabled):
 
 def check_calendar(conn, b, now, audit):
     requested = b["requested_date"]
-    if requested > now.date():
+    if not b["is_scheduled"] and requested > now.date():
         raise DecisionError("SCHEDULING_DISABLED")
+    if (
+        b["is_scheduled"]
+        and b["status"] in ("DRAFT", "PENDING_APPROVAL")
+        and b["effective_settlement_date"] <= now.date()
+    ):
+        raise DecisionError("AMOUNT_CHANGED")
     try:
         effective, audit["version"] = calendar.resolve(conn, requested, now)
     except ValueError as exc:
@@ -313,7 +329,7 @@ def _recheck(conn, b, rows, user, now, version):
             "draft_id": q["draft_id"],
             "requested": b["requested_date"],
             "settlement": b["effective_settlement_date"],
-            "scheduled": False,
+            "scheduled": b["is_scheduled"],
         }
         try:
             fresh.append(
@@ -360,7 +376,7 @@ def _submit(conn, b, rows, now):
                 amount_centavos=%(total)s, requested_date=%(requested_date)s,effective_settlement_date=%(settlement)s,
                 approval_rule_snapshot=%(rule)s, designated_approver_id=%(approver)s,submitted_at_sp=%(now)s,
                 authorized_terms_hash=%(authorized_terms_hash)s, payload_hash=%(payload_hash)s, status='PENDING_APPROVAL',
-                is_scheduled=false
+                is_scheduled=%(is_scheduled)s
                 WHERE company_id=%(company_id)s AND payment_id=%(payment_id)s""",
                 args,
             )
@@ -369,9 +385,9 @@ def _submit(conn, b, rows, now):
                 """INSERT INTO payments(company_id,bill_id,payment_id,draft_id,batch_id,review_quote_id,
                 requester_user_id,approval_rule_snapshot,designated_approver_id,submitted_at_sp,authorized_terms_hash,
                 requested_date,effective_settlement_date,amount_centavos,idempotency_key,payload_hash,supersedes_payment_id,
-                status,rail,entry_channel) VALUES (%(company_id)s,%(bill_id)s,%(payment_id)s,%(draft_id)s,%(batch_id)s,
+                status,rail,entry_channel,is_scheduled) VALUES (%(company_id)s,%(bill_id)s,%(payment_id)s,%(draft_id)s,%(batch_id)s,
                 %(quote_id)s,%(requester)s,%(rule)s,%(approver)s,%(now)s,%(authorized_terms_hash)s,%(requested_date)s,
-                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,'PENDING_APPROVAL','boleto','web')""",
+                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,'PENDING_APPROVAL','boleto','web',%(is_scheduled)s)""",
                 args,
             )
         conn.execute(
@@ -394,7 +410,7 @@ def _submit(conn, b, rows, now):
                 "amount_centavos": q["quote_centavos"],
                 "requested_date": b["requested_date"].isoformat(),
                 "effective_settlement_date": b["effective_settlement_date"].isoformat(),
-                "is_scheduled": False,
+                "is_scheduled": b["is_scheduled"],
                 "approval_rule": b["rule"],
             },
             pid,
@@ -409,26 +425,23 @@ def _submit(conn, b, rows, now):
     )
 
 
-def _release(conn, b, rows, now, available):
+def _approve(conn, b, rows, now):
     company, bid = b["company_id"], b["batch_id"]
     approved = now if b["approver"] else None
+    status = "SCHEDULED" if b["is_scheduled"] else "PENDING_APPROVAL"
     conn.execute(
-        """UPDATE payment_batches SET status='PROCESSING', approved_by_user_id=%s, approved_at_sp=%s,
-           dispatched_at_sp=%s WHERE company_id=%s AND batch_id=%s""",
-        (b["approver"], approved, now, company, bid),
+        """UPDATE payment_batches SET status=%s, approved_by_user_id=%s, approved_at_sp=%s
+           WHERE company_id=%s AND batch_id=%s""",
+        (status, b["approver"], approved, company, bid),
     )
     conn.execute(
-        """UPDATE payments SET approved_by_user_id=%s,approved_at_sp=%s,authorized_at_sp=%s
+        """UPDATE payments SET status=%s,approved_by_user_id=%s,approved_at_sp=%s,authorized_at_sp=%s
         WHERE company_id=%s AND batch_id=%s""",
-        (b["approver"], approved, now, company, bid),
+        (status, b["approver"], approved, now, company, bid),
     )
-    claims = []
-    for q in rows:
-        pid = q["pid"]
-        member = authorization.payment(conn, company, pid, batch_id=bid)
-        claims.append(reservation.claim(conn, member, now, available))
-        available -= member["amount_centavos"]
-        if approved:
+    if approved:
+        for q in rows:
+            pid = q["pid"]
             _event(
                 conn,
                 company,
@@ -459,6 +472,20 @@ def _release(conn, b, rows, now, available):
         at=now,
         batch_id=bid,
     )
+
+
+def release(conn, b, rows, now, available):
+    """Caller holds the complete authorization and has checked aggregate funds."""
+    company, bid = b["company_id"], b["batch_id"]
+    conn.execute(
+        """UPDATE payment_batches SET status='PROCESSING',dispatched_at_sp=%s
+        WHERE company_id=%s AND batch_id=%s""",
+        (now, company, bid),
+    )
+    claims = []
+    for member in rows:
+        claims.append(reservation.claim(conn, member, now, available))
+        available -= member["amount_centavos"]
     ref = sha256(b["batch_idempotency_key"].encode()).hexdigest()
     _event(
         conn,
@@ -478,7 +505,7 @@ def _release(conn, b, rows, now, available):
     return claims
 
 
-def _authorize(conn, b, user, action, form, enabled, audit):
+def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
     company, bid = b["company_id"], b["batch_id"]
     challenge = form.get("challenge_id", "")
     code = form.get("code", "")
@@ -505,6 +532,10 @@ def _authorize(conn, b, user, action, form, enabled, audit):
     if not enabled:
         raise DecisionError("EXECUTION_PAUSED_BY_FLAG")
     rows = _members(conn, b)
+    if b["is_scheduled"] and (
+        not schedule_enabled or any(q["schedule_paused"] for q in rows)
+    ):
+        raise DecisionError("SCHEDULING_DISABLED")
     _eligible(conn, b, rows, action)
     audit["at"] = now = decision_time()
     check_calendar(conn, b, now, audit)
@@ -540,7 +571,7 @@ def _authorize(conn, b, user, action, form, enabled, audit):
     )
     _recheck(conn, b, rows, user, now, audit["version"])
     final = action == "approve" or b["rule"] == "none"
-    if final:
+    if final and not b["is_scheduled"]:
         try:
             available = reservation.funds(
                 conn, company, b["total_centavos"], b["effective_settlement_date"]
@@ -568,22 +599,44 @@ def _authorize(conn, b, user, action, form, enabled, audit):
             (challenge, proof, company, bid, user, action, now),
         )
         if final:
-            _audit(conn, company, user, None, "reserve", "boleto", None, None, **audit)
-            return _release(conn, b, rows, now, available)
+            _approve(conn, b, rows, now)
+            if not b["is_scheduled"]:
+                _audit(
+                    conn, company, user, None, "reserve", "boleto", None, None, **audit
+                )
+                members = [
+                    authorization.payment(conn, company, q["pid"], batch_id=bid)
+                    for q in rows
+                ]
+                return release(conn, b, members, now, available)
     return None
 
 
 def _pending_decision(conn, b, user, op, form, now):
     company, bid = b["company_id"], b["batch_id"]
-    if b["status"] != "PENDING_APPROVAL" or b["rule"] != "one_approver":
+    if op == "cancel" and b["is_scheduled"] and b["status"] == "PROCESSING":
+        changed = conn.execute(
+            """UPDATE payments SET status='CANCELED' WHERE company_id=%s AND batch_id=%s
+            AND status='RETRY_SCHEDULED' AND dispatch_state='TERMINAL'""",
+            (company, bid),
+        )
+        if not changed.rowcount:
+            raise DecisionError("NOT_CANCELABLE")
+        settlement.complete_batch(conn, b, now)
+        return
+    cancel_schedule = op == "cancel" and b["status"] == "SCHEDULED"
+    if not cancel_schedule and (
+        b["status"] != "PENDING_APPROVAL" or b["rule"] != "one_approver"
+    ):
         raise DecisionError("NOT_PENDING_APPROVAL")
     if not valid_binding(conn, b):
         raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
     if conn.execute(
         """SELECT 1 FROM payments p WHERE company_id=%s AND batch_id=%s
-         AND (status<>'PENDING_APPROVAL' OR attempt_id IS NOT NULL OR authorized_at_sp IS NOT NULL
+         AND (status<>%s OR attempt_id IS NOT NULL OR dispatch_state IS NOT NULL
+              OR (authorized_at_sp IS NOT NULL AND NOT %s)
               OR EXISTS (SELECT FROM ledger_entries l WHERE l.company_id=p.company_id AND l.payment_id=p.payment_id))""",
-        (company, bid),
+        (company, bid, b["status"], cancel_schedule),
     ).fetchone():
         raise DecisionError("PAYMENT_RESERVED")
     if op == "reassign":
@@ -653,7 +706,7 @@ def _pending_decision(conn, b, user, op, form, now):
         )
 
 
-def _command(conn, b, user, op, form, enabled, audit):
+def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
     company, bid = b["company_id"], b["batch_id"]
     role = session["role"]
     owner = role == "operator" and user == b["requester_user_id"]
@@ -700,7 +753,7 @@ def _command(conn, b, user, op, form, enabled, audit):
     if op == "retry":
         return weekly.retry(conn, b, audit)
     if op in ("code", "confirm"):
-        return _authorize(conn, b, user, action, form, enabled, audit)
+        return _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit)
     if op == "reset":
         otp.reset(conn, company, bid, batch=True)
     elif op == "invalidate":
@@ -718,7 +771,7 @@ def _command(conn, b, user, op, form, enabled, audit):
 
 
 def handle(conn, company, bid, op):
-    enabled, _ = lock_flags(conn, company)
+    enabled, schedule_enabled = lock_flags(conn, company)
     user = session["user_id"]
     if not conn.execute(
         """SELECT 1 FROM users WHERE company_id=%s AND user_id=%s
@@ -738,7 +791,7 @@ def handle(conn, company, bid, op):
             effective=b["effective_settlement_date"],
             at=decision_time(),
         )
-        result = _command(conn, b, user, op, form, enabled, audit)
+        result = _command(conn, b, user, op, form, enabled, schedule_enabled, audit)
     except DecisionError as exc:
         error = str(exc)
         # Only observed registry responses can invalidate a saved quote.
@@ -766,6 +819,7 @@ def handle(conn, company, bid, op):
             )
         if op == "confirm" and error in (
             "EXECUTION_PAUSED_BY_FLAG",
+            "SCHEDULING_DISABLED",
             "CALENDAR_UNAVAILABLE",
             "BILL_UNAVAILABLE",
             "AMOUNT_CHANGED",
@@ -795,4 +849,4 @@ def handle(conn, company, bid, op):
         return result
     if op not in ("view", "code"):
         b = lock_batch(conn, company, bid)
-    return {**_view(conn, b, enabled), **(result or {})}
+    return {**_view(conn, b, enabled, schedule_enabled), **(result or {})}

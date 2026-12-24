@@ -63,7 +63,8 @@ alone never submits a batch, reserves funds or sends a payment.
 
 Use a disposable workspace and the [mock execution flags](#simulate-pay-now).
 With either flag off, you can still review but cannot submit or release a
-batch. A future payment date is a preview only. For immediate payment, select
+batch. A future date is a preview unless both scheduling flags are on when
+you review. For immediate payment, select
 today in São Paulo. Review a fresh selection, choose **Submit Batch**, check
 every boleto and the total, and enter the five-digit mock code.
 
@@ -246,6 +247,27 @@ database before review and keep them on through final confirmation:
 UPDATE global_flags SET ap_scheduled_payments_enabled = true;
 UPDATE companies SET ap_scheduled_payments_enabled = true WHERE company_id = 'clara-demo';
 ```
+
+### Run scheduled payments
+
+In a disposable workspace enable both scheduling flags above and both
+execution flags below before review. Choose **Schedule Date** on a single
+payment, or a future **Payment date** in Weekly Payment Run. Check the
+effective business date before confirming. Approval reserves nothing.
+
+Run `uv run python -m payables schedule` once per minute with your local
+scheduler. The command uses the provider calendar and São Paulo time.
+It releases due payments during the **08:00** minute and only retries an
+explicit `PROVIDER_INTERNAL_ERROR` from that send during the **12:00**
+minute on the same business date. The retry has a new key and hold, uses
+the same authorization only for unchanged terms, and never pays a successful
+sibling again. Timeouts need **Check status** or `recover`, not a resend.
+
+Switching off either permission pauses pending schedules and future retries,
+including retries of accepted sends that have not yet resolved. A request
+submitted with execution off stays paused even after approval. Turning flags
+back on does not authorize catch-up payments. The requester can cancel and
+submit a new review. Canceling a noon retry does not release funds again.
 
 ### Simulate Pay Now
 

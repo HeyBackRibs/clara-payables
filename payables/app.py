@@ -255,6 +255,8 @@ def create_app(dsn: str | None = None) -> Flask:
             member = conn.execute(
                 """SELECT c.name, c.ap_payment_execution_enabled AND EXISTS (
                        SELECT FROM global_flags WHERE ap_payment_execution_enabled
+                   ), c.ap_scheduled_payments_enabled AND EXISTS (
+                       SELECT FROM global_flags WHERE ap_scheduled_payments_enabled
                    ) FROM users u JOIN companies c USING (company_id)
                    WHERE u.company_id=%s AND u.user_id=%s AND u.email=%s
                      AND u.active AND u.role='operator'"""
@@ -266,7 +268,9 @@ def create_app(dsn: str | None = None) -> Flask:
                 abort(403)
             start = error = submitted_date = None
             if writing:
-                start, error, submitted_date = weekly.review(conn, _COMPANY, user)
+                start, error, submitted_date = weekly.review(
+                    conn, _COMPANY, user, member[2]
+                )
                 if error is None:
                     return redirect(f"/weekly?week_start={start}", code=303)
             try:
@@ -278,6 +282,7 @@ def create_app(dsn: str | None = None) -> Flask:
                 csrf_token=_csrf_token(),
                 company_name=member[0],
                 execution_enabled=member[1],
+                schedule_enabled=member[2],
                 email=session["email"],
                 role="operator",
                 account=False,
