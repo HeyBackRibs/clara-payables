@@ -531,10 +531,11 @@ def publish(dsn=None, *, limit=100) -> int:
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
     with connect(dsn) as source, source.cursor(row_factory=dict_row) as rows:
+        # Leave a day at either UTC edge for session and São Paulo offsets.
         rows.execute(
             """SELECT event_id, company_id, batch_id, event_name, business_key, payload::text,
-                      CASE WHEN occurred_at_sp >= timestamptz '0001-01-01 00:00:00'
-                             AND occurred_at_sp < timestamptz '10000-01-01 00:00:00+00'
+                      CASE WHEN occurred_at_sp >= timestamptz '0001-01-02 00:00:00+00'
+                             AND occurred_at_sp < timestamptz '9999-12-31 00:00:00+00'
                            THEN occurred_at_sp END AS occurred_at_sp
                FROM outbox_events o WHERE delivered_at_sp IS NULL
                ORDER BY o.occurred_at_sp,event_id LIMIT %s FOR UPDATE SKIP LOCKED""",

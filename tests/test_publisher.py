@@ -7,7 +7,7 @@ from psycopg import errors
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from payables import balances, dashboard, policy
+from payables import balances, dashboard, policy, publisher
 from payables.app import create_app
 from payables.calendar import SP
 from payables.publisher import _valid, publish
@@ -133,15 +133,24 @@ def test_oversized_json_integer_does_not_block_neighbor_or_replay(db):
     ]
 
 
-def test_out_of_range_timestamp_does_not_block_valid_neighbor(db):
+@pytest.mark.parametrize("at", ["0001-01-01 00:00:00+00", "10000-01-01 00:00:00+00"])
+def test_out_of_range_timestamp_does_not_block_valid_neighbor(db, monkeypatch, at):
+    connect = publisher.connect
+
+    def utc_connect(dsn):
+        conn = connect(dsn)
+        conn.execute("SET TIME ZONE 'UTC'")
+        return conn
+
+    monkeypatch.setattr(publisher, "connect", utc_connect)
     seed(db)
     dashboard.record_view(db, COMPANY, "admin", "drafts", 0)
     bad = uuid4()
     db.execute(
         """INSERT INTO outbox_events
-           SELECT %s,company_id,NULL,event_name,%s,'10000-01-01 12:00:00+00',payload,NULL
+           SELECT %s,company_id,NULL,event_name,%s,%s::timestamptz,payload,NULL
            FROM outbox_events""",
-        (bad, f"{COMPANY}:{bad}"),
+        (bad, f"{COMPANY}:{bad}", at),
     )
     db.commit()
     assert publish() == 2

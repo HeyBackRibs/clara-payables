@@ -76,13 +76,8 @@ def _float_days(companies, evidence, start, end, payments):
     # Include opening funding and pre-window holds. Resolve timestamp ties in ledger order.
     order = ("FUNDING", "HOLD", "DEBIT", "RELEASE", "REVERSAL")
     entries = {}
-    outside = set()
     for company, at, row in _rows(companies, evidence.get("ledger"), "created_at_sp"):
         key = row.get("entry_id")
-        if at.date() > end:
-            if _text(key):
-                outside.add(key)
-            continue
         # Later days cover earlier post-close entries, but not the last day's.
         if at.date() == end:
             close = closes.get((company, end))
@@ -99,18 +94,15 @@ def _float_days(companies, evidence, start, end, payments):
         entry = at, order.index(kind), company, payment, amount
         if entries.setdefault(key, entry) != entry:
             raise ValueError
-    if not outside.isdisjoint(entries):
-        raise ValueError
 
     posted, held = Counter(), Counter()
     states = {}
     pending = iter(sorted(entries.values()))
     entry = next(pending, None)
-    total = 0
-    for (company, _), (at, values) in sorted(
-        closes.items(), key=lambda item: item[1][0]
-    ):
-        while entry and entry[0] <= at:
+
+    def apply_until(cutoff):
+        nonlocal entry
+        while entry and (cutoff is None or entry[0] <= cutoff):
             _, index, owner, payment, amount = entry
             kind = order[index]
             if kind == "FUNDING":
@@ -133,6 +125,12 @@ def _float_days(companies, evidence, start, end, payments):
                         posted[owner] -= amount
                 states[owner, payment] = kind, amount
             entry = next(pending, None)
+
+    total = 0
+    for (company, _), (at, values) in sorted(
+        closes.items(), key=lambda item: item[1][0]
+    ):
+        apply_until(at)
         balance, holds, available, prefund = values
         if (
             balance != posted[company]
@@ -143,19 +141,25 @@ def _float_days(companies, evidence, start, end, payments):
             raise ValueError
         total += prefund
 
-    # Compare final outcomes, not posting times: confirmation can arrive later.
+    # Late resolutions validate today's outcome, never rewrite a historical close.
+    apply_until(None)
     outcomes = {"PAID": "DEBIT", "REVERSED": "REVERSAL", "FAILED": "RELEASE"}
     for row in payments or ():
         state = states.get((row["company_id"], row["payment_id"]))
         if state is None:
+            settled = row["settled_at_sp"]
+            if (
+                row["company_id"] in companies
+                and row["paid_from"] == "clara_conta"
+                and row["status"] in ("PAID", "REVERSED")
+                and (settled is None or start <= settled.astimezone(_SP).date() <= end)
+            ):
+                raise ValueError("Missing settlement postings")
             continue
         amount = row["amount_centavos"]
         if row["paid_from"] != "clara_conta" or not _amount(amount):
             raise ValueError
         expected = outcomes.get(row["status"], "HOLD")
-        settled = row["settled_at_sp"]
-        if settled is not None and settled.astimezone(_SP).date() > end:
-            expected = "HOLD"
         if state != (expected, amount):
             raise ValueError
 

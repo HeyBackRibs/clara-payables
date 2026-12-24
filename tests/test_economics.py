@@ -182,11 +182,49 @@ def test_paid_payment_cannot_reconcile_to_a_release_even_if_closes_agree(evidenc
 )
 def test_reversal_must_match_the_same_company_payment(evidence, change):
     payment = dict(_PAYMENT, status="REVERSED")
-    other = dict(payment, company_id="b", **change)
+    before = payment["settled_at_sp"].replace(year=2025)
+    other = dict(payment, company_id="b", settled_at_sp=before, **change)
     result = _report(evidence, payments=[payment, other])
     assert result["reconciled_company_days"] == 180
     result = _report(evidence, payments=[dict(payment, **change)])
     assert result["reconciled_company_days"] == _UNKNOWN
+
+
+def test_post_window_reversal_preserves_debited_closes(evidence):
+    payment = dict(_PAYMENT, status="REVERSED")
+    reversal = evidence["ledger"][0]
+    reversal["created_at_sp"] = "2026-04-01T00:00:00-03:00"
+    for row in evidence["snapshots"]:
+        if row["company_id"] == "a" and row["at_sp"] >= "2026-01-02":
+            row.update(posted_centavos=99_000, available_centavos=99_000)
+    result = _report(evidence, [], [payment])
+    assert result["reconciled_company_days"] == 180
+    assert result["avg_float_balance_brl"] == "1000.00"
+
+    reversal["amount_centavos"] = 999
+    assert _report(evidence, [], [payment])["avg_float_balance_brl"] == _UNKNOWN
+
+
+def test_post_window_failure_releases_the_final_day_hold(evidence):
+    payment = dict(_PAYMENT, status="FAILED", settled_at_sp=None)
+    evidence["ledger"].pop(0)
+    release, hold = evidence["ledger"][:2]
+    hold["created_at_sp"] = "2026-03-31T12:00:00-03:00"
+    release.update(entry_type="RELEASE", created_at_sp="2026-04-01T00:00:00-03:00")
+    for row in evidence["snapshots"]:
+        if row["company_id"] == "a":
+            held = 1000 if row["at_sp"] >= "2026-03-31" else 0
+            row.update(
+                posted_centavos=100_000,
+                active_holds_centavos=held,
+                available_centavos=100_000 - held,
+            )
+    result = _report(evidence, [], [payment])
+    assert result["reconciled_company_days"] == 180
+    assert result["avg_float_balance_brl"] == "1000.00"
+
+    release["entry_type"] = "DEBIT"
+    assert _report(evidence, [], [payment])["avg_float_balance_brl"] == _UNKNOWN
 
 
 def test_zero_closes_before_first_funding_count_in_the_average(evidence):
@@ -209,6 +247,10 @@ def test_zero_closes_require_a_supplied_ledger(evidence):
         )
     evidence["ledger"] = []
     assert _report(evidence)["avg_float_balance_brl"] == "0.00"
+    result = _report(evidence, [("pix", 1000, 1000)], [_PAYMENT])
+    assert result["avg_float_balance_brl"] == _UNKNOWN
+    assert result["float_yield_revenue_brl"] == _UNKNOWN
+    assert result["settled_tpv_brl"] == "10.00"
     del evidence["ledger"]
     assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
 
