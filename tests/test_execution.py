@@ -2,15 +2,17 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from threading import Barrier
 from zoneinfo import ZoneInfo
 
 import pytest
-from flask import session
+from flask import request, request_started, session
 from flask.testing import FlaskClient
 from psycopg import Connection, errors
 
 from payables import approvals, balances, dispatch, reservation
+from payables.__main__ import main
 from payables.adapter import local_registry
 from payables.app import create_app
 from payables.db import connect
@@ -460,6 +462,113 @@ def test_reconcile_original_key_while_disabled(
     for _ in range(2):
         assert _post(auto, path)["status"] == ("FAILED" if failure else "PAID")
     _evidence(db, pid, uncertain=uncertain, failure=failure)
+
+
+@pytest.fixture
+def recover_cli(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (NOW + timedelta(hours=1)).astimezone(tz)
+
+    monkeypatch.setattr("payables.recovery.datetime", Clock)
+    monkeypatch.setattr("sys.argv", ["payables", "recover"])
+
+    def run():
+        calls = []
+
+        def observe(sender, **kwargs):
+            calls.append((request.method, request.path))
+
+        with request_started.connected_to(observe):
+            main()
+        return calls
+
+    return run
+
+
+def test_recover_cli_settles_timeout_and_late_reversal_once(auto, db, recover_cli):
+    _outcome(db, "REGISTRY_TIMEOUT")
+    review = _review(auto)
+    pid = review["payment_id"]
+    assert (
+        _post(auto, f"/payments/{pid}/confirm", **_challenge(auto, review))["status"]
+        == "PROCESSING"
+    )
+    (key,) = db.execute(
+        "SELECT idempotency_key FROM payments WHERE payment_id = %s", (pid,)
+    ).fetchone()
+    db.execute("""UPDATE global_flags SET ap_payment_execution_enabled = false;
+                  UPDATE companies SET ap_payment_execution_enabled = false;""")
+    _update(db, pid, "PAID")
+    status = [("GET", f"/mock-registry/boletos/status/{key}")]
+    assert recover_cli() == status
+    _evidence(db, pid, uncertain="REGISTRY_TIMEOUT", unknown_count=1)
+    _update(db, pid, "REVERSED")
+    assert recover_cli() == status
+    assert recover_cli() == []
+    _evidence(
+        db, pid, uncertain="REGISTRY_TIMEOUT", unknown_count=1, reversed_payment=True
+    )
+    assert db.execute("""
+        SELECT idempotency_key, mock_request->'payload'->>'idempotency_key',
+               mock_request->>'outcome', status, settled_at_sp
+        FROM adapter_acceptance JOIN payments USING (company_id, idempotency_key)
+    """).fetchall() == [(key, key, "REGISTRY_TIMEOUT", "REVERSED", NOW)]
+
+
+def test_recover_cli_skips_legacy_and_foreign_claims(db, recover_cli):
+    seed(db)
+    sample = Path(__file__).resolve().parents[1] / "fixtures/dashboard.sql"
+    db.execute(sample.read_text(encoding="utf-8"))
+    # Unlike dashboard-3, the foreign claim has a review and an expired lease.
+    db.execute("""
+        INSERT INTO companies (company_id, name, document_cnpj, segment, size, user_count,
+            approval_rule, pays_by_file_other_bank, daily_limit_centavos, balance_centavos)
+        VALUES ('foreign', 'Other', '12345678000195', 'retail', 'small', 1, 'none', false, 20000, 20000);
+        INSERT INTO users (company_id, user_id, email, role, password_hash)
+        VALUES ('foreign', 'operator', 'operator@other.test', 'operator', 'disabled');
+        INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
+            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document)
+        SELECT 'foreign', bill_id, type, source, payment_code, canonical_payment_code,
+            due_date, amount_centavos, 0, 0, payee_document FROM bills WHERE bill_id='dashboard-3';
+        INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id, idempotency_key,
+            payload_hash, amount_centavos, rail, entry_channel, status, attempt_id, dispatch_state,
+            dispatch_owner_id, dispatch_lease_expires_at_sp, approval_rule_snapshot, submitted_at_sp,
+            authorized_at_sp, authorized_terms_hash, requested_date, effective_settlement_date)
+        SELECT 'foreign', 'other', bill_id, 'operator', 'other-key', payload_hash, amount_centavos,
+            rail, entry_channel, status, 'other-attempt', 'DISPATCHING', 'other-owner', approved_at_sp,
+            'none', submitted_at_sp, submitted_at_sp, authorized_terms_hash, requested_date,
+            effective_settlement_date FROM payments WHERE payment_id='dashboard-3';
+        INSERT INTO registry_quotes (quote_id, company_id, payment_id, bill_id, quoted_at_sp,
+            requested_date, settlement_date, is_scheduled, rail, payee_document, due_date,
+            principal_centavos, fine_centavos, daily_interest_centavos, interest_centavos, quote_centavos)
+        SELECT gen_random_uuid(), company_id, payment_id, bill_id, submitted_at_sp, requested_date,
+            effective_settlement_date, false, rail, payee_document, due_date, p.amount_centavos,
+            0, 0, 0, p.amount_centavos FROM payments p JOIN bills USING (company_id, bill_id)
+            WHERE payment_id='other';
+        UPDATE payments SET review_quote_id=(SELECT quote_id FROM registry_quotes)
+            WHERE payment_id='other';
+        INSERT INTO ledger_entries
+        SELECT 'other-hold', 'foreign', 'other', entry_type, amount_centavos,
+            available_balance_after_centavos, created_at_sp FROM ledger_entries WHERE entry_id='dashboard-hold';
+        INSERT INTO reconciliation_logs (log_id, company_id, bill_id, payment_id, attempt_id,
+            idempotency_key, attempt_number, registry_quote_centavos, principal_centavos,
+            fine_centavos, interest_centavos, status, created_at_sp)
+        SELECT 'other-claim', 'foreign', bill_id, 'other', 'other-attempt', 'other-key', 1,
+            registry_quote_centavos, principal_centavos, 0, 0, status, created_at_sp
+            FROM reconciliation_logs WHERE log_id='dashboard-claim';
+    """)
+    db.commit()
+    assert recover_cli() == []
+    assert db.execute("""
+        SELECT payment_id, dispatch_state, entry_type FROM payments
+        JOIN ledger_entries USING (company_id, payment_id) ORDER BY payment_id
+    """).fetchall() == [
+        ("dashboard-3", "RESERVED_UNSENT", "HOLD"),
+        ("other", "DISPATCHING", "HOLD"),
+    ]
+    assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
 
 
 def test_concurrent_reconcile_late_reversal_after_payee_change(auto, db):

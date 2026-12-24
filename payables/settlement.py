@@ -287,7 +287,8 @@ def complete_batch(conn, batch, now):
     company, bid = batch["company_id"], batch["batch_id"]
     if conn.execute(
         """SELECT 1 FROM payments WHERE company_id=%s AND batch_id=%s
-           AND status IN ('PROCESSING','RETRY_SCHEDULED') LIMIT 1""",
+           AND (status NOT IN ('PAID','REVERSED','FAILED') OR dispatch_state IS DISTINCT FROM 'TERMINAL')
+           LIMIT 1""",
         (company, bid),
     ).fetchone():
         return

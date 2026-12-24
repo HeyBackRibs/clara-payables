@@ -80,7 +80,7 @@
     add('Payment date', date(batch.requested_date));
     add('Settlement date', date(batch.effective_settlement_date));
     if (batch.paid_centavos !== null) add('Paid before reversals', brl(batch.paid_centavos));
-    add('Batch total', brl(batch.total_centavos));
+    add(batch.paid_centavos === null ? 'Batch total' : 'Approved total', brl(batch.total_centavos));
     find('batch-count').textContent = `Boletos (${batch.items.length})`;
     const items = find('batch-items');
     items.replaceChildren();

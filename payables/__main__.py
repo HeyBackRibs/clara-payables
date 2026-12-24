@@ -10,6 +10,7 @@ from .app import create_app
 from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
+from .recovery import sweep
 from .seed import seed
 
 
@@ -17,12 +18,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m payables")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    commands.add_parser(
+        "recover", help="Reconcile interrupted payments once, without resending"
+    )
     commands.add_parser("snapshot", help="Record the 23:59 São Paulo balance if due")
     commands.add_parser("import-history").add_argument("directory", type=Path)
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
     try:
+        if args.command == "recover":
+            sweep()
+            return
         with connect() as conn:
             if args.command == "init":
                 migrate(conn)
