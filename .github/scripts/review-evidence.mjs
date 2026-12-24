@@ -13,10 +13,12 @@ function validRoute(risk, route) {
   return risk === 'R3' ? route === 'complex' : levels.includes(route);
 }
 
-export function receipt({ risk, complexity, route, policy }) {
+export function receipt({ risk, complexity, route, policy }, earlyBlock = false) {
   if (!validRoute(risk, route)) throw Error('Missing or invalid review route');
   const { targets } = cli.resolveExecutionPlan({ complexity, route });
-  return { risk, complexity, route, policy, reviewers: targets.map(({ provider, model, effort }) => ({ provider, model, effort })) };
+  if (earlyBlock && route !== 'complex') throw Error('Only a complex review can stop before its second reviewer');
+  const reviewers = (earlyBlock ? targets.slice(0, 1) : targets).map(({ provider, model, effort }) => ({ provider, model, effort }));
+  return { risk, complexity, route, policy, reviewers };
 }
 
 // The pinned runtime preserves this structured block when converting findings into inline comments.
@@ -27,7 +29,7 @@ export function stampReview(body, proof) {
   return body.replace(marker, () => `${marker}"clara_review":${JSON.stringify(proof)},`);
 }
 
-function evidence(row, context) {
+function evidence(row, context, allowEarlyBlock = false) {
   const blocks = [...(row.body || '').matchAll(/^```json-reconciliation\r?\n([^\n]+)\r?\n```[ \t]*\r?$/gm)];
   if (blocks.length !== 1) return null;
   let data;
@@ -42,8 +44,18 @@ function evidence(row, context) {
   const proof = data.clara_review;
   if (!proof || !meetsFloor(risks, proof.risk, context.risk) ||
       !meetsFloor(levels, proof.complexity, context.complexity) ||
-      !validRoute(proof.risk, proof.route) || !meetsFloor(levels, proof.route, context.route) ||
-      !isDeepStrictEqual(proof, receipt({ ...proof, policy: context.policy }))) return null;
+      !validRoute(proof.risk, proof.route) || !meetsFloor(levels, proof.route, context.route)) return null;
+  const expected = { ...proof, policy: context.policy };
+  if (isDeepStrictEqual(proof, receipt(expected))) return data;
+  // A partial receipt may explain a prior veto. It never supplies positive evidence.
+  if (!allowEarlyBlock || row.state !== 'CHANGES_REQUESTED' || proof.route !== 'complex' ||
+      !isDeepStrictEqual(proof, receipt(expected, true))) return null;
+  const ledger = findings(row, context);
+  if (!ledger?.some(f => ['high', 'critical'].includes(f?.severity)) ||
+      !ledger.every(f => typeof f?.id === 'string' && f.id.startsWith('CODEX-')) ||
+      data.entries.some(e => e?.status !== 'STILL OPEN' &&
+        !(['RETRACTED', 'SUPERSEDED'].includes(e?.status) && Number.isSafeInteger(e.maintainer_comment_id) &&
+          e.maintainer_comment_id > 0 && e.automation_eligible === false))) return null;
   return data;
 }
 
@@ -71,7 +83,7 @@ function reconciled(rows, context, latestData) {
   for (const row of rows) {
     if (row.state === 'DISMISSED') continue;
     if (row.state === 'COMMENTED' && !/json-reconciliation|headgate-findings-ledger/.test(row.body)) continue;
-    const data = row === rows.at(-1) ? latestData : evidence(row, context);
+    const data = row === rows.at(-1) ? latestData : evidence(row, context, true);
     const ledger = data && findings(row, context);
     if (!ledger) return false;
     let blocking = false;
@@ -117,10 +129,24 @@ function reconciled(rows, context, latestData) {
   return open.size === 0;
 }
 
-export function gateEvidence(reviews, context) {
-  const rows = reviews.filter(r => r.commit_id === context.head && r.user?.type === 'Bot' &&
+function botReviews(reviews, context) {
+  return reviews.filter(r => r.commit_id === context.head && r.user?.type === 'Bot' &&
     r.user.login === 'headgate-code-reviewer[bot]' && r.submitted_at)
     .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at) || a.id - b.id);
+}
+
+export function canReviewDelta(reviews, context) {
+  const latest = botReviews(reviews, context).at(-1);
+  if (!latest || latest.state === 'DISMISSED') return false;
+  const prior = evidence(latest, context)?.clara_review;
+  if (!prior) return false;
+  // A stronger route may have used a different model, e.g. Astra instead of Sonnet.
+  return receipt(context).reviewers.every(({ provider, model }) =>
+    prior.reviewers.some(r => r.provider === provider && r.model === model));
+}
+
+export function gateEvidence(reviews, context) {
+  const rows = botReviews(reviews, context);
   const latest = rows.at(-1);
   if (!latest) return { pending: 'No review for this commit. Request /headgate review.' };
   if (latest.state === 'DISMISSED') return { pending: 'HeadGate review dismissed. Request a fresh audit.' };

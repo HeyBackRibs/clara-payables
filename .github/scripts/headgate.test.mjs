@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { replayTargets, snapshot } from './replay-targets.mjs';
 import { receipt, stampReview } from './review-evidence.mjs';
@@ -42,6 +42,7 @@ function fixture(t, path = 'style.css', text = 'p { color: red; }') {
   git('update-ref', 'refs/heads/main', main);
   git('update-ref', 'refs/remotes/origin/main', main);
   git('read-tree', base);
+  mkdirSync(dirname(file(path)), { recursive: true });
   writeFileSync(file(path), text);
   const head = revision([path], base);
   git('update-ref', 'refs/heads/topic', head);
@@ -91,10 +92,13 @@ esac\n`, { mode: 0o700 });
       const run = cli.run;
       cli.run = async options => {
         const { submitReview } = options;
-        if (['review', 'audit'].includes(process.env.SCENARIO)) {
-          return run({ ...options, spawn(cmd, args, { timeout }) {
+        if (['review', 'audit', 'block', 'claude-block'].includes(process.env.SCENARIO)) {
+          return run({ ...options, spawn(cmd, args, { timeout, input }) {
             fs.appendFileSync('calls', cmd + ':' + timeout + '\\n');
-            const result = '## Verdict: APPROVE\\n\\n## Findings\\n\\nNo findings.';
+            fs.writeFileSync(cmd === 'codex' ? 'codex.prompt' : 'claude.prompt', input);
+            const result = process.env.SCENARIO === (cmd === 'codex' ? 'block' : 'claude-block')
+              ? '## Verdict: REQUEST_CHANGES\\n\\n## Finding FAST-001\\n- Path: ${path}\\n- Line: 2\\n- Severity: high\\n- Category: correctness\\n- Evidence: No unit check\\n- Consequence: Incorrect payment\\n- Fix: Validate the unit'
+              : '## Verdict: APPROVE\\n\\n## Findings\\n\\nNo findings.';
             return { status: 0, stdout: cmd === 'codex' ? result : JSON.stringify({
               type: 'result', subtype: 'success', is_error: false, result, modelUsage: { [args[2]]: {} },
             }) };
@@ -107,7 +111,7 @@ esac\n`, { mode: 0o700 });
           fs.writeFileSync('pr', JSON.stringify(p)); submitReview('', 1, {});
         }
         if (process.env.SCENARIO === 'cancel') process.kill(process.pid, 'SIGKILL');
-        return { degraded: true };
+        return { degraded: true, providers: ['codex'], models: 'codex:gpt-6.3-astra(xhigh)' };
       };
       await import('${entry}');`;
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
@@ -186,6 +190,63 @@ for (const [path, text, scenario] of [
     assert.doesNotMatch(race.published, /state=success/);
   }
 });
+
+for (const [risk, path, scenario, reviewers, full] of [
+  ['R3', 'payment.py', 'block', ['codex'], true],
+  ['R3', 'payment.py', 'claude-block', ['codex', 'claude'], false],
+  ['R2', 'tests/test_funnel.py', 'claude-block', ['claude'], true],
+]) test(`${risk} after ${reviewers.join('+')} review sends ${full ? 'the full diff' : 'only the delta'} to the next reviewers`, t => {
+  if (!runtime(t)) return;
+  const { pr, approval, run, file, revision, git } = fixture(t, path, 'original = 1\namount = 1\n');
+  pr.labels = [{ name: `risk:${risk}` }];
+  const first = run({ reviews: [], scenario });
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  const calls = () => readFileSync(file('calls'), 'utf8').trim().split('\n');
+  const firstCalls = risk === 'R2' ? ['/bin/bash:600000'] : ['codex:1200000', '/bin/bash:1200000'].slice(0, reviewers.length);
+  assert.deepEqual(calls(), firstCalls);
+  if (scenario === 'block') assert.match(readFileSync(file('summary'), 'utf8'), /Reviewer attempts for #1 .*: 1 .*codex:/);
+  const { event, body } = JSON.parse(readFileSync(file('posted'), 'utf8'));
+  assert.equal(event, 'REQUEST_CHANGES');
+  const { clara_review: proof } = JSON.parse(body.match(/^```json-reconciliation\n(.+)$/m)[1]);
+  assert.deepEqual(proof.reviewers.map(r => r.provider), reviewers);
+  if (risk === 'R2') assert.equal(proof.route, 'fast-standard');
+  const reviews = [{ ...approval, state: 'CHANGES_REQUESTED', body }];
+  assert.match(run({ reviews }).published, /state=failure/);
+  writeFileSync(file('comments'), '[[]]');
+  writeFileSync(file(path), 'original = 1\namount = 2\n');
+  pr.head.sha = revision([path], pr.head.sha);
+  git('update-ref', 'refs/heads/topic', pr.head.sha);
+  const next = run({ reviews, scenario: 'review' });
+  assert.equal(next.status, 0, next.stderr + next.stdout);
+  const nextCalls = risk === 'R2' ? ['codex:600000'] : ['codex:1200000', '/bin/bash:1200000'];
+  assert.deepEqual(calls(), [...firstCalls, ...nextCalls]);
+  if (risk === 'R3') assert.match(readFileSync(file('summary'), 'utf8'), /Reviewer attempts for #1 .*: 2 .*codex:.*claude:/);
+  for (const reviewer of risk === 'R2' ? ['codex'] : ['codex', 'claude']) {
+    const prompt = readFileSync(file(`${reviewer}.prompt`), 'utf8');
+    if (full) {
+      assert.match(prompt, /Inspect the whole change/);
+      assert.match(prompt, /\+original = 1\n\+amount = 2/);
+    } else {
+      assert.match(prompt, /Diff since previous review/);
+      assert.match(prompt, /-amount = 1\n\+amount = 2/);
+      assert.doesNotMatch(prompt, /\+original = 1/);
+      assert.doesNotMatch(next.stdout, /Restored full review scope/);
+    }
+  }
+});
+
+for (const path of ['tests/test_funnel.py', 'payables/templates/pilot.html']) {
+  test(`small R2 review of ${path} needs only Sonnet`, t => {
+    if (!runtime(t)) return;
+    const { pr, run, file } = fixture(t, path);
+    pr.labels = [{ name: 'risk:R2' }];
+    const result = run({ reviews: [], scenario: 'review' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.published, /complexity=trivial route=fast-standard/);
+    assert.equal(readFileSync(file('calls'), 'utf8'), '/bin/bash:600000\n');
+    assert.equal(JSON.parse(readFileSync(file('posted'), 'utf8')).event, 'APPROVE');
+  });
+}
 
 test('hosted CI replay requires both models and rechecks approval, access, policy and model changes', t => {
   if (!runtime(t)) return;

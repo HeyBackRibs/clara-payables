@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import cli from '../../scripts/headgate-cli-review.js';
 import { changedFiles, classify } from './classify-risk.mjs';
 import { commitIdentities, contributors, decideGate, isIndependentCandidate } from './human-gate.mjs';
-import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
+import { canReviewDelta, gateEvidence, receipt, stampReview } from './review-evidence.mjs';
 import { allowed, api, graphql, openPulls, overrides, pages, reviewPolicy, reviewRows, snapshot } from './replay-targets.mjs';
 
 const { GITHUB_REPOSITORY: repo, PR_NUMBER: number, REVIEW_MODE: mode, RUNNER_TEMP: temp,
@@ -92,9 +92,11 @@ function prepareScope(changes, risk, complexity) {
   const patch = git('diff', '--text', '--no-ext-diff', '--no-textconv', '--no-renames', `${base}...${head}`, '--');
   if (!patch) throw Error('Missing PR patch');
   const diff = `\n### Diff\n\n\`\`\`diff\n${patch}\n\`\`\`\n`;
-  writeFileSync(context, lines.join('\n') + diff);
+  const fullContext = lines.join('\n') + diff;
+  writeFileSync(context, fullContext);
   writeFileSync(join(ctx, 'review_scope.json'), JSON.stringify({ ...scope,
     files: changes.map(c => c.path), diff_bytes: Buffer.byteLength(diff) }));
+  return fullContext;
 }
 
 async function review(changes, risk) {
@@ -113,7 +115,7 @@ async function review(changes, risk) {
   env.HEADGATE_FAST_LATENCY_SLO_MS = String(Number(prepared.latency_budget_seconds) * 1000);
   const preflight = ctl('submit-preflight', { GH_TOKEN: app, PREFLIGHT_FILE: join(ctx, 'headgate_preflight.json') });
   if (preflight.has_blocking === 'true') return;
-  prepareScope(changes, risk, complexity);
+  const fullContext = prepareScope(changes, risk, complexity);
   const plan = step('node', [join(runtime, '.github/headgate/scripts/plan-review.js')]);
   if (plan.phase === 'reuse') return;
   if (plan.phase === 'handoff') {
@@ -121,6 +123,15 @@ async function review(changes, risk) {
     return 'handoff';
   }
   if (plan.proceed !== 'true') throw Error('Missing HeadGate review plan');
+  // The planner counts rounds even when a reviewer was skipped or the route changes.
+  if (['verify', 'final'].includes(plan.phase)) {
+    const reviewPlan = load('review_plan.json');
+    if (!canReviewDelta(reviewRows(number), { ...requirements, head: reviewPlan.previous, complexity, route })) {
+      const { scopedContext } = await import(join(runtime, '.github/headgate/scripts/plan-review.js'));
+      writeFileSync(context, scopedContext(Buffer.from(fullContext), load('review_scope.json'), { ...reviewPlan, phase: 'full' }));
+      console.log('Restored full review scope because the prior round does not cover the current reviewers.');
+    }
+  }
   status('pending', `HeadGate ${risk} complexity=${complexity} route=${route} review in progress`);
   exec('bash', ['scripts/mac-runner/setup-ai-clis.sh', '--check', route], { stdio: 'inherit' });
   const result = await cli.run({ env, route, submitReview(_repo, _pr, payload) {
@@ -129,11 +140,12 @@ async function review(changes, risk) {
         reviewPolicy().join() !== requirements.policy.join()) {
       throw Error('PR changed before review submission');
     }
-    const input = stampReview(payload.body, receipt({ ...requirements, complexity, route }));
+    const input = stampReview(payload.body, receipt({ ...requirements, complexity, route }, payload.earlyBlock));
     exec('headgatectl', ['submit-review', '--event', payload.event, '--body-stdin'], {
       input, env: { ...env, GH_TOKEN: app }, stdio: ['pipe', 'ignore', 'inherit'],
     });
   } });
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\nReviewer attempts for #${number} at \`${head}\`: ${result.providers.length} (\`${result.models}\`).\n`);
   if (result.degraded) throw Error('Required subscription review inconclusive');
 }
 

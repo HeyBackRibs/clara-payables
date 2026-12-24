@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { decideGate } from './human-gate.mjs';
-import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
+import { canReviewDelta, gateEvidence, receipt, stampReview } from './review-evidence.mjs';
 
 const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40),
   risk: 'R3', complexity: 'complex', route: 'complex' };
@@ -32,6 +32,14 @@ const approval = {
   id: 3, user: { login: 'Reviewer', type: 'User' }, author_association: 'MEMBER', commit_id: head,
   submitted_at: '2026-01-01T00:00:03Z', state: 'APPROVED',
 };
+
+test('a higher route alone does not give a new reviewer a baseline for a delta', () => {
+  const required = { ...context, risk: 'R2', complexity: 'trivial', route: 'fast-standard' };
+  const reviewed = route => [{ ...comment, body: stampReview(body(), receipt({ ...required, route })) }];
+  assert.equal(canReviewDelta(reviewed('fast-standard'), required), true);
+  assert.equal(canReviewDelta(reviewed('standard'), required), false);
+  assert.equal(canReviewDelta(reviewed('complex'), required), false);
+});
 
 test('an unchanged R1 head needs a new audit after escalation even with independent approval', () => {
   const low = { ...context, risk: 'R1', complexity: 'trivial', route: 'trivial' };
@@ -78,6 +86,22 @@ test('missing, weaker, stale-policy or incomplete reviewer evidence cannot autho
     stampReview(body(), { ...proof, policy: 'c'.repeat(40) }),
     stampReview(body(), { ...proof, reviewers: proof.reviewers.slice(1) }),
   ]) assert.ok(gateEvidence([{ ...comment, body: candidate }, approval], context).pending);
+});
+
+test('an early veto has no authority to clear R3 or serve as a delta baseline', () => {
+  const solo = receipt(context, true);
+  assert.deepEqual(solo.reviewers, [proof.reviewers[0]]);
+  const veto = { ...request, body: stampReview(body([], [blocker]), solo) };
+  assert.deepEqual(gateEvidence([veto, approval], context), { rows: [veto] });
+  assert.equal(canReviewDelta([veto], context), false);
+  assert.equal(canReviewDelta([veto, comment], context), true);
+  assert.equal(canReviewDelta([comment], { ...context, head: 'c'.repeat(40) }), false);
+  for (const state of ['COMMENTED', 'APPROVED']) {
+    assert.ok(gateEvidence([{ ...comment, state, body: stampReview(body(), solo) }, approval], context).pending);
+  }
+  const open = { ...comment, body: stampReview(body(), proof) };
+  assert.deepEqual(gateEvidence([veto, open, approval], context), { rows: [veto, open] });
+  assert.deepEqual(gateEvidence([veto, comment, approval], context), { rows: [comment], reconciledReviewId: comment.id });
 });
 
 test('a current R3 comment cannot authorize a blocking or unreadable findings ledger', () => {
@@ -128,12 +152,37 @@ test('verified intermediate dispositions survive later rounds but plain comments
   const intermediate = { ...second, body: stampReview(body([closed], [critical]), proof) };
   const released = { rows: [final], reconciledReviewId: final.id };
   assert.deepEqual(gateEvidence([request, intermediate, final], context), released);
+  const solo = receipt(context, true);
+  const unconfirmed = { ...second, body: stampReview(body([{ ...resolved, prior_finding_ref: blocker.id }], [critical]), solo) };
+  assert.deepEqual(gateEvidence([request, unconfirmed, final], context), { rows: [request, unconfirmed, final] });
   const later = { ...second, id: 3, submitted_at: approval.submitted_at };
   assert.deepEqual(gateEvidence([request, comment, later, final], context), released);
   for (const unverified of ['Looks good', body([closed]), stampReview(body([closed]), { ...proof, risk: 'R2' })]) {
     const rows = [request, { ...comment, body: unverified }, later, final];
     assert.deepEqual(gateEvidence(rows, context), { rows });
   }
+});
+
+test('a solo veto can carry maintainer dispositions only alongside a new Codex blocker', () => {
+  const solo = receipt(context, true);
+  const veto = (entry, finding = critical) => ({ ...second, body: stampReview(body([entry], [finding]), solo) });
+  const final = rereview([{ ...closed, prior_finding_ref: critical.id, maintainer_comment_id: 43 }]);
+  for (const status of ['RETRACTED', 'SUPERSEDED']) {
+    const rows = [request, veto({ ...closed, status }), final];
+    assert.deepEqual(gateEvidence(rows, context), { rows: [final], reconciledReviewId: final.id });
+  }
+  for (const invalid of [{ maintainer_comment_id: undefined }, { maintainer_comment_id: 0 }, { automation_eligible: true }]) {
+    const rows = [request, veto({ ...closed, ...invalid }), final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+  const other = { ...critical, id: 'CLAUDE-002' };
+  const wrongProvider = [request, veto(closed, other), rereview([{ ...resolved, prior_finding_ref: other.id }])];
+  assert.deepEqual(gateEvidence(wrongProvider, context), { rows: wrongProvider });
+
+  // The prior blocker justifies the veto but cannot qualify the new medium finding for early exit.
+  const open = { ...prior, prior_finding_ref: blocker.id };
+  const advisory = [request, veto(open, { ...critical, severity: 'medium' }), rereview([closed])];
+  assert.deepEqual(gateEvidence(advisory, context), { rows: advisory });
 });
 
 test('blocking prior entries require explicit terminal coverage even without new ledger findings', () => {
