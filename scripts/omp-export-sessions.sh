@@ -2,34 +2,63 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The OMP viewer embeds the full session as base64. Never publish that payload.
-exec python3 - "$ROOT" <<'PY'
+exec python3 - "$ROOT" "$@" <<'PY'
+import fcntl
 import json
+import os
 import re
 import sys
 from datetime import datetime
+from hashlib import sha256
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 root = Path(sys.argv[1])
 out = root / "docs/ai-sessions"
-sources = sorted((root / ".omp-sessions").glob("*.jsonl"))
-if not sources:
-    sys.exit("No root sessions found; existing export unchanged.")
+# Serialize selection, staging and cleanup, including concurrent refreshes.
+lock = (root / "scripts/omp-export-sessions.sh").open("rb")
+fcntl.flock(lock, fcntl.LOCK_EX)
+sessions = root / ".omp-sessions"
+selection = {}
+for line in (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines():
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?: @[0-9a-f]{8})?(?: [0-9a-f]{8})*", line):
+        sys.exit("Invalid session selection.")
+    stem, *ids = line.split()
+    if stem in selection:
+        sys.exit("Duplicate selected session.")
+    through = ids.pop(0)[1:] if ids and ids[0].startswith("@") else None
+    selection[stem] = through, set(ids), sha256(line.encode()).hexdigest()
+if (selection and sys.argv[2:]) or (not selection and sys.argv[2:] != ["--retire-all"]):
+    sys.exit("Use --retire-all only with an empty selection to withdraw the full archive.")
+if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
+    sys.exit("Use local session and export directories, not links.")
 
 zone = ZoneInfo("America/Sao_Paulo")
+# A secret may span lines, Markdown fences or multiple text parts. Withhold
+# the entire message on a credential signal rather than guessing where it ends.
+sensitive = re.compile(r"""(?ix)
+    -----BEGIN[^\n]*PRIVATE[ ]KEY
+    | postgres(?:ql)?:// | \b[a-z][\w+.-]{0,31}://\S*(?:@|%(?:25)*40)
+    | --[\w-]*(?:api[-_]?key|secret|token|password|passwd|authorization)(?:\s|=)
+    | \b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|xox[abprs]-|hooks\.slack\.com/)
+    | https?://[^\s?#]*[?#]\S*[\w+/=-]{48,}
+    | \b(?:Bearer|Basic)\s
+    | \b[\w-]*(?:(?:API|PRIVATE|ACCESS|SECRET)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)
+      [\s"'`*_\]]*[:=]
+    | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
+""")
 private = re.compile(r"""(?ix)
-    -----BEGIN[^\n]*PRIVATE[ ]KEY-----.*?(?:-----END[^\n]*PRIVATE[ ]KEY-----|\Z)
-    | (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
-    | (?:postgres(?:ql)?://|/private/var/|/tmp/)\S+
-    | (?:sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
-    | \bBearer\s+\S+
-    | \b\w*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD)["']?\s*[:=]\s*
-      (?:"[^"]*"|'[^']*'|[^\s,;}]+)
+    (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
+    | (?:/private/var/|/tmp/)\S+
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
-    | [a-z0-9/+_=-]{100,}
-""", re.DOTALL)
+""")
+opaque = re.compile(r"https?://[^\s?#]+|([a-z0-9/+_=-]{100,})", re.I)
+internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system|developer|irc)(?![a-z0-9])", re.I)
+marker = '<!-- clara-payables: public session export v6 -->'
+previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3", " v4", " v5"))
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -38,22 +67,29 @@ header = """<!doctype html><html lang="en"><meta charset="utf-8">
 color:#142744;overflow-wrap:anywhere}h1{font-size:1.5rem}p{white-space:pre-wrap}
 time,details{color:#435570;font-size:.9rem}a{color:#254e99}</style><main>
 """
-notice = ("Root sessions · São Paulo time. Public dialogue and tool names only. "
+notice = ("Selected sessions · São Paulo time. Public dialogue and tool names only. "
           "Private context, tool inputs and results are omitted. Review before sharing.")
 
 
 def redact(text):
-    public = private.sub("[redacted]", text.replace(str(Path.home()), "~"))
-    if private.search(public):
-        sys.exit("Sensitive pattern remains; existing export unchanged.")
-    return escape(public)
+    # Decode only for inspection. Public links and code must keep their spelling.
+    value = text
+    for _ in range(4):
+        if (any(m[1] for m in opaque.finditer(value)) or internal.search(value)
+                or sensitive.search(value) or private.search(value)):
+            return "[redacted]"
+        decoded = re.sub(r"\\[nrt]", " ", unquote(value))
+        if decoded == value:
+            return escape(text)
+        value = decoded
+    return "[redacted]"
 
 
-def render(source, target):
+def render(source, target, through, excludes, policy):
     tools = []
     messages = 0
     with source.open(encoding="utf-8") as lines, target.open("w", encoding="utf-8") as page:
-        print(header, '<a href="index.html">All sessions</a>', f'<h1>{source.stem}</h1>', notice, file=page)
+        print(header, marker, f'<!-- {policy} -->', '<a href="index.html">All sessions</a>', f'<h1>{source.stem}</h1>', notice, file=page)
 
         def flush_tools():
             if tools:
@@ -61,8 +97,14 @@ def render(source, target):
                       ", ".join(tools), "</details>", file=page)
                 tools.clear()
 
+        omitted = set()
+        reached = False
         for line in lines:
             entry = json.loads(line)
+            if entry.get("id") in excludes:
+                omitted.add(entry["id"])
+                continue
+            calls = []
             if entry["type"] == "custom_message" and entry.get("customType") == "skill-prompt":
                 role, text = "user", entry["details"]["args"]
             elif entry["type"] == "message":
@@ -74,45 +116,136 @@ def render(source, target):
                 if isinstance(parts, str):
                     text = parts
                 else:
-                    text = "\n".join(p["text"] for p in parts if p["type"] == "text")
+                    spans = [p["text"] for p in parts if p["type"] == "text"]
+                    text = "\n".join(spans)
+                    if len(spans) > 1 and redact("".join(spans)) == "[redacted]":
+                        text = "[redacted]"
                     for p in parts:
-                        if p["type"] == "toolCall":
+                        if role == "assistant" and p["type"] == "toolCall":
                             name = p["name"]
-                            tools.append(redact(name) if re.fullmatch("[a-z_]{1,32}", name) else "tool")
+                            calls.append(redact(name) if re.fullmatch("[a-z_]{1,32}", name) else "tool")
             else:
                 continue
-            if not text.strip():
+            if not text.strip() or internal.search(text):
+                tools.extend(calls)
                 continue
             flush_tools()
-            stamp = datetime.fromisoformat(entry["timestamp"]).astimezone(zone)
+            tools.extend(calls)
+            stamp = datetime.fromisoformat(entry["timestamp"])
+            if stamp.utcoffset() is None:
+                sys.exit("Missing timestamp offset; existing export unchanged.")
+            stamp = stamp.astimezone(zone)
             messages += 1
             print(f'<section id="entry-{messages}"><hr><strong>{role.capitalize()}</strong>',
                   f'<time>{stamp:%Y-%m-%d %H:%M:%S}</time>',
                   f'<p>{redact(text)}</p></section>', file=page)
+            if through and entry.get("id") == through:
+                reached = True
+                break
+        if (through and not reached) or omitted != excludes:
+            sys.exit("Missing reviewed message IDs; existing export unchanged.")
         flush_tools()
         if not messages:
             sys.exit("No public dialogue in a session; existing export unchanged.")
         print("</main></html>", file=page)
+    with target.open("ab") as page:
+        page.write(checksum(target.read_bytes()))
+
+
+def checksum(body):
+    return f"<!-- sha256:{sha256(body).hexdigest()} -->\n".encode()
+
+
+def verified_copy(path, policy):
+    # Detect a partial or altered file when the original session isn't local.
+    if not path.is_file():
+        return False
+    body, _, trailer = path.read_bytes().rpartition(b"</main></html>\n")
+    return (body.startswith(f"{header} {marker} <!-- {policy} -->".encode())
+            and b'<section id="entry-1">' in body
+            and trailer == checksum(body + b"</main></html>\n"))
+
+
+def publish(stage, archived):
+    backup = stage / "previous"
+    backup.mkdir()
+    replaced = []
+    retired = []
+    selected = {stem + ".html" for stem in selection}
+    try:
+        for name in [*(stem + ".html" for stem in selection), "index.html"]:
+            page = stage / name
+            if not page.exists():
+                continue
+            dest = out / name
+            prior = None
+            if dest.exists():
+                # Discover the actual old spelling on case-insensitive filesystems.
+                prior = next((out / n for n in archived if n.lower() == name.lower()
+                              and (out / n).samefile(dest)), dest)
+                os.link(prior, backup / prior.name)
+            page.replace(dest)
+            replaced.append((dest, prior))
+            if prior and dest != prior:
+                prior.rename(dest)
+        for old in out.iterdir():
+            if old.name in archived and old.name not in selected:
+                old.replace(backup / old.name)
+                retired.append(old)
+    except OSError:
+        for old in retired:
+            (backup / old.name).replace(old)
+        for dest, prior in reversed(replaced):
+            if prior:
+                (backup / prior.name).replace(prior)
+                if prior != dest:
+                    dest.rename(prior)
+            else:
+                dest.unlink()
+        raise
 
 
 out.mkdir(parents=True, exist_ok=True)
-# Finish every input before replacing any page. Publish the index last.
-with TemporaryDirectory(dir=out) as tmp:
+# A checkout without local sessions only ever stages the index.
+with TemporaryDirectory(dir=sessions if sessions.is_dir() else root, prefix=".export-") as tmp:
     stage = Path(tmp)
     links = []
-    for source in sources:
-        if (source.is_symlink() or not re.fullmatch(r"[\w.-]+", source.stem)
-                or source.stem == "index" or private.search(source.stem)):
+    names = {"index.html"}
+    # Unmarked viewer pages can embed an entire private session. Never silently retain one.
+    archived = set()
+    for old in out.iterdir():
+        if old.is_dir() or old.is_symlink():
+            sys.exit(f"Move unexpected directory or link {old.name!r} out of the archive before refreshing.")
+        if old.suffix.lower() not in (".html", ".htm"):
+            continue
+        if not old.is_file():
+            sys.exit("Unsafe output path; existing export unchanged.")
+        if old.name == "index.html":
+            continue
+        with old.open("rb") as stream:
+            prefix = stream.read(1024)
+        current = prefix.startswith((header + " " + marker).encode())
+        if not current and not any(prefix.startswith((header + " " + old).encode()) for old in previous):
+            sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
+        archived.add(old.name)
+    for stem, (through, excludes, policy) in selection.items():
+        name = stem + ".html"
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem)
+                or name.lower() in names or private.search(stem) or sensitive.search(stem)
+                or any(m[1] for m in opaque.finditer(stem))):
             sys.exit("Unsafe session filename; existing export unchanged.")
-        name = source.stem + ".html"
-        render(source, stage / name)
-        links.append(f'<li><a href="{name}">{source.stem}</a></li>')
+        names.add(name.lower())
+        source = sessions / (stem + ".jsonl")
+        if source.is_symlink() or (source.exists() and not source.is_file()):
+            sys.exit("Unsafe session source; existing export unchanged.")
+        if source.is_file():
+            render(source, stage / name, through, excludes, policy)
+        elif name not in archived or not verified_copy(out / name, policy):
+            sys.exit("Missing or outdated archive. Restore the selected source and regenerate before publication.")
+        links.append(f'<li><a href="{name}">{stem}</a></li>')
     index = stage / "index.html"
     index.write_text(header + "<h1>AI Session History</h1>" + notice + "<ul>"
                      + "\n".join(links) + "</ul></main></html>", encoding="utf-8")
-    for source in sources:
-        page = stage / (source.stem + ".html")
-        page.replace(out / page.name)
-    index.replace(out / index.name)
-print(f"Exported {len(sources)} public session(s) to {out}/index.html")
+    publish(stage, archived)
+print(f"Exported {len(selection)} public session(s) to {out}/index.html")
 PY
