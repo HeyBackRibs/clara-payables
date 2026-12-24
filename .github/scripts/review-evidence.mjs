@@ -137,7 +137,12 @@ function botReviews(reviews, context) {
 
 export function canReviewDelta(reviews, context) {
   const latest = botReviews(reviews, context).at(-1);
-  return Boolean(latest && latest.state !== 'DISMISSED' && evidence(latest, context));
+  if (!latest || latest.state === 'DISMISSED') return false;
+  const prior = evidence(latest, context)?.clara_review;
+  if (!prior) return false;
+  // A stronger route may have used a different model, e.g. Astra instead of Sonnet.
+  return receipt(context).reviewers.every(({ provider, model }) =>
+    prior.reviewers.some(r => r.provider === provider && r.model === model));
 }
 
 export function gateEvidence(reviews, context) {

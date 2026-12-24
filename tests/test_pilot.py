@@ -1,9 +1,12 @@
 import json
+import re
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from jinja2 import Environment, nodes
 
 from payables.__main__ import main
 from payables.calendar import SP
@@ -163,6 +166,28 @@ def test_legacy_request_window_uses_sp_under_utc(db):
     assert themes["Batch & file"] == 2 and themes["Due dates & charges"] == 0
 
 
+def test_pilot_report_stays_offline_and_read_only():
+    # HeadGate grants R2 only while the CLI owns this standalone report.
+    package = Path(__file__).resolve().parents[1] / "payables"
+    for module in package.rglob("*.py"):
+        if module not in (package / "__main__.py", package / "pilot.py"):
+            source = module.read_text(encoding="utf-8")
+            assert "html_report" not in source and "pilot.html" not in source, module
+    templates = package / "templates"
+    report = templates / "pilot.html"
+    for template in templates.rglob("*.html"):
+        if template != report:
+            assert "pilot.html" not in template.read_text(encoding="utf-8"), template
+
+    source = report.read_text(encoding="utf-8")
+    assert not re.search(r"<(?:script|form)\b", source, re.IGNORECASE)
+    for filter_ in Environment().parse(source).find_all(nodes.Filter):
+        if filter_.name == "safe":
+            assert (
+                isinstance(filter_.node, nodes.Name) and filter_.node.name == "tokens"
+            )
+
+
 def test_html_shows_exact_target_despite_rounding():
     events = [
         test_funnel.submit("a"),
@@ -172,13 +197,14 @@ def test_html_shows_exact_target_despite_rounding():
     ]
     html = html_report(
         {
-            "source": "Local rehearsal",
+            "source": "Local <rehearsal>",
             "start": "2026-01-05",
             "through": "2026-04-04",
             "as_of": "2026-04-05T10:00-03:00",
             "workflow": test_funnel.report(events),
         }
     )
+    assert "Local &lt;rehearsal&gt;" in html and "Local <rehearsal>" not in html
     assert "8.00 h" in html and "Approval target</dt><dd>Missed" in html
     assert "Conversion target</dt><dd><em>Unavailable" in html
 

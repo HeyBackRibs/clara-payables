@@ -33,6 +33,14 @@ const approval = {
   submitted_at: '2026-01-01T00:00:03Z', state: 'APPROVED',
 };
 
+test('a higher route alone does not give a new reviewer a baseline for a delta', () => {
+  const required = { ...context, risk: 'R2', complexity: 'trivial', route: 'fast-standard' };
+  const reviewed = route => [{ ...comment, body: stampReview(body(), receipt({ ...required, route })) }];
+  assert.equal(canReviewDelta(reviewed('fast-standard'), required), true);
+  assert.equal(canReviewDelta(reviewed('standard'), required), false);
+  assert.equal(canReviewDelta(reviewed('complex'), required), false);
+});
+
 test('an unchanged R1 head needs a new audit after escalation even with independent approval', () => {
   const low = { ...context, risk: 'R1', complexity: 'trivial', route: 'trivial' };
   const app = { ...request, state: 'APPROVED', body: stampReview(body(), receipt(low)) };
@@ -153,6 +161,28 @@ test('verified intermediate dispositions survive later rounds but plain comments
     const rows = [request, { ...comment, body: unverified }, later, final];
     assert.deepEqual(gateEvidence(rows, context), { rows });
   }
+});
+
+test('a solo veto can carry maintainer dispositions only alongside a new Codex blocker', () => {
+  const solo = receipt(context, true);
+  const veto = (entry, finding = critical) => ({ ...second, body: stampReview(body([entry], [finding]), solo) });
+  const final = rereview([{ ...closed, prior_finding_ref: critical.id, maintainer_comment_id: 43 }]);
+  for (const status of ['RETRACTED', 'SUPERSEDED']) {
+    const rows = [request, veto({ ...closed, status }), final];
+    assert.deepEqual(gateEvidence(rows, context), { rows: [final], reconciledReviewId: final.id });
+  }
+  for (const invalid of [{ maintainer_comment_id: undefined }, { maintainer_comment_id: 0 }, { automation_eligible: true }]) {
+    const rows = [request, veto({ ...closed, ...invalid }), final];
+    assert.deepEqual(gateEvidence(rows, context), { rows });
+  }
+  const other = { ...critical, id: 'CLAUDE-002' };
+  const wrongProvider = [request, veto(closed, other), rereview([{ ...resolved, prior_finding_ref: other.id }])];
+  assert.deepEqual(gateEvidence(wrongProvider, context), { rows: wrongProvider });
+
+  // The prior blocker justifies the veto but cannot qualify the new medium finding for early exit.
+  const open = { ...prior, prior_finding_ref: blocker.id };
+  const advisory = [request, veto(open, { ...critical, severity: 'medium' }), rereview([closed])];
+  assert.deepEqual(gateEvidence(advisory, context), { rows: advisory });
 });
 
 test('blocking prior entries require explicit terminal coverage even without new ledger findings', () => {

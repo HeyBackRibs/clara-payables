@@ -123,13 +123,13 @@ async function review(changes, risk) {
     return 'handoff';
   }
   if (plan.proceed !== 'true') throw Error('Missing HeadGate review plan');
-  // The pinned planner counts vetoes as rounds. A skipped peer has no baseline for a delta.
-  if (route === 'complex' && ['verify', 'final'].includes(plan.phase)) {
+  // The planner counts rounds even when a reviewer was skipped or the route changes.
+  if (['verify', 'final'].includes(plan.phase)) {
     const reviewPlan = load('review_plan.json');
     if (!canReviewDelta(reviewRows(number), { ...requirements, head: reviewPlan.previous, complexity, route })) {
       const { scopedContext } = await import(join(runtime, '.github/headgate/scripts/plan-review.js'));
       writeFileSync(context, scopedContext(Buffer.from(fullContext), load('review_scope.json'), { ...reviewPlan, phase: 'full' }));
-      console.log('Restored full review scope because the prior round lacks the required reviewer pair.');
+      console.log('Restored full review scope because the prior round does not cover the current reviewers.');
     }
   }
   status('pending', `HeadGate ${risk} complexity=${complexity} route=${route} review in progress`);
