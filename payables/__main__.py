@@ -1,14 +1,18 @@
 import argparse
 import json
 from datetime import date, datetime
+from getpass import getpass
 from pathlib import Path
+from time import sleep
 from zoneinfo import ZoneInfo
 
 import psycopg
 
+from . import safety
 from .app import create_app
 from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
+from .decisions import DecisionError
 from .history import import_history
 from .pilot import html_report, read_evidence, report
 from .publisher import publish
@@ -42,10 +46,62 @@ def main() -> None:
     source = pilot.add_mutually_exclusive_group()
     source.add_argument("--workspace", action="store_true")
     source.add_argument("--evidence", type=Path)
+    controls = commands.add_parser(
+        "safety", help="Monitor payment safety or operate the emergency switch"
+    )
+    actions = controls.add_subparsers(dest="action", required=True)
+    actions.add_parser("status").add_argument("--sla-seconds", type=int)
+    for op in ("evaluate", "watch"):
+        actions.add_parser(op).add_argument(
+            "--continuous",
+            action="store_true",
+            help="Repeat every 15 seconds in a separate process",
+        )
+    for op in ("stop", "restart"):
+        operator = actions.add_parser(op)
+        operator.add_argument("--email", required=True)
+        if op == "restart":
+            operator.add_argument("--product", required=True)
+            operator.add_argument("--engineering", required=True)
+            operator.add_argument(
+                "--regressions-passed", action="store_true", required=True
+            )
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
     try:
+        if args.command == "safety":
+            if args.action == "status":
+                result = safety.status(sla_seconds=args.sla_seconds)
+            elif args.action in ("evaluate", "watch"):
+                worker = safety.evaluate if args.action == "evaluate" else safety.watch
+                while True:
+                    result = worker()
+                    if not args.continuous:
+                        break
+                    print(
+                        json.dumps(result, default=datetime.isoformat, sort_keys=True),
+                        flush=True,
+                    )
+                    sleep(15)
+            else:
+                credentials = {
+                    "email": args.email,
+                    "password": getpass("Demo admin password: "),
+                }
+                if args.action == "stop":
+                    result = safety.stop(**credentials)
+                else:
+                    result = safety.restart(
+                        **credentials,
+                        product=args.product,
+                        engineering=args.engineering,
+                        regressions=args.regressions_passed,
+                    )
+            print(json.dumps(result, default=datetime.isoformat, sort_keys=True))
+            if result.get("paged") or result.get("within_deadline") is False:
+                raise SystemExit(1)
+            return
         if args.command == "publish":
             print(f"Acknowledged {publish()} events.")
             return
@@ -80,7 +136,7 @@ def main() -> None:
                 recorded = snapshot(
                     conn, "clara-demo", datetime.now(ZoneInfo("America/Sao_Paulo"))
                 )
-    except (LegacyWorkspaceError, RecoveryError) as exc:
+    except (LegacyWorkspaceError, RecoveryError, DecisionError) as exc:
         parser.error(str(exc))
     except psycopg.Error:
         parser.error(
