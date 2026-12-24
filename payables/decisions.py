@@ -11,6 +11,21 @@ class DecisionError(ValueError):
         self.status = status
 
 
+EXECUTION_PATHS = ("batch", "member", "individual", "schedule", "retry")
+PAUSED = "EXECUTION_PAUSED_BY_FLAG"
+
+
+def execution_denial(path, enabled, scheduling=False, *, paused=False):
+    """The master always wins, including on a previously paused schedule."""
+    if path not in EXECUTION_PATHS:
+        raise ValueError("Unknown payment operation")
+    if not enabled:
+        return PAUSED
+    if path in ("schedule", "retry") and (not scheduling or paused):
+        return "SCHEDULING_DISABLED"
+    return None
+
+
 def require_boleto_request():
     """An alternate rail cannot be smuggled alongside an authorized boleto."""
     for fields in (request.args, request.form):

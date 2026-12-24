@@ -21,8 +21,11 @@ def _review_week(site):
     return page
 
 
+@pytest.mark.usefixtures("stage_zero")
 def test_weekly_preview_with_execution_off_and_cutoff_rollover(site):
+    site.now = site.now.replace(hour=17)
     page = _review_week(site)
+    expect(page.get_by_text("Effective settlement date: 24/12/2026")).to_be_visible()
     paper = page.get_by_role("row").filter(has_text="Papelaria Demo")
     expect(paper).to_contain_text("R$ 102,10")
     expect(paper).to_contain_text("Fine R$ 2,00")
@@ -31,7 +34,7 @@ def test_weekly_preview_with_execution_off_and_cutoff_rollover(site):
     submit = page.get_by_role("button", name="Submit Batch")
     expect(submit).to_be_disabled()
 
-    site.now = site.now.replace(hour=17, second=1)
+    site.now += timedelta(seconds=1)
     page.reload()
     expect(page.get_by_role("alert")).to_contain_text("out of date")
     expect(submit).to_be_hidden()

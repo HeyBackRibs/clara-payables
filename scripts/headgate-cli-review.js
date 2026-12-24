@@ -115,7 +115,7 @@ function formatTargetSlug(target) {
   return target.effort ? `${base}(${target.effort})` : base;
 }
 
-function resolveExecutionPlan({ complexity, env = process.env } = {}) {
+function resolveExecutionPlan({ complexity, route, env = process.env } = {}) {
   const normalizedComplexity = String(complexity ?? env.HEADGATE_COMPLEXITY ?? '').trim().toLowerCase();
   if (!KNOWN_COMPLEXITIES.has(normalizedComplexity)) {
     throw new Error(
@@ -130,7 +130,8 @@ function resolveExecutionPlan({ complexity, env = process.env } = {}) {
     return { provider, tag: PROVIDER_TAGS[provider], model, effort };
   };
   let targets;
-  switch (normalizedComplexity) {
+  if (route === undefined) route = normalizedComplexity;
+  switch (route) {
     case 'trivial':
       targets = [target('claude', 'TRIVIAL', 'claude-sonnet-5-6', 'low')];
       break;
@@ -146,8 +147,10 @@ function resolveExecutionPlan({ complexity, env = process.env } = {}) {
         target('claude', 'COMPLEX_CLAUDE', 'claude-opus-5-6', 'xhigh'),
       ];
       break;
+    default:
+      throw new Error('Unsupported review route');
   }
-  return { complexity: normalizedComplexity, requireAll: true, targets };
+  return { complexity: normalizedComplexity, route, requireAll: true, targets };
 }
 
 function buildSubprocessEnv(env = process.env) {
@@ -1655,7 +1658,7 @@ function mergeParsedReviews(entries, expected, riskTier) {
   return { event, body, ledger };
 }
 
-function buildDegradedFailureBody(helpers, expected, env, { complexity, targets, failures, succeeded }) {
+function buildDegradedFailureBody(helpers, expected, env, { complexity, route, targets, failures, succeeded }) {
   const base = helpers.degradedBody(expected, env);
   const safeFailures = failures.map((f) => sanitizeReservedHeadgateMarkers(f));
   const detailsLines = [
@@ -1663,7 +1666,7 @@ function buildDegradedFailureBody(helpers, expected, env, { complexity, targets,
     `### Subscription CLI Failure Details (complexity: \`${complexity}\`)`,
     ...(targets.length > 1
       ? [
-          `This \`${complexity}\` review requires **all** configured reviewers (${targets.map(formatTargetLabel).join(' + ')}) to succeed; failing closed because one or more failed.`,
+          `The \`${route}\` route requires **all** configured reviewers (${targets.map(formatTargetLabel).join(' + ')}) to succeed; failing closed because one or more failed.`,
         ]
       : []),
     ...safeFailures.map((f) => `- **Failed:** ${f}`),
@@ -1727,8 +1730,13 @@ async function run(options = {}) {
   };
   const context =
     options.context || fs.readFileSync(options.contextPath || env.REVIEW_CONTEXT || 'review_context.md', 'utf8');
+  const requiresPair = String(env.RISK_TIER).trim().toUpperCase() === 'R3';
+  if (requiresPair && options.route !== undefined && options.route !== 'complex') {
+    throw new Error('R3 requires the complex review route');
+  }
   const plan = resolveExecutionPlan({
     complexity: options.complexity,
+    route: requiresPair ? 'complex' : options.route,
     env,
   });
   const priorState = loadPriorReconciliationState(env, options, expected);
@@ -1745,13 +1753,15 @@ async function run(options = {}) {
   const submit = options.submitReview || ((repo, pr, payload) => defaultSubmit(repo, pr, payload, env));
   const spawn = options.spawn || spawnAsync;
 
-  const modelSummary = plan.targets.map(formatTargetSlug).join('+');
+  const { complexity, route } = plan;
+  const label = route === complexity ? complexity : `${complexity}, route: ${route}`;
+  const summary = { complexity, route, models: plan.targets.map(formatTargetSlug).join('+') };
   const t0 = now();
   const failures = [];
   const successes = [];
 
   log(
-    `::notice::HeadGate subscription CLI (${plan.complexity}): running ${plan.targets.length} required reviewer(s): ${plan.targets.map(formatTargetLabel).join(' + ')}`,
+    `::notice::HeadGate subscription CLI (${label}): running ${plan.targets.length} required reviewer(s): ${plan.targets.map(formatTargetLabel).join(' + ')}`,
   );
   const settled = await Promise.allSettled(
     plan.targets.map((target) => executeTarget(target, { prompt, timeoutMs, env, spawn, helpers, expected })),
@@ -1774,30 +1784,26 @@ async function run(options = {}) {
     if (env.HEADGATE_CONVERGENCE === '1') {
       // The workflow publishes a pending status. No code review exists for
       // this attempt, and a retry must not consume a substantive round.
-      const result = { complexity: plan.complexity, models: modelSummary, degraded: true, status: 'INCONCLUSIVE' };
+      const result = { ...summary, degraded: true, status: 'INCONCLUSIVE' };
       writeGithubOutputs(env, result);
       return { ...result, failures };
     }
     const body = buildDegradedFailureBody(helpers, expected, env, {
-      complexity: plan.complexity,
+      complexity,
+      route,
       targets: plan.targets,
       failures,
       succeeded: successes.map((s) => formatTargetLabel(s.target)),
     });
     const payload = { commit_id: expected.headSha, event: 'REQUEST_CHANGES', body };
     submit(expected.repository, expected.prNumber, payload);
-    writeGithubOutputs(env, {
-      complexity: plan.complexity,
-      models: modelSummary,
-      degraded: 'true',
-    });
+    writeGithubOutputs(env, { ...summary, degraded: 'true' });
     warn(
-      `::warning::HeadGate subscription CLI review failed (${plan.complexity}; ${failures.join('; ')}); submitted fail-closed REQUEST_CHANGES`,
+      `::warning::HeadGate subscription CLI review failed (${label}; ${failures.join('; ')}); submitted fail-closed REQUEST_CHANGES`,
     );
     return {
       ...payload,
-      complexity: plan.complexity,
-      models: modelSummary,
+      ...summary,
       providers: plan.targets.map((t) => t.provider),
       degraded: true,
       failures,
@@ -1821,18 +1827,13 @@ async function run(options = {}) {
   const payload = { commit_id: expected.headSha, event: finalResult.event, body: finalResult.body };
   validateSubmittedReviewMarkers(payload.body, { requireLedger: true });
   submit(expected.repository, expected.prNumber, payload);
-  writeGithubOutputs(env, {
-    complexity: plan.complexity,
-    models: modelSummary,
-    degraded: 'false',
-  });
+  writeGithubOutputs(env, { ...summary, degraded: 'false' });
   log(
-    `::notice::HeadGate subscription CLI (${plan.complexity}: ${successes.map((s) => formatTargetLabel(s.target)).join(' + ')}) submitted ${finalResult.event} with ${finalResult.ledger.findings.length} finding(s) and ${reconciled.payload.entries.length} reconciliation entry(ies)`,
+    `::notice::HeadGate subscription CLI (${label}: ${successes.map((s) => formatTargetLabel(s.target)).join(' + ')}) submitted ${finalResult.event} with ${finalResult.ledger.findings.length} finding(s) and ${reconciled.payload.entries.length} reconciliation entry(ies)`,
   );
   return {
     ...payload,
-    complexity: plan.complexity,
-    models: modelSummary,
+    ...summary,
     provider: successes.length === 1 ? successes[0].target.provider : successes.map((s) => s.target.provider).join('+'),
     providers: successes.map((s) => s.target.provider),
     ledger: finalResult.ledger,

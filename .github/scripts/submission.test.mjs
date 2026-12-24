@@ -7,8 +7,9 @@ import test from 'node:test';
 import cli from '../../scripts/headgate-cli-review.js';
 import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
 
-const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40), risk: 'R2', complexity: 'standard' };
-const { repo, number, head, risk, complexity } = context;
+const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40),
+  risk: 'R2', complexity: 'standard', route: 'standard' };
+const { repo, number, head, risk, complexity, route } = context;
 const blocker = { ids: ['FAST-001'], path: 'amount.js', line: 1, summary: 'Missing negative amount guard',
   active: true, currency: 'current_head', severity: 'high', resolution_latest: null };
 const claim = { ref: 'FAST-001', status: 'RESOLVED', evidence: 'amount.js now rejects negative amounts before saving.' };
@@ -57,7 +58,7 @@ esac\n`, { mode: 0o700 });
   const response = ['## Verdict: APPROVE', '', inline ? advisory : '## Findings\n\nNo findings.'];
   if (prior) response.push('', '```reconciliation-claims', JSON.stringify({ claims: [claim] }), '```');
   const result = await cli.run({
-    env, context: 'amount.js rejects negative amounts before saving.',
+    env, route, context: 'amount.js rejects negative amounts before saving.',
     priorContext: { number, head_sha: head, reconciliation_failed: false, has_prior_findings: prior,
       findings: prior ? [{ source: 'review', summary: blocker.summary }] : [] },
     spawn: () => ({ status: 0, stdout: response.join('\n') }),

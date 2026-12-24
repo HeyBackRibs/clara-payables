@@ -218,12 +218,16 @@ test('resolveExecutionPlan routes all 4 HeadGate complexities to the configured 
 
   assert.throws(() => cli.resolveExecutionPlan({ env: {} }), /Unsupported HEADGATE_COMPLEXITY/);
   assert.throws(() => cli.resolveExecutionPlan({ complexity: 'mega', env: {} }), /Unsupported HEADGATE_COMPLEXITY/);
+  for (const route of ['mega', '', null]) {
+    assert.throws(() => cli.resolveExecutionPlan({ complexity: 'standard', route }), /Unsupported review route/);
+  }
 });
 
 test('per-tier models and efforts cannot bypass the required provider pair', () => {
   const plan = cli.resolveExecutionPlan({
-    complexity: 'complex',
+    complexity: ' Complex ',
     env: {
+      HEADGATE_ROUTE: 'trivial',
       HEADGATE_CLI_PROVIDERS: 'agy',
       HEADGATE_COMPLEX_CODEX_MODEL: 'custom-model',
       HEADGATE_COMPLEX_CODEX_EFFORT: 'high',
@@ -771,10 +775,10 @@ async function runTrivialReview({ expected, priorContext, findingRegistry, conte
   return { res, submitted, body: submitted[0]?.payload.body };
 }
 
-async function runComplexReview({ expected, priorContext, findingRegistry, codexResp, claudeResp, riskTier = 'R2', helpers = makeStubHelpers() }) {
+async function runComplexReview({ expected, priorContext, findingRegistry, codexResp, claudeResp, riskTier = 'R2', helpers = makeStubHelpers(), complexity = 'complex' }) {
   const submitted = [];
   const res = await cli.run({
-    complexity: 'complex',
+    complexity,
     priorContext,
     findingRegistry,
     expected,
@@ -894,16 +898,53 @@ test('convergence discards a successful reviewer when its required peer returns 
   assert.match(res.failures[0], /Claude Code/);
 });
 
+test('R3 route selects required reviewers without changing complexity or granting approval', async () => {
+  const expected = makeExpected('sha_r3_routes');
+  for (const route of ['trivial', 'fast-standard', 'standard']) {
+    await assert.rejects(cli.run({
+      expected, ...makeCleanReconFixtures(expected), route, context: 'diff', helpers: makeStubHelpers(),
+      env: { HEADGATE_COMPLEXITY: 'trivial', RISK_TIER: 'R3' },
+      spawn: () => assert.fail('weak route must be rejected before execution'),
+      submitReview: () => assert.fail('weak route must not submit a review'),
+    }), /R3 requires the complex review route/);
+  }
+  for (const route of ['complex', undefined]) {
+    const notices = [];
+    const submitted = [];
+    const result = await cli.run({
+      expected, ...makeCleanReconFixtures(expected), route, context: 'diff',
+      env: { HEADGATE_COMPLEXITY: 'fast-standard', RISK_TIER: 'R3' },
+      helpers: makeStubHelpers(), log: line => notices.push(line), logWarning: () => {},
+      submitReview: (_repo, _pr, payload) => submitted.push(payload.event),
+      spawn: (cmd, args) => {
+        if (cmd === '/bin/bash') return claudeResult(makeApproveMd(), 'claude-opus-5-6', { is_error: true });
+        assert.equal(cmd, 'codex');
+        assertFastCodex([cmd, ...args], 'ultra');
+        fs.writeFileSync(args[args.indexOf('-o') + 1], makeApproveMd());
+        return { status: 0 };
+      },
+    });
+    assert.equal(result.complexity, 'fast-standard');
+    assert.equal(result.route, 'complex');
+    assert.ok(notices[0].includes('fast-standard, route: complex'));
+    assert.deepEqual(result.providers, ['codex', 'claude']);
+    assert.deepEqual(submitted, ['REQUEST_CHANGES']);
+    assert.match(result.body, /Completed \(discarded due to required peer failure\):.*Codex/);
+  }
+});
+
 test('clean R3 reviews require a human even when both reviewers approve', async () => {
   const expected = makeExpected('sha_r3');
   const fixture = { expected, ...makeCleanReconFixtures(expected), riskTier: 'R3' };
-  const single = await runTrivialReview({ ...fixture, response: makeApproveMd() });
-  const dual = await runComplexReview({ ...fixture, codexResp: makeApproveMd(), claudeResp: makeApproveMd() });
-  for (const { submitted, body } of [single, dual]) {
+  for (const complexity of ['trivial', 'complex']) {
+    const { res, submitted, body } = await runComplexReview({
+      ...fixture, complexity, codexResp: makeApproveMd(), claudeResp: makeApproveMd(),
+    });
+    assert.deepEqual(res.providers, ['codex', 'claude']);
     assert.equal(submitted[0].payload.event, 'COMMENT');
     assert.deepEqual(decodeLedgerFromBody(body).findings, []);
+    assert.match(body, /^## Verdict: Human Review Required/);
   }
-  assert.match(dual.body, /^## Verdict: Human Review Required/);
 });
 
 test('advisory findings never veto single or dual reviews, even with the old parser', async () => {
@@ -920,7 +961,7 @@ test('advisory findings never veto single or dual reviews, even with the old par
       assert.equal(decodeLedgerFromBody(body).findings[0].severity, severity);
     }
   }
-  const human = await runTrivialReview({ ...fixture, response: findingMd('medium'), riskTier: 'R3' });
+  const human = await runComplexReview({ ...fixture, codexResp: makeApproveMd(), claudeResp: findingMd('medium'), riskTier: 'R3' });
   assert.equal(human.res.event, 'COMMENT');
   const mixed = await runComplexReview({ ...fixture, codexResp: findingMd('high'), claudeResp: findingMd('low') });
   assert.equal(mixed.res.event, 'REQUEST_CHANGES');

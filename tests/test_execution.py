@@ -16,6 +16,7 @@ from payables.__main__ import main
 from payables.adapter import local_registry
 from payables.app import create_app
 from payables.db import connect
+from payables.publisher import publish
 from payables.scheduler import run_due
 from payables.seed import DEMO_USERS, seed
 
@@ -886,6 +887,27 @@ def _start(auto, dsn, claim):
         payload, stopped = dispatch.start(conn, "clara-demo", claim)
         assert not stopped
         return payload
+
+
+def test_dispatch_publishes_attempt_only_after_acceptance(auto, db, database_url):
+    claim = _reserve(auto, database_url)
+    payload = _start(auto, database_url, claim)
+    publish(database_url)
+    assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
+    attempts = "SELECT payload->>'payment_id' FROM report_events WHERE event_name='ap_payment_execution_attempted'"
+    assert db.execute(attempts).fetchall() == []
+    assert not db.execute("SELECT 1 FROM event_quarantine").fetchone()
+
+    registry = local_registry(database_url, "clara-demo", lambda: NOW)
+    paid = registry.post(
+        "/mock-registry/boletos/pay",
+        json=payload,
+        headers={"X-Dispatch-Owner": claim.owner},
+    )
+    assert paid.json["status"] == "PAID"
+    publish(database_url)
+    assert db.execute(attempts).fetchall() == [(claim.payment_id,)]
+    assert not db.execute("SELECT 1 FROM event_quarantine").fetchone()
 
 
 def test_adapter_replay_after_lost_acknowledgment(pix_flag, db, database_url):

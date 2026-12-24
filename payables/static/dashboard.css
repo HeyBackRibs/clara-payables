@@ -57,6 +57,13 @@ aside a[aria-current] { font-weight: 600; box-shadow: inset 3px 0 var(--color-hi
 .profile span { display: block; color: var(--color-light); font-size: 0.75rem; }
 
 main { padding: var(--space-xl) clamp(1.5rem, 3.5vw, 4rem); }
+.safety { margin-bottom:var(--space-lg); padding:var(--space-md); background:var(--color-soft); border-radius:var(--radius-control); }
+.safety summary { cursor:pointer; font-weight:600; }
+.safety a { text-decoration:underline; }
+.safety p { margin:var(--space-sm) 0; }
+.safety [role="alert"] { color:var(--color-error); }
+.safety dl { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:var(--space-sm); }
+.safety dd { text-align:right; font-weight:600; }
 header, .ledger-heading { gap: var(--space-md); justify-content: space-between; }
 .actions, .primary, .control { gap: var(--space-sm); }
 .primary, .control, .icon-button {

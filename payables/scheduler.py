@@ -9,7 +9,7 @@ from . import authorization, batches, dispatch, reservation, settlement
 from .adapter import local_registry
 from .calendar import SP
 from .db import connect, lock_flags
-from .decisions import DecisionError, decision_time
+from .decisions import PAUSED, DecisionError, decision_time, execution_denial
 from .schedule_rules import in_slot
 
 COMPANY = "clara-demo"
@@ -177,7 +177,14 @@ def _reserve(conn, pid, bid, noon):
         return []
     now = decision_time()
     day = members[0]["settlement"]
-    if not enabled or not scheduling or any(p["schedule_paused"] for p in members):
+    action = "retry" if noon else "schedule"
+    denied = execution_denial(
+        action, enabled, scheduling, paused=any(p["schedule_paused"] for p in members)
+    )
+    if denied:
+        if denied == PAUSED:
+            for member in members:
+                dispatch.audit(conn, member, action, now, denied, effective=day)
         return []
     audit = {"effective": day}
     try:
@@ -234,7 +241,10 @@ def run_due(dsn=None, *, clock=None):
                 """SELECT DISTINCT CASE WHEN p.batch_id IS NULL THEN p.payment_id END AS pid,
                 p.batch_id, p.status='RETRY_SCHEDULED' AS noon
                 FROM payments p LEFT JOIN payment_batches b USING(company_id,batch_id)
-                WHERE p.company_id=%s AND p.is_scheduled AND NOT p.schedule_paused AND p.rail='boleto'
+                WHERE p.company_id=%s AND p.is_scheduled AND p.rail='boleto'
+                  AND (NOT p.schedule_paused OR NOT EXISTS (
+                     SELECT FROM global_flags g CROSS JOIN companies c WHERE c.company_id=p.company_id
+                     AND g.ap_payment_execution_enabled AND c.ap_payment_execution_enabled))
                   AND p.review_quote_id IS NOT NULL AND p.authorized_at_sp IS NOT NULL
                   AND (p.batch_id IS NULL OR b.request_id IS NOT NULL)
                   AND p.status IN ('SCHEDULED','RETRY_SCHEDULED') AND NOT p.is_noon_retry

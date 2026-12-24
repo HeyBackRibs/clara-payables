@@ -5,7 +5,8 @@ import test from 'node:test';
 import { decideGate } from './human-gate.mjs';
 import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
 
-const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40), risk: 'R3', complexity: 'complex' };
+const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40),
+  risk: 'R3', complexity: 'complex', route: 'complex' };
 const { head, repo, number, risk } = context;
 const proof = receipt(context);
 const blocker = { id: 'CODEX-001', severity: 'high' };
@@ -33,11 +34,40 @@ const approval = {
 };
 
 test('an unchanged R1 head needs a new audit after escalation even with independent approval', () => {
-  const low = { ...context, risk: 'R1', complexity: 'trivial' };
+  const low = { ...context, risk: 'R1', complexity: 'trivial', route: 'trivial' };
   const app = { ...request, state: 'APPROVED', body: stampReview(body(), receipt(low)) };
   assert.deepEqual(gateEvidence([app], low).rows, [app]);
   assert.ok(gateEvidence([app, approval], context).pending);
   assert.ok(gateEvidence([{ ...app, state: 'DISMISSED' }], low).pending);
+});
+
+test('tiny R3 changes require both reviewers even if the requested route is weaker', () => {
+  const sensitive = { ...context, complexity: 'trivial' };
+  const dual = receipt(sensitive);
+  assert.deepEqual(dual.reviewers.map(r => r.provider).sort(), ['claude', 'codex']);
+  const review = candidate => ({ ...comment, body: stampReview(body(), candidate) });
+  const audit = review(dual);
+  assert.deepEqual(gateEvidence([audit], sensitive).rows, [audit]);
+  for (const route of ['trivial', 'fast-standard', 'standard']) {
+    const weak = { ...sensitive, route };
+    assert.throws(() => receipt(weak), /route/);
+    const single = { ...receipt({ ...weak, risk: 'R2' }), risk: 'R3' };
+    assert.ok(gateEvidence([review(single), approval], weak).pending);
+    assert.ok(gateEvidence([review(single), approval], sensitive).pending);
+    assert.ok(gateEvidence([review({ ...single, route: 'complex' })], sensitive).pending);
+    assert.ok(gateEvidence([review({ ...dual, route })], weak).pending);
+    assert.deepEqual(gateEvidence([audit], weak).rows, [audit]);
+  }
+});
+
+test('neither a missing nor a malformed route can default to measured complexity', () => {
+  for (const route of [undefined, null, '', 'unknown', 'COMPLEX', ['complex']]) {
+    const invalid = { ...context, route };
+    assert.throws(() => receipt(invalid), /route/);
+    assert.ok(gateEvidence([comment], invalid).pending);
+    const review = { ...comment, body: stampReview(body(), { ...proof, route }) };
+    assert.ok(gateEvidence([review], context).pending);
+  }
 });
 
 test('missing, weaker, stale-policy or incomplete reviewer evidence cannot authorize replay', () => {

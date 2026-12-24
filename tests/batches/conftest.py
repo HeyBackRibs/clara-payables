@@ -42,11 +42,18 @@ class Run:
             path, data={"csrf_token": "private-batch-token", **fields}
         )
 
-    def review(self, ids=("bill-1", "bill-2"), prior="", requested="2026-12-24"):
+    def review(
+        self,
+        ids=("bill-1", "bill-2"),
+        prior="",
+        requested="2026-12-24",
+        *,
+        week="2026-12-21",
+    ):
         key = uuid4()
         response = self.post(
             "/weekly/review",
-            week_start="2026-12-21",
+            week_start=week,
             requested_date=requested,
             request_id=str(key),
             prior_batch_id=prior,

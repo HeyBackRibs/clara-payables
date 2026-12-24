@@ -2,6 +2,8 @@ from datetime import timedelta
 
 import pytest
 
+from payables import safety
+
 
 def _challenge(run, action):
     bid = run.review()
@@ -143,8 +145,20 @@ def _completed(db, bid, status, paid, amount):
     ).fetchall() == [("ap_batch_completed",), ("ap_batch_dispatched",)]
 
 
-@pytest.mark.parametrize("refusal", ["INVALID_PAYEE_DATA", "AMOUNT_CHANGED"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "INVALID_PAYEE_DATA",
+        "AMOUNT_CHANGED",
+        "ALREADY_PAID_ELSEWHERE",
+        "EXPIRED_OR_CANCELED_BOLETO",
+        "PROVIDER_INTERNAL_ERROR",
+    ],
+)
 def test_only_material_refusal_stops_next_member(run, db, refusal):
+    db.execute(
+        """INSERT INTO safety_faults (company_id,bill_id) VALUES ('clara-demo','bill-1')"""
+    )
     run.policy("none")
     bid, form = _challenge(run, "submit")
     run.fault("bill-1", refusal)
@@ -157,6 +171,11 @@ def test_only_material_refusal_stops_next_member(run, db, refusal):
     _member(db, bid, "bill-1", 10210, refusal)
     _member(db, bid, "bill-2", 9790, refusal if changed else "PAID", sent=not changed)
     _completed(db, bid, status, 0 if changed else 1, 0 if changed else 9790)
+    # Exclude only the preassigned fixture, never its independently paid sibling.
+    facts = safety.dashboard(db, run.now)
+    assert facts["first"] == facts["paid"] == int(not changed)
+    assert facts["sample_50"] == "HOLD"
+    assert not facts["incomplete"] and not facts["breaches"]
 
 
 @pytest.mark.parametrize("late", ["PAID", "INVALID_PAYEE_DATA"])

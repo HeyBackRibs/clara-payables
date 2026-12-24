@@ -6,7 +6,7 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, batches, dispatch, weekly
+from . import approvals, batches, dispatch, safety, weekly
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
@@ -209,6 +209,10 @@ def create_app(dsn: str | None = None) -> Flask:
                 values["entries"] = entries(conn, _COMPANY)
             else:
                 filters = _payment_filters()
+                if role == "admin":
+                    values["safety"] = safety.dashboard(
+                        conn, app.config["QUOTE_CLOCK"]().astimezone(SP)
+                    )
                 values.update(payments(conn, _COMPANY, **filters))
                 tab = filters.pop("tab")
                 applied = {k: v for k, v in filters.items() if v}

@@ -31,76 +31,56 @@ export function changedFiles(base, head) {
   });
 }
 
-const governance = /(^|\/)(?:\.github|\.omp|\.githooks|\.gitmodules|\.gitattributes|\.gitignore|scripts?|codeowners|agents|governance|polic(?:y|ies)|rules|dockerfile|(?:docker-)?compose|makefile|ci|deploy)(?:[./_-]|$)|head[-_]?gate|risk[-_]?(?:config|policy)/;
-const dependencies = /(^|\/)(?:requirements[^/]*\.(?:txt|in)|constraints[^/]*\.txt|pyproject\.toml|setup\.(?:py|cfg)|pipfile|package\.json|(?:package-lock|npm-shrinkwrap)\.json|pnpm-lock\.yaml|go\.(?:mod|sum)|cargo\.toml|gemfile|composer\.json|\.npmrc|dependencies)(?:$|[./])|\.lock(?:b|\.|$)|[-_]lock\./;
-const security = /security|auth(?!or(?:s|\.))|secrets?|credentials?|password|passkey|permissions?|access[-_]?control|login|log[-_]in|sign[-_]?in|csrf|cors|crypto|encrypt|private[-_]?key|api[-_]?key|(^|[./_-])(?:roles?|rbac|otp|mfa|jwt|tokens?(?!\.css$)|ssh|tls|certs?|pem|key|env)(?:[./_-]|$)/;
-const identityData = /session|(^|\/)(?:data|fixtures?)\/.*(?:user|identity|account|company|companies|sensitive)/;
-const money = /money|monetary|currency|decimal|centavos?|amount|principal|interest|balance|transaction|refund|(^|[./_-])(?:brl|cents?|fines?|fees?|totals?|quotes?|limits?|multas?|juros)(?:[./_-]|$)/;
-const payments = /approv|registry|calendar|cut[-_]?off|business[-_]?day|time[-_]?zone|sao[-_]?paulo|payment|pagamento|boleto|idempoten|ledger|reconcil|transfer|batch|execut|settle|schedul|roll[-_]?back|reversal|rejection|refusal|retry|retries|timeout|dispatch|beneficiary|barcode|feature[-_]?flag|(^|[./_-])(?:rails?|pay|paid|payees?|payouts?|pix|bills?|billing|utility|holds?|flags?|audit|dda)(?:[./_-]|$)/;
-const database = /(^|\/)(?:payables\/.*\.pyi?$|migrations?(?:\/|$))|(^|[./_-])(?:sql|db|schema|seed|history|conftest)(?:[./_-]|$)|(^|\/)test_app\.py$/;
-const editorial = /\.(?:md|rst|markdown)$|(^|\/)(?:docs\/.*\.txt|(?:license|changelog)(?:\.txt)?)$/;
-const testFile = /(^|\/)(?:__tests__|tests?|specs?)\/|(^|\/)test_|[._-](?:test|spec)\./;
-const dataFile = /(^|\/)(?:data|fixtures?)\/|\.(?:csv|tsv|jsonl?|parquet|xlsx?)$/;
-const uiFile = /(^|\/)(?:frontend|web|ui|templates|static|components)\/|\.(?:html|css|jsx|tsx|vue|svelte)$/;
+// Exact application or test paths that both reviewers and the owner agreed need only R2.
+// Editing this list is a governance change, so it is always R3 itself.
+const approvedR2 = [];
+
+// The first match decides. Never infer safety from file contents: anything unlisted is R3.
+const rules = [
+  ['governance', 'R3', path => /(^|\/)\./.test(path)],
+  // Includes variants that tools load, such as AGENTS.override.md and CLAUDE.local.md.
+  ['agent-instructions', 'R3', path => /(^|\/)(agents|claude|gemini|skill)([._-][^/]*)?\.md$|(^|\/)codeowners$/i.test(path)],
+  ['documentation', 'R0', path => /(^|\/)README\.md$|^(docs|artifacts)\/.+\.md$/.test(path)],
+  ['governance', 'R3', path => /^scripts\/|^(pyproject\.toml|uv\.lock)$/.test(path)],
+  ['database', 'R3', path => /^(sql|fixtures|data)\/|\.sql$/.test(path)],
+  ['styling', 'R1', path => /\.css$/.test(path)],
+  ['approved-r2', 'R2', path => approvedR2.includes(path)],
+  ['tests', 'R3', path => /^tests\//.test(path)],
+  ['application', 'R3', path => /^payables\//.test(path)],
+  ['unlisted', 'R3', () => true],
+];
+
+// Prose, tests and generated lockfiles don't measure implementation scope, whatever their risk.
+const outsideScope = /\.md$|^tests\/|\.test\.|\.lock$|(^|\/)(package-lock|npm-shrinkwrap)\.json$|-lock\.yaml$/;
 
 export function classify(changes, { labels = [], audit = false, unresolved = false } = {}) {
   if (!Array.isArray(changes) || !changes.length) throw new Error('Empty change manifest');
-  const reasons = new Set();
-  let total = 0, implementation = 0, files = 0;
-  let docsOnly = true, data = false, ui = false, backend = false;
-  for (const change of changes) {
+  let total = 0, implementation = 0, count = 0;
+  const files = changes.map(change => {
     validate(change);
-    if (change.binary) reasons.add('risk:binary');
-    total += change.lines;
-    if (!Number.isSafeInteger(total)) throw new Error('Invalid total line count');
-    const lower = change.path.toLowerCase();
-    if (governance.test(lower) || dependencies.test(lower)) reasons.add('risk:governance');
-    // Split camel-case UI names such as OTPInput and PayNow before matching whole terms.
-    const path = change.path.replace(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/g, '_').toLowerCase();
-    if (security.test(path)) reasons.add('risk:security');
-    if (editorial.test(path)) continue;
-    docsOnly = false;
-    if (identityData.test(path)) reasons.add('risk:security');
-    if (database.test(path) || money.test(path) || payments.test(path)) reasons.add('risk:financial');
-    data ||= dataFile.test(path);
-    if (testFile.test(path)) continue;
-    implementation += change.lines;
-    files++;
-    ui ||= uiFile.test(path);
-    backend ||= /(^|\/)(?:backend|api|server)\/|\.(?:py|go|rs|java)$/.test(path);
-  }
+    const { path, lines, binary } = change;
+    const [rule, tier] = binary ? ['binary', 'R3'] : rules.find(([, , matches]) => matches(path));
+    total += lines;
+    if (!outsideScope.test(path)) {
+      implementation += lines;
+      count++;
+    }
+    return { path, tier, rule };
+  });
+  if (!Number.isSafeInteger(total)) throw new Error('Invalid total line count');
 
-  const crossComponent = ui && (backend || data);
-  let risk = reasons.size ? 'R3' : docsOnly ? 'R0' : 'R1';
-  if (risk !== 'R3') {
-    if (data) reasons.add('risk:data');
-    if (crossComponent) reasons.add('risk:cross_component');
-    if (implementation >= 800 || files >= 11) reasons.add('risk:broad_change');
-    if (reasons.size) risk = 'R2';
-    else reasons.add(docsOnly ? 'risk:editorial_only' : 'risk:functional_change');
-  }
-  const floor = risk;
-  for (const label of labels) {
-    const override = /^risk-override:(R[0-3])$/i.exec(label)?.[1].toUpperCase();
-    if (override > risk) risk = override;
-  }
-  if (risk !== floor) reasons.add(`risk:override_${risk}`);
+  // Overrides can only raise the highest tier in the diff.
+  const overrides = labels.map(label => /^risk-override:(R[0-3])$/i.exec(label)?.[1].toUpperCase()).filter(Boolean);
+  const risk = [...files.map(file => file.tier), ...overrides].sort().at(-1);
 
-  let complexity;
-  if (risk === 'R3' || crossComponent || implementation >= 1000) {
-    complexity = 'complex';
-    reasons.add(risk === 'R3' ? 'complexity:human_review' : crossComponent ? 'complexity:cross_component' : 'complexity:large_implementation');
-  } else if (risk === 'R2' || audit || unresolved) {
-    complexity = 'standard';
-    if (risk === 'R2') reasons.add('complexity:r2_floor');
-    if (audit) reasons.add('complexity:audit_mode');
-    if (unresolved) reasons.add('complexity:prior_open_findings');
-  } else if (total < 400 && implementation < 150 && files <= 4) {
-    complexity = 'trivial';
-    reasons.add('complexity:small_change');
-  } else {
-    complexity = 'fast-standard';
-    reasons.add('complexity:medium_change');
-  }
-  return { risk, complexity, reasons: [...reasons] };
+  const complexity = implementation >= 1000 || count >= 15 ? 'complex'
+    : implementation >= 150 || count > 4 ? 'standard'
+    : implementation >= 50 || count > 2 || total >= 400 ? 'fast-standard' : 'trivial';
+
+  let route = complexity;
+  if (risk === 'R3') route = 'complex';
+  else if (risk === 'R2' && complexity === 'trivial') route = 'fast-standard';
+  else if (risk < 'R2' && complexity !== 'trivial') route = 'fast-standard';
+  if ((audit || unresolved) && route !== 'complex') route = 'standard';
+  return { risk, complexity, route, files };
 }
