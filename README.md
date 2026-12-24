@@ -641,6 +641,16 @@ switch flags. The drill timings use a controlled clock and simulated on-call
 actions, not a real pager. Keep promotion on hold without the separate
 [human and operational approvals](artifacts/current-mvp/launch-plan.md).
 
+## AI session history
+
+Open the [offline session index](docs/ai-sessions/index.html) locally in a
+browser. It contains the public build dialogue and tool names in São Paulo
+time, not tool arguments, results, hidden context or raw session files.
+
+`./scripts/omp-export-sessions.sh` refreshes the pages from local root
+sessions. Inspect them before sharing. Pattern-based redaction cannot
+recognize every sensitive detail. Never commit `.omp-sessions/` or pilot data.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
