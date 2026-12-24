@@ -218,6 +218,34 @@ def test_orphan_batch_approval_is_not_a_request():
         report([decision, submit("run")])
 
 
+@pytest.mark.parametrize("batch", [None, "run"])
+def test_explicit_approval_must_precede_cancellation_in_any_event_order(batch):
+    at = "2026-01-09T16:00-03:00"
+    events = [submit("a", batch)]
+    if batch:
+        events.append(submit("b", batch))
+    events.append(event("payment_approved", at, batch, payment_id="a"))
+    if batch:
+        events.append(
+            event(
+                "batch_approved",
+                at,
+                batch,
+                batch_id=batch,
+                approval_rule="one_approver",
+            )
+        )
+    cancellation = {"company_id": "co", "payment_id": "a"}
+    before = dict(cancellation, canceled_at_sp="2026-01-09T15:30-03:00")
+    after = dict(cancellation, canceled_at_sp="2026-01-09T16:30-03:00")
+    for ordered in (events, events[::-1]):
+        with pytest.raises(ValueError):
+            report(ordered, cancellations=[before])
+        approved = report(ordered, cancellations=[after])[0]
+        assert approved["median_hours"] == "1.00"
+        assert approved["canceled"] == 0
+
+
 def test_only_the_last_member_cancellation_closes_the_request():
     events = [submit("a", "run"), submit("b", "run")]
     at = "2026-01-09T16:00-03:00"
