@@ -39,8 +39,13 @@
         <strong>Review saved</strong>
         <span>Quotes will be checked again before you receive a code.</span>
         <span class="review-total">Total <strong>{{ review.total_centavos|brl }}</strong></span>
-        <button class="primary" id="submit-batch" type="button" aria-haspopup="dialog" data-batch="{{ review.batch_id }}" {% if not execution_enabled or requested_date != today %}disabled{% endif %}>Submit Batch</button>
-        {% if requested_date != today %}<span>Only batches with today’s payment date in São Paulo can be submitted.</span>{% endif %}
+        {% set preview = not (schedule_enabled and requested_date > today) if review.is_scheduled else requested_date != today %}
+        {% if preview %}
+          <span>Preview only. Scheduling is unavailable for this review. Choose today’s payment date and review again to submit an immediate batch.</span>
+        {% elif review.is_scheduled %}
+          <span>Scheduled run: 08:00 on {{ day(review.effective_settlement_date) }} (São Paulo). Only a confirmed internal provider error allows one retry at 12:00 that day.</span>
+        {% endif %}
+        <button class="primary" id="submit-batch" type="button" aria-haspopup="dialog" data-batch="{{ review.batch_id }}" {% if not execution_enabled or preview %}disabled{% endif %}>Submit Batch</button>
       {% else %}
         <strong>Review incomplete</strong>
         {% if review.quotes|length != selected|length or review.quotes.values()|selectattr('quote_centavos', 'none')|first is defined %}

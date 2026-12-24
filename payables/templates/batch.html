@@ -44,7 +44,7 @@
       <form id="confirm-batch" method="post" autocomplete="off" hidden>
         <p id="batch-helper">Mock code: <strong id="batch-mock-code"></strong> · Valid for 120 seconds. Three failed attempts lock the batch for 15 minutes or until an admin resets it.</p>
         <label>5-digit code<input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required aria-describedby="batch-helper"></label>
-        <button class="primary">Confirm</button>
+        <button class="primary" aria-describedby="batch-effect">Confirm</button>
       </form>
       <button type="button" class="control" id="retry-batch" hidden>Get a new code</button>
     {% endif %}

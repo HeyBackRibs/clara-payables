@@ -166,14 +166,14 @@
     add('Payee', terms.payee_name || 'Payee not listed');
     add('CNPJ or CPF', terms.payee_document);
     add('Rail', label(terms.rail));
-    add('Target date', date(terms.settlement_date));
+    add(terms.is_scheduled ? 'Settlement date' : 'Target date', date(terms.settlement_date));
     if (dialog === drawer) {
       add('Due date', date(terms.due_date));
       add('Source', label(terms.source));
       if (terms.expense_details) add('Expense details', terms.expense_details);
       add('Requester', terms.requester_email);
       if (terms.rejection_code) {
-        add(terms.status === 'FAILED' ? 'Failure reason' : 'Rejection reason', label(terms.rejection_code));
+        add(terms.status === 'REJECTED' ? 'Rejection reason' : 'Failure reason', label(terms.rejection_code));
       }
     }
     add('Approval', describe(terms.approval_rule, terms.approver_email));
@@ -183,8 +183,16 @@
     add('Total', brl(terms.amount_centavos));
   }
 
-  function confirmationEffect(terms) {
-    if (terms.is_scheduled) return 'Confirm to schedule this payment. Scheduled execution is paused.';
+  function confirmationEffect(terms, manual = false) {
+    if (terms.is_scheduled) {
+      if (!terms.execution_enabled) {
+        const action = manual ? 'submit a paused schedule for approval' : 'authorize a paused schedule';
+        return `Confirm to ${action} for 08:00 on ${date(terms.settlement_date)} (São Paulo). Execution is paused. No funds will be reserved and neither the payment nor a 12:00 retry will run. Cancel and submit a new review to pay.`;
+      }
+      const action = manual ? 'Confirm to request approval to schedule' : 'Confirm to schedule';
+      return `${action} this payment for 08:00 on ${date(terms.settlement_date)} (São Paulo). This includes one retry at 12:00 that day only for a confirmed internal provider error and unchanged terms. No funds will be reserved now.`;
+    }
+    if (manual) return 'Confirm to submit for approval. No money will be sent.';
     if (terms.execution_enabled) return 'Confirm to pay now using simulated funds.';
     return 'Confirm to authorize. Execution is paused; no money will be sent.';
   }
@@ -193,10 +201,17 @@
     showTerms(drawer, payment);
     find('decision-status').textContent = label(payment.status);
     const notice = find('payment-effect');
+    const blocked = payment.is_scheduled && (payment.schedule_paused || !payment.schedule_enabled);
+    const paused = blocked || !payment.execution_enabled;
+    const settlement = date(payment.settlement_date);
+    const pauseNotice = 'Scheduled execution is paused. No funds were reserved. The requester must cancel this payment and submit a new review.';
     notice.textContent = {
-      PENDING_APPROVAL: payment.quote_id && find('approve-payment') ? confirmationEffect(payment) : '',
+      PENDING_APPROVAL: blocked ? pauseNotice : payment.quote_id && find('approve-payment') ? confirmationEffect(payment)
+        : payment.is_scheduled ? `Waiting for approval to schedule this payment for 08:00 on ${settlement} (São Paulo).` : '',
       AUTHORIZED: 'Execution is paused. No funds were reserved.',
-      SCHEDULED: 'Scheduled execution is paused. No funds were reserved.',
+      SCHEDULED: paused ? pauseNotice : `Scheduled for 08:00 on ${settlement} (São Paulo). No funds are reserved.`,
+      RETRY_SCHEDULED: paused ? 'The retry is paused. The hold was released. The requester must cancel the retry and submit a new review.'
+        : `The hold was released. One retry is scheduled for 12:00 on ${settlement} (São Paulo) if the terms are unchanged.`,
       PROCESSING: 'Funds are on hold. Check status for an update without sending another payment.',
       PAID: 'The payment was debited from your demo account.',
       FAILED: 'The hold was released. Your account was not debited.',
@@ -204,6 +219,16 @@
     }[payment.status] || '';
     notice.hidden = !notice.textContent;
     find('check-status').hidden = !payment.quote_id || !['PROCESSING', 'PAID'].includes(payment.status);
+    const cancel = find('cancel-payment');
+    if (cancel) {
+      cancel.hidden = !['PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'RETRY_SCHEDULED'].includes(payment.status);
+      cancel.textContent = payment.status === 'RETRY_SCHEDULED' ? 'Cancel retry' : 'Cancel payment';
+    }
+    const approve = find('approve-payment');
+    if (approve) {
+      approve.textContent = payment.is_scheduled ? 'Approve and Schedule' : 'Approve and Pay';
+      approve.disabled = payment.locked || !payment.quote_id || blocked;
+    }
   }
 
   async function openDrawer(id) {
@@ -215,14 +240,12 @@
     find('missing-review').hidden = !pending || !!payment.quote_id;
     if (find('decision-actions')) {
       find('decision-actions').hidden = !pending;
-      find('approve-payment').disabled = payment.locked || !payment.quote_id;
       find('reject-payment').reset();
     }
-    if (find('cancel-payment')) find('cancel-payment').hidden = !['PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED'].includes(payment.status);
     const reassign = find('reassign-payment');
     if (reassign) {
-      reassign.hidden = !pending;
-      if (pending) {
+      reassign.hidden = !pending || payment.schedule_paused;
+      if (!reassign.hidden) {
         const { approvers } = await request(settingsPath);
         const eligible = approvers.filter(user => user.email !== payment.requester_email && user.email !== payment.approver_email);
         populate(reassign.elements.approver_user_id, eligible);
@@ -273,7 +296,8 @@
     });
   }
   find('cancel-payment')?.addEventListener('click', () => {
-    if (window.confirm('Cancel this payment? You will need to submit a new request to pay it.')) decide('cancel', {});
+    const question = payment.status === 'RETRY_SCHEDULED' ? 'Cancel the noon retry?' : 'Cancel this payment?';
+    if (window.confirm(`${question} You will need to submit a new request to pay it.`)) decide('cancel', {});
   });
   find('approve-payment')?.addEventListener('click', () => {
     window.openConfirmation(payment.payment_id, 'approve', payment.quote_id);
@@ -297,7 +321,7 @@
     challenge = terms.challenge_id;
     showTerms(confirmation, terms);
     const manual = action === 'submit' && terms.approval_rule === 'one_approver';
-    find('confirmation-effect').textContent = manual ? 'Confirm to submit for approval. No money will be sent.' : confirmationEffect(terms);
+    find('confirmation-effect').textContent = confirmationEffect(terms, manual);
     find('mock-code').textContent = terms.mock_code;
     find('confirmation-details').hidden = false;
     return code;

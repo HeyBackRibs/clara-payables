@@ -9,6 +9,7 @@
   const details = find('batch-details');
   const refresh = find('refresh-batch');
   const retryReview = find('batch-retry-review');
+  const cancel = find('cancel-batch');
   const confirm = find('confirm-batch');
   const code = confirm?.elements.code;
   const reassign = find('reassign-batch');
@@ -52,7 +53,7 @@
     try {
       focus = await task();
     } catch (problem) {
-      if (weekly && ['REVIEW_REQUIRED', 'AMOUNT_CHANGED', 'BILL_UNAVAILABLE', 'EXECUTION_PAUSED_BY_FLAG'].includes(problem.cause)) {
+      if (weekly && ['REVIEW_REQUIRED', 'AMOUNT_CHANGED', 'BILL_UNAVAILABLE', 'EXECUTION_PAUSED_BY_FLAG', 'SCHEDULING_DISABLED'].includes(problem.cause)) {
         find('submit-batch').disabled = true;
         refresh.hidden = true;
       }
@@ -106,27 +107,51 @@
   async function show(batch) {
     const pending = batch.status === 'PENDING_APPROVAL';
     const draft = batch.status === 'DRAFT';
-    const blocked = batch.invalidated || batch.locked || !batch.execution_enabled;
+    const paused = batch.is_scheduled && (batch.schedule_paused || !batch.schedule_enabled || !batch.execution_enabled);
+    const blocked = batch.invalidated || batch.locked || !batch.execution_enabled || paused;
+    const retries = batch.items.some(item => item.status === 'RETRY_SCHEDULED');
+    const settlement = date(batch.effective_settlement_date);
     if (weekly && !draft) destination = pending ? '/?tab=pending' : '/?tab=overview';
     find('batch-status').textContent = label(batch.status);
     terms(batch);
     const effect = find('batch-effect');
     effect.textContent = '';
-    if (draft || pending) {
+    if (paused && (draft || pending || batch.status === 'SCHEDULED' || retries)) {
+      effect.textContent = draft ? 'Scheduling is paused. Review again when scheduling is enabled.'
+        : retries ? 'Retries are paused. The requester must cancel the retries and review those boletos again.'
+        : 'Scheduled execution is paused. No funds were reserved. The requester must cancel this batch and review again.';
+    } else if (draft || pending) {
       if (batch.invalidated) effect.textContent = pending ? 'Terms changed. The requester must cancel this batch and review again.' : 'Terms changed. Review the batch again.';
       else if (batch.locked) effect.textContent = 'Confirmation is locked for 15 minutes or until an admin resets it.';
       else if (!batch.execution_enabled) effect.textContent = 'Payment execution is paused.';
-      else if (challenge) effect.textContent = draft && batch.approval_rule === 'one_approver'
+      else if (batch.is_scheduled) {
+        const consent = draft && batch.approval_rule === 'one_approver' ? 'Confirm to request approval to schedule' : 'Confirm to schedule';
+        const prompt = challenge ? consent : pending ? 'Waiting for approval to schedule' : 'Get a new code to schedule';
+        effect.textContent = `${prompt} all boletos for 08:00 on ${settlement} (São Paulo). This includes one retry per boleto at 12:00 that day only for a confirmed internal provider error and unchanged terms. No funds will be reserved now.`;
+      } else if (challenge) effect.textContent = draft && batch.approval_rule === 'one_approver'
         ? 'Confirm to submit all boletos for approval. No funds will be reserved.'
         : 'Confirm to pay all boletos now using simulated funds.';
       else if (pending) effect.textContent = 'Waiting for the designated approver. No funds are reserved.';
+    } else if (batch.status === 'SCHEDULED') {
+      effect.textContent = `Scheduled for 08:00 on ${settlement} (São Paulo). No funds are reserved.`;
+    } else if (retries) {
+      effect.textContent = `Only boletos marked “Retry scheduled” can retry at 12:00 on ${settlement} (São Paulo). Their holds were released. Other payments are unchanged.`;
     } else if (batch.status === 'PROCESSING') {
       effect.textContent = 'Unresolved payments remain on hold. Check status without sending another payment.';
     }
     effect.hidden = !effect.textContent;
     find('check-batch').hidden = !['PROCESSING', 'SETTLED', 'PARTIALLY_SETTLED'].includes(batch.status);
     if (retryReview) retryReview.hidden = !batch.can_retry;
-    if (find('cancel-batch')) find('cancel-batch').hidden = !pending;
+    if (cancel) {
+      cancel.hidden = !pending && batch.status !== 'SCHEDULED' && !retries;
+      cancel.textContent = retries ? 'Cancel retries' : 'Cancel batch';
+      cancel.onclick = () => {
+        const question = retries
+          ? 'Cancel all pending noon retries? Other payments will not change.'
+          : 'Cancel the entire batch? You will need a new review to pay these boletos.';
+        if (window.confirm(question)) decide('cancel');
+      };
+    }
     if (reject) {
       find('batch-decision').hidden = !pending || !!challenge;
       find('approve-batch').disabled = blocked;
@@ -134,7 +159,7 @@
     }
     if (reassign) {
       find('reset-batch').hidden = !batch.locked;
-      reassign.hidden = !pending || batch.invalidated;
+      reassign.hidden = !pending || batch.invalidated || paused;
       if (!reassign.hidden) {
         const { approvers } = await request('/approval-settings');
         const select = reassign.elements.approver_user_id;
@@ -150,7 +175,7 @@
     }
     refresh.hidden = true;
     details.hidden = false;
-    return challenge ? code : find('batch-status');
+    return challenge && !blocked ? code : find('batch-status');
   }
 
   function clearCode() {
@@ -233,9 +258,6 @@
       decide(form === reject ? 'reject' : 'reassign', Object.fromEntries(new FormData(form)));
     });
   }
-  find('cancel-batch')?.addEventListener('click', () => {
-    if (window.confirm('Cancel the entire batch? You will need a new review to pay these boletos.')) decide('cancel');
-  });
   find('reset-batch')?.addEventListener('click', () => decide('reset'));
   find('check-batch').addEventListener('click', () => decide('reconcile'));
   find('retry-failed-items')?.addEventListener('click', () => decide('retry'));
