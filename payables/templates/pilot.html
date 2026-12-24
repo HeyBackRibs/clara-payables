@@ -13,7 +13,7 @@ dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin:.5rem 0
 .week{display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:.4rem;list-style:none;padding:0}.week li{background:var(--color-soft);padding:.6rem .3rem;text-align:center;border-radius:var(--radius-control)}.week strong{display:block;font-size:1.15rem}
 @media(max-width:52rem){.week{grid-template-columns:repeat(auto-fit,minmax(4rem,1fr))}}
 </style>
-{% macro value(x,unit='') %}{% if x==unknown %}<em>Unavailable</em>{% elif x is boolean %}{{ 'Met' if x else 'Below target' }}{% else %}{{ x }}{{ unit }}{% endif %}{% endmacro %}
+{% macro value(x,unit='') %}{% if x==unknown %}<em>Unavailable</em>{% elif x is boolean %}{{ 'Met' if x else 'Missed' }}{% else %}{{ x }}{{ unit }}{% endif %}{% endmacro %}
 {% macro amount(x) %}{% if x==unknown %}{{ value(x) }}{% else %}R$ {{ '{:,}'.format(x // 100).replace(',', '.') }},{{ '%02d'|format(x % 100) }}{% endif %}{% endmacro %}
 {% macro shares(a) %}
 <dl>{% for name,measure in [('Total observed',a.observed),('Eligible rail',a.eligible)] %}
@@ -41,12 +41,14 @@ dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin:.5rem 0
 <p>Starts by week · 80% conversion target · 8 business hours or less for approval.</p>
 {% for w in data.workflow %}
 <details><summary>{{ w.start }} · {{ w.submitted }} of {{ w.starts }} submitted · {{ value(w.conversion_pct,'%') }}</summary>
-<dl><dt>Drafts with uploads</dt><dd>{{ value(w.uploaded) }}</dd>
+<dl><dt>Conversion target</dt><dd>{{ value(w.conversion_target_met) }}</dd>
+<dt>Approval target</dt><dd>{{ value(w.approval_target_met) }}</dd>
+<dt>Drafts with uploads</dt><dd>{{ value(w.uploaded) }}</dd>
 {% if w.by_source is mapping %}{% for source,row in w.by_source.items() %}<dt>{{ source|capitalize }} · submitted / started</dt><dd>{{ row.submitted }} / {{ row.starts }}</dd>{% endfor %}{% else %}<dt>Source breakdown</dt><dd>Unavailable</dd>{% endif %}
 <dt>Median approval</dt><dd>{{ value(w.median_hours,' h') }}</dd><dt>Pending · Rejected · Canceled</dt><dd>{{ value(w.pending) }} · {{ value(w.rejected) }} · {{ value(w.canceled) }}</dd></dl></details>
 {% endfor %}{% endif %}
 {% if data.economics is defined and data.economics is mapping %}
-<h2>Pilot economics</h2><p>Settlement window, not due dates. BRL amounts are measured, not scenario projections. Missing inputs are not zero.</p>
+<h2>Pilot economics</h2><p>Settled TPV counts original principal, not charges. The settlement window is independent of due dates. Missing inputs are not zero.</p>
 <dl>{% for name,metric in data.economics.items() %}{% if metric is mapping %}{% for rail,part in metric.items() %}<dt>{{ rail|capitalize }} settlements</dt><dd>{{ part.count }} · {{ value(part.pct,'%') }}</dd>{% endfor %}{% else %}<dt>{{ name|replace('_brl',' (BRL)')|replace('_',' ')|replace('tpv','TPV')|replace('cogs','COGS') }}</dt><dd>{{ value(metric) }}</dd>{% endif %}{% endfor %}</dl>
 {% endif %}
 <p><small>As of {{ data.as_of }} · No payment controls</small></p></main></html>

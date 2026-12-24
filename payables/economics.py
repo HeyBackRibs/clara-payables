@@ -79,6 +79,11 @@ def _float_days(companies, evidence, start, end):
     for company, at, row in _rows(companies, evidence.get("ledger"), "created_at_sp"):
         if at.date() > end:
             continue
+        # Later days cover earlier post-close entries, but not the last day's.
+        if at.date() == end:
+            close = closes.get((company, end))
+            if close and at > close[0]:
+                raise ValueError
         key, kind = row.get("entry_id"), row.get("entry_type")
         payment, amount = row.get("payment_id"), row.get("amount_centavos")
         if not _text(key) or not _amount(amount) or not amount or kind not in order:
@@ -124,8 +129,7 @@ def _float_days(companies, evidence, start, end):
             entry = next(pending, None)
         balance, holds, available, prefund = values
         if (
-            company not in posted
-            or balance != posted[company]
+            balance != posted[company]
             or holds != held[company]
             or available != balance - holds
             or prefund > balance

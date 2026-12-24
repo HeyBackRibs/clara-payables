@@ -142,6 +142,42 @@ def test_unreconciled_day_invalidates_float_not_expenses(evidence, change):
     assert result[_COGS] == "3.00"
 
 
+def test_zero_closes_before_first_funding_count_in_the_average(evidence):
+    evidence["ledger"][-1]["created_at_sp"] = "2026-02-15T12:00:00-03:00"
+    for row in evidence["snapshots"]:
+        if row["company_id"] == "b" and row["at_sp"] < "2026-02-15":
+            row.update(posted_centavos=0, available_centavos=0, prefund_centavos=0)
+    result = _report(evidence)
+    assert result["reconciled_company_days"] == 180
+    assert result["avg_float_balance_brl"] == "750.00"
+
+
+def test_zero_closes_require_a_supplied_ledger(evidence):
+    for row in evidence["snapshots"]:
+        row.update(
+            posted_centavos=0,
+            active_holds_centavos=0,
+            available_centavos=0,
+            prefund_centavos=0,
+        )
+    evidence["ledger"] = []
+    assert _report(evidence)["avg_float_balance_brl"] == "0.00"
+    del evidence["ledger"]
+    assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
+
+
+def test_another_company_close_cannot_cover_a_late_final_entry(evidence):
+    evidence["snapshots"][-2]["at_sp"] = "2026-03-31T23:59:59-03:00"
+    evidence["ledger"].append(
+        dict(
+            evidence["ledger"][-2],
+            entry_id="late",
+            created_at_sp="2026-03-31T23:59:30-03:00",
+        )
+    )
+    assert _report(evidence)["avg_float_balance_brl"] == _UNKNOWN
+
+
 def test_repeated_day_cannot_stand_in_for_a_missing_close(evidence):
     evidence["snapshots"].pop(1)
     result = _report(evidence)

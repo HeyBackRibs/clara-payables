@@ -120,18 +120,9 @@ def test_concurrent_workers_skip_locked_rows_and_respect_limit(db, database_url)
     assert db.execute("SELECT count(*) FROM report_events").fetchone() == (5,)
 
 
-@pytest.mark.parametrize("decision", ["reject", "approve"])
-def test_real_workflow_keeps_member_context_and_distinct_observations(
-    db, database_url, decision
-):
+@pytest.fixture
+def workflow(db, database_url):
     seed(db)
-    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
-    db.execute("UPDATE companies SET ap_payment_execution_enabled=true")
-    db.execute(
-        "INSERT INTO mock_payment_outcomes VALUES ('clara-demo','bill-2','REGISTRY_TIMEOUT')"
-    )
-    policy.save(db, COMPANY, "demo-003", "none", None, NOW)
-    policy.save(db, COMPANY, "demo-003", "one_approver", "demo-002", NOW)
     db.commit()
     app = create_app(database_url)
     app.config.update(TESTING=True, QUOTE_CLOCK=lambda: NOW)
@@ -151,8 +142,8 @@ def test_real_workflow_keeps_member_context_and_distinct_observations(
     def post(path, **data):
         return client.post(path, data={"csrf_token": "test", **data})
 
-    def authorize(action):
-        otp = post(path + "/code", action=action).json
+    def authorize(path, action, **fields):
+        otp = post(path + "/code", action=action, **fields).json
         return post(
             path + "/confirm",
             action=action,
@@ -161,15 +152,10 @@ def test_real_workflow_keeps_member_context_and_distinct_observations(
         ).json
 
     login("operator")
-    draft = post("/drafts").json["draft_id"]
-    assert (
-        post(f"/drafts/{draft}/lookup", payment_code="not a boleto").status_code == 400
-    )
-    client.post(
-        f"/drafts/{draft}/upload",
-        data=b"private file",
-        headers={"X-CSRF-Token": "test", "X-File-Extension": ".xml"},
-    )
+    return client, login, post, authorize
+
+
+def _weekly_review(db, post):
     assert (
         post(
             "/weekly/review",
@@ -180,14 +166,132 @@ def test_real_workflow_keeps_member_context_and_distinct_observations(
         ).status_code
         == 303
     )
-    bid = db.execute("SELECT batch_id FROM payment_batches").fetchone()[0]
-    path = f"/batches/{bid}"
-    assert authorize("submit")["status"] == "PENDING_APPROVAL"
+    return db.execute("SELECT batch_id FROM payment_batches").fetchone()[0]
+
+
+def _standalone_review(post):
+    draft = post("/drafts").json["draft_id"]
+    code = "00090000010000000000000000000018616670000010001"
+    for action in ("lookup", "save"):
+        assert post(f"/drafts/{draft}/{action}", payment_code=code).status_code == 200
+    return post(
+        "/mock-registry/boletos/quote",
+        draft_id=draft,
+        canonical_payment_code=code,
+        timing="now",
+    ).json
+
+
+@pytest.mark.parametrize("member", [False, True])
+def test_pending_payment_cannot_supply_decision_evidence(db, workflow, member):
+    _, _, post, authorize = workflow
+    if member:
+        db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+        db.execute("UPDATE companies SET ap_payment_execution_enabled=true")
+        db.commit()
+        bid = _weekly_review(db, post)
+        result = authorize(f"/batches/{bid}", "submit")
+    else:
+        bid = None
+        quote = _standalone_review(post)
+        result = authorize(
+            f"/payments/{quote['payment_id']}", "submit", quote_id=quote["quote_id"]
+        )
+    assert result["status"] == "PENDING_APPROVAL"
+    pid = db.execute("SELECT payment_id FROM payments ORDER BY payment_id").fetchone()[
+        0
+    ]
+    for name, actor, fields in (
+        ("ap_payment_approved", "demo-001", {"approval_latency_ms": 0}),
+        ("ap_payment_rejected", "demo-002", {"rejection_reason": "WRONG_PAYEE"}),
+    ):
+        payload = {"payment_id": pid, "approver_user_id": actor, **fields}
+        db.execute(
+            """INSERT INTO outbox_events VALUES (gen_random_uuid(),%s,%s,%s,%s,%s,%s,NULL)""",
+            (COMPANY, bid, name, f"{COMPANY}:{pid}", NOW, Jsonb(payload)),
+        )
+    expected = {"ap_payment_approved", "ap_payment_rejected"}
+    if member:
+        # Pending and automatic batches both have a null approved_by_user_id.
+        db.execute("""INSERT INTO outbox_events
+            SELECT gen_random_uuid(), company_id, batch_id, 'ap_batch_approved',
+                   company_id || ':' || batch_id || ':' || authorized_terms_hash, submitted_at_sp,
+                   jsonb_build_object('batch_id',batch_id,'approval_rule','none','approver_user_id',NULL,
+                     'authorized_terms_hash',authorized_terms_hash,'total_centavos',total_centavos), NULL
+            FROM payment_batches""")
+        expected.add("ap_batch_approved")
+    db.commit()
+    publish()
+    assert set(
+        db.execute("""SELECT event_name,reason FROM event_quarantine
+            JOIN outbox_events USING(event_id)""")
+    ) == {(name, "INVALID_EVENT") for name in expected}
+    assert not db.execute(
+        "SELECT 1 FROM report_events WHERE event_name=ANY(%s)", (list(expected),)
+    ).fetchone()
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_standalone_decisions_survive_later_policy_change(db, workflow, decision):
+    client, login, post, authorize = workflow
+    quote = _standalone_review(post)
+    path = f"/payments/{quote['payment_id']}"
+    fields = {"quote_id": quote["quote_id"]}
+    assert authorize(path, "submit", **fields)["status"] == "PENDING_APPROVAL"
     login("approver")
+    later = NOW.replace(second=1, microsecond=999)
+    client.application.config["QUOTE_CLOCK"] = lambda: later
+    if decision == "approve":
+        assert authorize(path, "approve", **fields)["status"] == "AUTHORIZED"
+    else:
+        assert post(path + "/reject", reason="WRONG_PAYEE").json["status"] == "REJECTED"
+    policy.save(db, COMPANY, "demo-003", "none", None, NOW.replace(second=2))
+    db.commit()
+    publish()
+    assert db.execute("SELECT * FROM event_quarantine").fetchall() == []
+    assert db.execute("""SELECT event_name FROM report_events
+        WHERE event_name LIKE 'ap_payment_%' AND payload ? 'payment_id'
+        ORDER BY event_name""").fetchall() == [
+        ("ap_payment_approved" if decision == "approve" else "ap_payment_rejected",),
+        ("ap_payment_submitted",),
+    ]
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve", "automatic"])
+def test_real_workflow_keeps_member_context_and_distinct_observations(
+    db, workflow, decision
+):
+    client, login, post, authorize = workflow
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+    db.execute("UPDATE companies SET ap_payment_execution_enabled=true")
+    db.execute(
+        "INSERT INTO mock_payment_outcomes VALUES ('clara-demo','bill-2','REGISTRY_TIMEOUT')"
+    )
+    policy.save(db, COMPANY, "demo-003", "none", None, NOW)
+    if decision != "automatic":
+        policy.save(db, COMPANY, "demo-003", "one_approver", "demo-002", NOW)
+    db.commit()
+    draft = post("/drafts").json["draft_id"]
+    assert (
+        post(f"/drafts/{draft}/lookup", payment_code="not a boleto").status_code == 400
+    )
+    client.post(
+        f"/drafts/{draft}/upload",
+        data=b"private file",
+        headers={"X-CSRF-Token": "test", "X-File-Extension": ".xml"},
+    )
+    bid = _weekly_review(db, post)
+    path = f"/batches/{bid}"
+    result = authorize(path, "submit")
+    if decision != "automatic":
+        assert result["status"] == "PENDING_APPROVAL"
+        login("approver")
     if decision == "reject":
         assert post(path + "/reject", reason="WRONG_PAYEE").json["status"] == "REJECTED"
     else:
-        assert authorize("approve")["status"] == "PROCESSING"
+        if decision == "approve":
+            result = authorize(path, "approve")
+        assert result["status"] == "PROCESSING"
         db.execute("""INSERT INTO mock_payment_updates (idempotency_key,outcome)
             SELECT idempotency_key, CASE bill_id WHEN 'bill-1' THEN 'REVERSED' ELSE 'INVALID_PAYEE_DATA' END
             FROM payments""")
@@ -209,9 +313,9 @@ def test_real_workflow_keeps_member_context_and_distinct_observations(
         "ap_registry_quote_fetched",
         "ap_payment_submitted",
     } <= names
-    if decision == "approve":
+    if decision != "reject":
+        assert ("ap_payment_approved" in names) == (decision == "approve")
         assert {
-            "ap_payment_approved",
             "ap_batch_approved",
             "ap_batch_dispatched",
             "ap_payment_execution_attempted",

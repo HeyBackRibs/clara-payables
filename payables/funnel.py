@@ -1,6 +1,6 @@
 """Weekly draft conversion and request-level approval turnaround."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal
 from statistics import median
@@ -16,6 +16,13 @@ def _timestamp(value):
     if not isinstance(value, datetime) or value.utcoffset() is None:
         return None
     return value.astimezone(SP)
+
+
+def _identity(row, field):
+    value = row.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid workflow {field}")
+    return value
 
 
 def _unique(index, key, value):
@@ -103,59 +110,99 @@ def _approvals(requests, outcomes, calendar, cancellation_coverage):
 
 def funnel(companies, events, calendar, sources, start, end, as_of, cancellations):
     starts, uploads, submitted = {}, set(), {}
-    seen, payments, requests, outcomes = {}, {}, {}, {}
+    seen, payments, requests, outcomes, decisions = {}, {}, {}, {}, {}
     missing_start = missing_submission = missing_upload = False
     for event in events:
-        company = event["company_id"]
+        company = _identity(event, "company_id")
         if company not in companies:
             continue
         at = _timestamp(event.get("occurred_at_sp"))
         if at and at > as_of:
             continue
-        _unique(seen, event["event_id"], event)
+        _unique(seen, _identity(event, "event_id"), event)
         name, payload = event["event_name"], event["payload"]
         if not isinstance(payload, dict):
             raise TypeError("Expected event properties")
         batch = event.get("batch_id")
-        draft = company, payload.get("draft_id")
-        payment = company, payload.get("payment_id")
-        key = (company, "batch", batch) if batch else (company, "payment", payment[1])
+        if batch is not None:
+            _identity(event, "batch_id")
         if name == "ap_payment_draft_started":
             missing_start |= at is None
-            _unique(starts, draft, at)
+            _unique(starts, (company, _identity(payload, "draft_id")), at)
         elif name == "ap_bill_uploaded":
             missing_upload |= at is None
-            uploads.add(draft)
-        elif name == "ap_payment_submitted":
-            if at is None:
-                missing_submission = True
-                continue
+            uploads.add((company, _identity(payload, "draft_id")))
+        elif name == "ap_batch_approved":
+            if batch != _identity(payload, "batch_id"):
+                raise ValueError("Inconsistent batch identity")
+            key = company, "batch", batch
+            _unique(outcomes, key, ("approved", at, payload["approval_rule"]))
+
+        if name not in (
+            "ap_payment_submitted",
+            "ap_payment_approved",
+            "ap_payment_rejected",
+        ):
+            continue
+        payment = company, _identity(payload, "payment_id")
+        key = (company, "batch", batch) if batch else (company, "payment", payment[1])
+        if name == "ap_payment_submitted":
+            draft = company, _identity(payload, "draft_id")
+            bill = _identity(payload, "bill_id")
             rule = payload["approval_rule"]
             if rule not in ("one_approver", "none"):
                 raise ValueError("Invalid approval rule")
-            _unique(payments, payment, (key, draft, payload["bill_id"]))
+            _unique(payments, payment, (key, draft, bill))
             _unique(requests, key, (at, rule))
-            if draft not in submitted or at < submitted[draft][0]:
-                submitted[draft] = at, {payload["bill_id"]}
-            elif at == submitted[draft][0]:
-                submitted[draft][1].add(payload["bill_id"])
-        elif name == "ap_batch_approved":
-            if not batch or batch != payload["batch_id"]:
-                raise ValueError("Inconsistent batch identity")
-            _unique(outcomes, key, ("approved", at, payload["approval_rule"]))
-        elif name == "ap_payment_approved" and not batch:
-            _unique(outcomes, key, ("approved", at, "one_approver"))
-        elif name == "ap_payment_rejected":
-            _unique(outcomes, key, ("rejected", at, "one_approver"))
-
-    for row in cancellations or ():
-        payment = row["company_id"], row["payment_id"]
-        if payment in payments:
-            at = _timestamp(row.get("canceled_at_sp"))
             if at is None:
-                cancellations = None
-            elif at <= as_of:
-                _unique(outcomes, payments[payment][0], ("canceled", at, None))
+                missing_submission = True
+                continue
+            if draft not in submitted or at < submitted[draft][0]:
+                submitted[draft] = at, {bill}
+            elif at == submitted[draft][0]:
+                submitted[draft][1].add(bill)
+        else:
+            _unique(decisions, payment, key)
+            if name == "ap_payment_rejected":
+                _unique(outcomes, key, ("rejected", at, "one_approver"))
+            elif not batch:
+                _unique(outcomes, key, ("approved", at, "one_approver"))
+
+    for payment, key in decisions.items():
+        if payment not in payments or payments[payment][0] != key:
+            raise ValueError("Decision does not match submitted payment")
+    if not outcomes.keys() <= requests.keys():
+        raise ValueError("Decision without submission")
+
+    canceled = defaultdict(dict)
+    for row in cancellations or ():
+        company = _identity(row, "company_id")
+        if company not in companies:
+            continue
+        at = _timestamp(row.get("canceled_at_sp"))
+        if at and at > as_of:
+            continue
+        payment = company, _identity(row, "payment_id")
+        if payment not in payments:
+            raise ValueError("Cancellation without submission")
+        key = payments[payment][0]
+        if row.get("batch_id") is not None and key != (
+            company,
+            "batch",
+            _identity(row, "batch_id"),
+        ):
+            raise ValueError("Cancellation does not match submitted payment")
+        if at is None:
+            cancellations = None
+        elif requests[key][0] and at < requests[key][0]:
+            raise ValueError("Cancellation precedes submission")
+        else:
+            _unique(canceled[key], payment, at)
+    if canceled:
+        sizes = Counter(key for key, _, _ in payments.values())
+        for key, members in canceled.items():
+            if len(members) == sizes[key]:
+                _unique(outcomes, key, ("canceled", max(members.values()), None))
 
     drafts_by_week, requests_by_week = defaultdict(list), defaultdict(list)
     for draft, at in starts.items():
@@ -164,7 +211,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
     for key, (at, rule) in requests.items():
         if key in outcomes and outcomes[key][2] not in (None, rule):
             raise ValueError("Conflicting approval policy")
-        if rule == "one_approver" and start <= at.date() <= end:
+        if rule == "one_approver" and at and start <= at.date() <= end:
             requests_by_week[(at.date() - start).days // 7].append((key, at))
 
     result = []

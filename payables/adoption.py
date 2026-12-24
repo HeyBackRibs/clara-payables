@@ -65,8 +65,8 @@ def adoption(
     principal = _unique(companies, bills, "bill_id")
     active = [set() for _ in range(0, (end - start).days + 1, 7)]
     uncertain = [set() for _ in active]
-    paid, unconfirmed = set(), set()
-    settled = {}
+    paid, unconfirmed = {}, set()
+    settled = []
     complete = True
     for payment in _unique(companies, payments, "payment_id").values():
         if payment["status"] != "PAID" or payment["paid_from"] == "other_bank":
@@ -84,22 +84,32 @@ def adoption(
             for week in uncertain:
                 week.add(company)
             continue
-        confirmed = payment["paid_from"] == "clara_conta"
-        if confirmed:
-            paid.add(key)
+        day = stamp.astimezone(SP).date()
+        index = (day - start).days // 7 if start <= day <= end else None
+        if payment["paid_from"] == "clara_conta":
+            paid.setdefault(key, []).append((index, payment["rail"]))
         else:
             unconfirmed.add(key)
-        day = stamp.astimezone(SP).date()
-        if start <= day <= end:
-            index = (day - start).days // 7
-            if not confirmed:
+            if index is not None:
                 uncertain[index].add(company)
                 complete = False
+
+    for key, confirmations in paid.items():
+        company, _ = key
+        index, rail = confirmations[0]
+        if len(confirmations) > 1:
+            weeks = {week for week, _ in confirmations}
+            if weeks == {None}:
                 continue
+            complete = False
+            if len(weeks) > 1:
+                for week in weeks:
+                    if week is not None:
+                        uncertain[week].add(company)
+                continue
+        if index is not None:
             active[index].add(company)
-            item = payment["rail"], principal[key]["amount_centavos"]
-            if settled.setdefault(key, item) != item:
-                complete = False
+            settled.append((rail, principal[key]["amount_centavos"]))
 
     due = collected = eligible_due = eligible_paid = 0
     observed_known = eligible_known = entitlement_known = True
@@ -142,5 +152,5 @@ def adoption(
             eligible_paid if eligible_known else None,
         ),
         "weekly": weekly,
-        "settled": list(settled.values()) if complete else None,
+        "settled": settled if complete else None,
     }

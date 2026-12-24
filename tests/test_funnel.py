@@ -158,3 +158,89 @@ def test_pending_rejected_and_canceled_are_distinct_from_automatic_and_approved(
     assert (first["pending"], first["rejected"], first["canceled"]) == (1, 1, 1)
     assert first["median_hours"] == first["approval_target_met"] == UNKNOWN
     assert report(events, cancellations=None)[0]["pending"] == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "field", ["event_id", "company_id", "draft_id", "payment_id", "bill_id"]
+)
+@pytest.mark.parametrize("invalid", [None, " \t", 123])
+def test_invalid_submission_identity_is_not_a_join_key(field, invalid):
+    submission = submit("a")
+    row = submission if field in submission else submission["payload"]
+    row[field] = invalid
+    with pytest.raises(ValueError, match=field):
+        report([submission])
+
+
+@pytest.mark.parametrize("batch", ["", " ", 0])
+def test_invalid_batch_does_not_become_an_individual_request(batch):
+    with pytest.raises(ValueError, match="batch_id"):
+        report([submit("a", batch)])
+
+
+def test_absent_ids_cannot_link_unrelated_starts_uploads_or_decisions():
+    at = "2026-01-09T15:00-03:00"
+    submission = submit("a")
+    del submission["payload"]["draft_id"]
+    with pytest.raises(ValueError, match="draft_id"):
+        report([event("payment_draft_started", at), submission])
+    with pytest.raises(ValueError, match="draft_id"):
+        report([event("bill_uploaded", at)])
+    submission = submit("b")
+    del submission["payload"]["payment_id"]
+    with pytest.raises(ValueError, match="payment_id"):
+        report([submission, event("payment_approved", at)])
+
+
+@pytest.mark.parametrize("name", ["payment_approved", "payment_rejected"])
+@pytest.mark.parametrize("payment", ["wrong-batch", "orphan", "individual"])
+def test_decision_requires_a_submitted_member_in_any_order(name, payment):
+    decision = event(name, "2026-01-09T16:00-03:00", "run", payment_id=payment)
+    submissions = [
+        submit("a", "run"),
+        submit("wrong-batch", "other"),
+        submit("individual"),
+    ]
+    for events in ([decision, *submissions], [*submissions, decision]):
+        with pytest.raises(ValueError, match="submitted payment"):
+            report(events)
+
+
+def test_orphan_batch_approval_is_not_a_request():
+    decision = event(
+        "batch_approved",
+        "2026-01-09T16:00-03:00",
+        "run",
+        batch_id="run",
+        approval_rule="one_approver",
+    )
+    with pytest.raises(ValueError, match="without submission"):
+        report([decision, submit("run")])
+
+
+def test_only_the_last_member_cancellation_closes_the_request():
+    events = [submit("a", "run"), submit("b", "run")]
+    at = "2026-01-09T16:00-03:00"
+    first = {"company_id": "co", "payment_id": "a", "canceled_at_sp": at}
+    pending = report(events, cancellations=[first, first])[0]
+    assert (pending["pending"], pending["canceled"]) == (1, 0)
+
+    later = "2026-01-09T16:30-03:00"
+    approval = event(
+        "batch_approved", later, "run", batch_id="run", approval_rule="one_approver"
+    )
+    approved = report([*events, approval], cancellations=[first])[0]
+    assert (approved["pending"], approved["canceled"]) == (0, 0)
+    assert approved["median_hours"] == "1.50"
+
+    rejection = event("payment_rejected", later, "run", payment_id="b")
+    rejected = report([*events, rejection], cancellations=[first])[0]
+    assert (rejected["pending"], rejected["canceled"], rejected["rejected"]) == (
+        0,
+        0,
+        1,
+    )
+
+    last = {"company_id": "co", "payment_id": "b", "canceled_at_sp": later}
+    canceled = report(events, cancellations=[last, first])[0]
+    assert (canceled["pending"], canceled["canceled"]) == (0, 1)

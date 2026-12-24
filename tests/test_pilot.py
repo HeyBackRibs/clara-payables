@@ -8,8 +8,9 @@ import pytest
 from payables.__main__ import main
 from payables.calendar import SP
 from payables.history import import_history
+from payables.pilot import html_report, report
 from payables.seed import seed
-from tests import test_pilot_headers
+from tests import test_funnel, test_pilot_headers
 
 pilot_export = test_pilot_headers.pilot
 
@@ -59,6 +60,12 @@ def test_offline_cohort_excludes_workspace_and_preserves_gaps(db, pilot_export, 
     assert result["themes"]["Approval"] == result["themes"]["Batch & file"] == 1
     evidence = pilot / "evidence.json"
     evidence.write_text(
+        '{"events":[{"company_id":"a","event_name":"ap_payment_draft_started","payload":{}}]}'
+    )
+    gap = json.loads(_cli(capsys, *args, "--evidence", str(evidence)))
+    assert gap["workflow"] == "INSUFFICIENT_DATA"
+    assert gap["economics"]["settled_tpv_brl"] == "0.29"
+    evidence.write_text(
         json.dumps(
             {
                 "entitlements": [
@@ -82,6 +89,84 @@ def test_offline_cohort_excludes_workspace_and_preserves_gaps(db, pilot_export, 
         )
     assert db.execute("SELECT count(*) FROM public.payments").fetchone() == (0,)
     assert db.execute("SELECT count(*) FROM public.companies").fetchone() == (1,)
+
+
+def test_acknowledgment_requires_local_receipt_not_another_tenants_quarantine(
+    db, capsys
+):
+    seed(db)
+    db.execute("""INSERT INTO companies
+         (company_id,name,document_cnpj,segment,size,user_count,approval_rule,pays_by_file_other_bank,daily_limit_centavos,balance_centavos)
+         VALUES ('foreign','Foreign','123','tech','small',1,'none',false,100,0);
+         INSERT INTO outbox_events VALUES (gen_random_uuid(),'foreign',NULL,'invalid','foreign:bad',now(),'{}',NULL);
+         INSERT INTO outbox_events SELECT gen_random_uuid(),'clara-demo',NULL,'ap_payment_draft_started',
+            'clara-demo:'||id,'2026-01-02 09:00-03',jsonb_build_object('draft_id',id,'source','unselected','entry_channel','web'),now()
+            FROM (SELECT gen_random_uuid()::text AS id) ids""")
+    db.commit()
+    _cli(capsys, "publish")
+    args = ("pilot-report", "--through", "2026-03-31", "--workspace")
+    assert db.execute("SELECT reason FROM event_quarantine").fetchall() == [
+        ("INVALID_EVENT",)
+    ]
+    assert json.loads(_cli(capsys, *args))["workflow"] == "INSUFFICIENT_DATA"
+    db.execute("""INSERT INTO report_events
+            SELECT gen_random_uuid(),company_id,batch_id,event_name,business_key,occurred_at_sp,payload
+            FROM outbox_events WHERE company_id='clara-demo'""")
+    db.commit()
+    assert json.loads(_cli(capsys, *args))["workflow"][0]["starts"] == 1
+
+
+def test_unfinished_closing_date_excludes_future_costs(tmp_path, db, capsys):
+    evidence = tmp_path / "future.json"
+    evidence.write_text(
+        '{"costs":[{"incurred_at_sp":"2026-04-01T14:00:00-03:00"}],"snapshots":[{"at_sp":"2026-04-01T23:59:00-03:00"}]}'
+    )
+    with pytest.raises(SystemExit) as exc:
+        _cli(
+            capsys,
+            "pilot-report",
+            "--through",
+            "2026-04-01",
+            "--evidence",
+            str(evidence),
+        )
+    assert exc.value.code == 2 and not capsys.readouterr().out
+
+
+def test_legacy_request_window_uses_sp_under_utc(db):
+    db.execute("""SET TIME ZONE 'UTC';
+        SET LOCAL history.importing = 'on';
+        INSERT INTO history.companies SELECT i::text,'000','tech','small',2,'none',false FROM generate_series(1,40) AS i;
+        INSERT INTO history.requests(company_id,request_id,source_team,created_at_sp,note_pt_br) VALUES
+        ('1','before','sales','2025-12-31 23:59-03','atraso'),
+        ('1','first','sales','2026-01-01 00:00-03','lote'),
+        ('1','last','sales','2026-03-31 23:59-03','lote'),
+        ('1','after','sales','2026-04-01 00:00-03','atraso')""")
+    db.commit()
+    with patch("payables.pilot.datetime") as clock:
+        clock.now.return_value = datetime(2026, 4, 1, 10, tzinfo=SP)
+        themes = report(db, datetime(2026, 3, 31, tzinfo=SP).date())["themes"]
+    assert themes["Batch & file"] == 2 and themes["Due dates & charges"] == 0
+
+
+def test_html_shows_exact_target_despite_rounding():
+    events = [
+        test_funnel.submit("a"),
+        test_funnel.event(
+            "payment_approved", "2026-01-12T15:00:01-03:00", payment_id="a"
+        ),
+    ]
+    html = html_report(
+        {
+            "source": "Local rehearsal",
+            "start": "2026-01-05",
+            "through": "2026-04-04",
+            "as_of": "2026-04-05T10:00-03:00",
+            "workflow": test_funnel.report(events),
+        }
+    )
+    assert "8.00 h" in html and "Approval target</dt><dd>Missed" in html
+    assert "Conversion target</dt><dd><em>Unavailable" in html
 
 
 def test_workflow_waits_for_delivery_and_keeps_abandonment(db, capsys):

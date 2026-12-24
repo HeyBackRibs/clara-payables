@@ -150,6 +150,42 @@ def test_missing_confirmation_is_not_zero(missing):
     )
 
 
+def test_replayed_payment_with_late_charges_counts_only_original_principal():
+    payment = _paid("a", START + timedelta(days=1), amount_centavos=10500)
+    report = adoption(
+        {"a"}, [_bill("a", 10000)], [payment, payment.copy()], START, END, AS_OF, []
+    )
+    for view in ("observed", "eligible"):
+        assert report[view]["paid_centavos"] == 10000
+        assert report[view]["share_pct"] == "100.00"
+    assert report["settled"] == [("boleto", 10000)]
+
+
+@pytest.mark.parametrize(
+    "offset, active",
+    [(0, [1, 0]), (7, [UNKNOWN, UNKNOWN]), (-1, [UNKNOWN, 0])],
+)
+def test_distinct_same_rail_payments_conflict_even_across_weeks(offset, active):
+    payments = [_paid("a"), _paid("a", START + timedelta(days=offset), payment_id="p2")]
+    report = adoption({"a"}, [_bill("a", 10)], payments, START, END, AS_OF, [])
+    assert report["observed"]["paid_centavos"] == 10
+    assert report["settled"] is None
+    assert [week["active"] for week in report["weekly"][:2]] == active
+
+
+def test_independent_payment_resolves_only_its_own_week():
+    bills = [_bill("a", 10), _bill("a", 20, bill_id="other")]
+    payments = [
+        _paid("a"),
+        _paid("a", START + timedelta(days=7), payment_id="p2"),
+        _paid("a", bill_id="other", payment_id="p3"),
+    ]
+    report = adoption({"a"}, bills, payments, START, END, AS_OF, [])
+    assert report["weekly"][0]["active"] == 1
+    assert report["weekly"][1]["active"] == UNKNOWN
+    assert report["settled"] is None
+
+
 def test_conflicting_rails_cannot_supply_a_settlement_mix():
     payments = [_paid("a"), _paid("a", payment_id="second", rail="pix")]
     report = adoption({"a"}, [_bill("a", 10)], payments, START, END, AS_OF, [])

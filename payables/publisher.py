@@ -194,6 +194,53 @@ def _field(key, value, payload):
         return False
 
 
+def _payment_decision(conn, event):
+    # Members share the batch's receipt or rejection audit, not a payment-level one.
+    name, batch = event["event_name"], event["batch_id"]
+    args = {
+        **event["payload"],
+        "company": event["company_id"],
+        "batch": batch,
+        "target": None if batch else event["payload"]["payment_id"],
+        "at": event["occurred_at_sp"],
+    }
+    if name == "ap_payment_submitted":
+        sql = """SELECT 1 FROM payments p
+            JOIN registry_quotes q ON q.quote_id=p.review_quote_id
+            JOIN authorization_receipts r ON r.company_id=p.company_id
+            WHERE p.company_id=%(company)s AND p.payment_id=%(payment_id)s
+              AND p.batch_id IS NOT DISTINCT FROM %(batch)s AND p.submitted_at_sp=%(at)s
+              AND p.draft_id=%(draft_id)s AND p.bill_id=%(bill_id)s AND p.rail=%(rail)s
+              AND p.approval_rule_snapshot=%(approval_rule)s AND p.is_scheduled=%(is_scheduled)s
+              AND p.requested_date=%(requested_date)s AND p.effective_settlement_date=%(effective_settlement_date)s
+              AND p.amount_centavos=%(amount_centavos)s AND q.principal_centavos=%(principal_centavos)s
+              AND r.action='submit' AND r.decided_at_sp=p.submitted_at_sp AND r.user_id=p.requester_user_id
+              AND r.payment_id IS NOT DISTINCT FROM %(target)s AND r.batch_id IS NOT DISTINCT FROM %(batch)s"""
+    elif name == "ap_payment_approved":
+        sql = """SELECT 1 FROM payments p
+            JOIN authorization_receipts r ON r.company_id=p.company_id
+            WHERE p.company_id=%(company)s AND p.payment_id=%(payment_id)s
+              AND p.batch_id IS NOT DISTINCT FROM %(batch)s AND p.approval_rule_snapshot='one_approver'
+              AND p.approved_by_user_id=%(approver_user_id)s AND p.designated_approver_id=p.approved_by_user_id
+              AND p.approved_at_sp=%(at)s AND p.authorized_at_sp=p.approved_at_sp
+              AND floor(extract(epoch FROM p.approved_at_sp-p.submitted_at_sp)*1000)=%(approval_latency_ms)s
+              AND r.action='approve' AND r.decided_at_sp=p.approved_at_sp AND r.user_id=p.approved_by_user_id
+              AND r.payment_id IS NOT DISTINCT FROM %(target)s AND r.batch_id IS NOT DISTINCT FROM %(batch)s"""
+    else:
+        sql = """SELECT 1 FROM payments p
+            JOIN boundary_audit_logs a ON a.company_id=p.company_id
+            WHERE p.company_id=%(company)s AND p.payment_id=%(payment_id)s
+              AND p.batch_id IS NOT DISTINCT FROM %(batch)s AND p.approval_rule_snapshot='one_approver'
+              AND p.designated_approver_id=%(approver_user_id)s AND p.requester_user_id<>p.designated_approver_id
+              AND p.status='REJECTED' AND p.rejection_code=%(rejection_reason)s AND p.submitted_at_sp<=%(at)s
+              AND p.approved_by_user_id IS NULL AND p.authorized_at_sp IS NULL
+              AND a.boundary='authorization' AND a.accepted AND a.decided_at_sp=%(at)s
+              AND a.actor_user_id=p.designated_approver_id AND a.action=%(action)s
+              AND a.payment_id IS NOT DISTINCT FROM %(target)s AND a.batch_id IS NOT DISTINCT FROM %(batch)s"""
+        args["action"] = "batch_reject" if batch else "reject"
+    return conn.execute(sql, args).fetchone() is not None
+
+
 def _valid(conn, event):
     name, p = event["event_name"], event["payload"]
     company, batch = event["company_id"], event["batch_id"]
@@ -276,15 +323,15 @@ def _valid(conn, event):
             ).fetchone()
             is not None
         )
+    if name in ("ap_payment_submitted", "ap_payment_approved", "ap_payment_rejected"):
+        return _payment_decision(conn, event)
     if "payment_id" in p:
         return (
             conn.execute(
                 """SELECT 1 FROM payments WHERE company_id=%(company)s AND payment_id=%(payment_id)s
                AND batch_id IS NOT DISTINCT FROM %(batch)s AND bill_id=coalesce(%(bill)s,bill_id)
                AND attempt_id IS NOT DISTINCT FROM coalesce(%(attempt)s,attempt_id)
-               AND (%(digest)s::text IS NULL OR encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%(digest)s)
-               AND (%(user)s::text IS NULL OR EXISTS (SELECT FROM users
-                    WHERE company_id=%(company)s AND user_id=%(user)s))""",
+               AND (%(digest)s::text IS NULL OR encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%(digest)s)""",
                 {
                     "company": company,
                     "payment_id": p["payment_id"],
@@ -292,7 +339,6 @@ def _valid(conn, event):
                     "bill": p.get("bill_id"),
                     "attempt": p.get("attempt_id"),
                     "digest": p.get("idempotency_key"),
-                    "user": p.get("approver_user_id"),
                 },
             ).fetchone()
             is not None
@@ -311,9 +357,19 @@ def _valid(conn, event):
     if name == "ap_batch_approved":
         return (
             conn.execute(
-                """SELECT 1 FROM payment_batches WHERE company_id=%s AND batch_id=%s
-               AND authorized_terms_hash=%s AND approved_by_user_id IS NOT DISTINCT FROM %s""",
-                (company, batch, p["authorized_terms_hash"], p["approver_user_id"]),
+                """SELECT 1 FROM payment_batches b
+                   JOIN authorization_receipts r USING (company_id,batch_id)
+                   WHERE b.company_id=%(company)s AND b.batch_id=%(batch_id)s
+                     AND b.authorized_terms_hash=%(authorized_terms_hash)s AND b.total_centavos=%(total_centavos)s
+                     AND b.approval_rule_snapshot=%(approval_rule)s AND b.submitted_at_sp<=%(at)s
+                     AND b.designated_approver_id IS NOT DISTINCT FROM %(approver_user_id)s
+                     AND b.approved_by_user_id IS NOT DISTINCT FROM %(approver_user_id)s
+                     AND r.decided_at_sp=%(at)s AND (
+                       (b.approval_rule_snapshot='none' AND b.approved_at_sp IS NULL
+                        AND r.action='submit' AND r.user_id=b.requester_user_id AND b.submitted_at_sp=%(at)s)
+                       OR (b.approval_rule_snapshot='one_approver' AND b.approved_at_sp=%(at)s
+                           AND r.action='approve' AND r.user_id=b.approved_by_user_id))""",
+                {**p, "company": company, "at": event["occurred_at_sp"]},
             ).fetchone()
             is not None
         )
