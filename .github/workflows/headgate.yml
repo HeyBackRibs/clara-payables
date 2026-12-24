@@ -86,7 +86,8 @@ jobs:
         pr: ${{ fromJSON(needs.scan.outputs.prs || '[""]') }}
     # The dedicated runner serializes jobs without replacing pending review requests.
     runs-on: [self-hosted, macOS, ARM64, clara-payables-mac]
-    timeout-minutes: 35
+    # Two sequential 20-minute reviewers plus runtime setup and submission.
+    timeout-minutes: 50
     steps:
       - name: Load trusted Clara policy and adapter
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

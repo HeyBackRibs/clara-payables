@@ -37,7 +37,28 @@ test('each file reports its tier and rule, and the highest tier decides the PR',
   check([file('README.md'), file('payables/static/app.css')], 'R1', 'trivial', 'trivial');
 });
 
-test('source, tests, governance and unknown files need both reviewers however small', () => {
+test('only exact approved paths get R2 and retain the audit and override floors', () => {
+  for (const path of ['tests/test_adoption.py', 'tests/test_funnel.py', 'payables/templates/pilot.html']) {
+    const changes = [file(path)];
+    assert.deepEqual(classify(changes).files, [{ path, tier: 'R2', rule: 'approved-r2' }]);
+    check(changes, 'R2', 'trivial', 'fast-standard', { labels: ['risk-override:R1'] });
+    check(changes, 'R2', 'trivial', 'standard', { audit: true });
+    check(changes, 'R2', 'trivial', 'standard', { unresolved: true });
+    check(changes, 'R3', 'trivial', 'complex', { labels: ['risk-override:R3'] });
+    check([{ ...file(path, 0), binary: true }], 'R3', 'trivial', 'complex');
+  }
+  check([file('payables/templates/pilot.html', 150)], 'R2', 'standard', 'standard');
+  check([file('payables/templates/pilot.html', 1000)], 'R2', 'complex', 'complex');
+});
+
+test('financial tests, implementation and lookalikes keep a mixed PR at R3', () => {
+  for (const path of ['tests/test_economics.py', 'tests/test_ledger.py', 'payables/funnel.py',
+    'tests/sub/test_adoption.py', 'tests/test_funnel_extra.py', 'payables/templates/Pilot.html']) {
+    check([file('tests/test_funnel.py'), file(path)], 'R3', 'trivial', 'complex', { labels: ['risk-override:R2'] });
+  }
+});
+
+test('unapproved source and tests, governance and unknown files need both reviewers however small', () => {
   for (const path of ['payables/dispatch.py', 'payables/new_module.py', 'tests/test_layout.py', 'sql/099_new.sql',
     '.github/workflows/application-ci.yml', 'scripts/headgate-cli-review.js', 'unknown.txt']) {
     check([file('README.md'), file(path, 0)], 'R3', 'trivial', 'complex', { labels: ['risk-override:R0'] });

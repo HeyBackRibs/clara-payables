@@ -44,7 +44,7 @@ function claudeResult(result, model = 'claude-sonnet-5-6', overrides = {}) {
   };
 }
 
-function assertFastCodex(args, effort) {
+function assertCodex(args, effort) {
   assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.3-astra');
   assert.ok(!args.includes('--sandbox'));
   for (const flag of ['--strict-config', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--skip-git-repo-check']) {
@@ -52,7 +52,7 @@ function assertFastCodex(args, effort) {
   }
   const config = args.filter((_, i) => args[i - 1] === '-c');
   assert.deepEqual(config.sort(), [
-    `model_reasoning_effort="${effort}"`, 'service_tier="fast"',
+    `model_reasoning_effort="${effort}"`,
     'default_permissions="headgate"',
     'permissions.headgate.filesystem={":root"="deny",":minimal"="read",":tmpdir"="deny",":slash_tmp"="deny",":workspace_roots"="read"}',
     'project_doc_max_bytes=0',
@@ -206,14 +206,14 @@ test('resolveExecutionPlan routes all 4 HeadGate complexities to the configured 
   const standard = cli.resolveExecutionPlan({ complexity: 'standard', env: {} });
   assert.equal(standard.requireAll, true);
   assert.deepEqual(standard.targets, [
-    { provider: 'codex', tag: 'CODEX', model: 'gpt-6.3-astra', effort: 'xhigh' },
+    { provider: 'codex', tag: 'CODEX', model: 'gpt-6.3-astra', effort: 'high' },
   ]);
 
   const complex = cli.resolveExecutionPlan({ complexity: 'complex', env: {} });
   assert.equal(complex.requireAll, true);
   assert.deepEqual(complex.targets, [
-    { provider: 'codex', tag: 'CODEX', model: 'gpt-6.3-astra', effort: 'ultra' },
-    { provider: 'claude', tag: 'CLAUDE', model: 'claude-opus-5-6', effort: 'xhigh' },
+    { provider: 'codex', tag: 'CODEX', model: 'gpt-6.3-astra', effort: 'xhigh' },
+    { provider: 'claude', tag: 'CLAUDE', model: 'claude-opus-5-6', effort: 'high' },
   ]);
 
   assert.throws(() => cli.resolveExecutionPlan({ env: {} }), /Unsupported HEADGATE_COMPLEXITY/);
@@ -235,7 +235,7 @@ test('per-tier models and efforts cannot bypass the required provider pair', () 
   });
   assert.deepEqual(plan.targets, [
     { provider: 'codex', tag: 'CODEX', model: 'custom-model', effort: 'high' },
-    { provider: 'claude', tag: 'CLAUDE', model: 'claude-opus-5-6', effort: 'xhigh' },
+    { provider: 'claude', tag: 'CLAUDE', model: 'claude-opus-5-6', effort: 'high' },
   ]);
   for (const model of ['  ', '--dangerous']) {
     assert.throws(() => cli.resolveExecutionPlan({
@@ -365,7 +365,7 @@ test('native Codex sandbox can read a workspace file but not a sibling sentinel'
   });
 });
 
-test('standard runs GPT 6.3 Astra xhigh Fast with Codex reads confined to an empty workspace', async () => {
+test('standard runs GPT 6.3 Astra high with Codex reads confined to an empty workspace', async () => {
   let seenCmd = null;
   let seenEnv = null;
   const expected = { repository, prNumber: 24, headSha: 'std1234' };
@@ -392,12 +392,13 @@ test('standard runs GPT 6.3 Astra xhigh Fast with Codex reads confined to an emp
   assert.equal(res.degraded, false);
   assert.equal(res.provider, 'codex');
   assert.equal(seenCmd[0], 'codex');
-  assertFastCodex(seenCmd, 'xhigh');
+  assertCodex(seenCmd, 'high');
   assertReviewerEnv(seenEnv, 'codex');
 });
 
-test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges findings without ID collisions', async () => {
+test('complex runs Astra xhigh before Opus 5.6 high and merges findings without ID collisions', async () => {
   const seenInvocations = [];
+  let codexFinished = false;
   const submitted = [];
 
   const res = await cli.run({
@@ -412,17 +413,20 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
     spawn: async (cmd, args, opts) => {
       seenInvocations.push({ cmd, env: opts.env });
       if (cmd === 'codex') {
-        assertFastCodex(args, 'ultra');
+        assertCodex(args, 'xhigh');
+        await Promise.resolve();
         const outFile = args[args.indexOf('-o') + 1];
         fs.writeFileSync(
           outFile,
-          '## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: src/db.py\n- Line: 10\n- Severity: high\n- Category: concurrency\n- Evidence: missing lock\n- Consequence: race\n- Fix: hold _write_lock\n',
+          '## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: src/db.py\n- Line: 10\n- Severity: medium\n- Category: concurrency\n- Evidence: missing lock\n- Consequence: race\n- Fix: hold _write_lock\n',
           'utf8',
         );
+        codexFinished = true;
         return { status: 0, stdout: '', stderr: '' };
       }
       if (cmd === '/bin/bash') {
-        assertClaudeSession(args, opts, 'claude-opus-5-6', 'xhigh');
+        assert.equal(codexFinished, true);
+        assertClaudeSession(args, opts, 'claude-opus-5-6', 'high');
         return claudeResult(
           '## Verdict: REQUEST_CHANGES\n\n## Finding FAST-001\n- Path: src/parser.cpp\n- Line: 88\n- Severity: high\n- Category: security\n- Evidence: unchecked length\n- Consequence: overflow\n- Fix: bounds check\n',
           'claude-opus-5-6',
@@ -434,20 +438,19 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
 
   assert.equal(res.degraded, false);
   assert.equal(res.event, 'REQUEST_CHANGES');
-  assert.deepEqual(
-    seenInvocations.map((x) => x.cmd).sort(),
-    ['/bin/bash', 'codex'],
-  );
+  assert.deepEqual(seenInvocations.map((x) => x.cmd), ['codex', '/bin/bash']);
+  assert.equal(res.models, 'codex:gpt-6.3-astra(xhigh)+claude:claude-opus-5-6(high)');
   for (const { cmd, env } of seenInvocations) assertReviewerEnv(env, cmd);
   assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].payload.earlyBlock, false);
 
   const body = submitted[0].payload.body;
   // Exactly one top-level `## Verdict:` line so headgatectl verdict parsing is unambiguous.
   const verdictLines = body.match(/^#{2,4}\s*Verdict:/gim) || [];
   assert.equal(verdictLines.length, 1);
   assert.match(body, /^## Verdict: Needs Work/m);
-  assert.match(body, /### Reviewer 1: Codex \(gpt-6\.3-astra, effort=ultra\)/);
-  assert.match(body, /### Reviewer 2: Claude Code \(claude-opus-5-6, effort=xhigh\)/);
+  assert.match(body, /### Reviewer 1: Codex \(gpt-6\.3-astra, effort=xhigh\)/);
+  assert.match(body, /### Reviewer 2: Claude Code \(claude-opus-5-6, effort=high\)/);
   assert.match(body, /#### Finding CODEX-FAST-001/);
   assert.match(body, /#### Finding CLAUDE-FAST-001/);
 
@@ -458,8 +461,9 @@ test('complex runs Astra ultra Fast and Claude Code Opus 5.6 xhigh and merges fi
   );
 });
 
-test('complex fails closed if Codex fails even when Claude Code succeeds', async () => {
+test('complex fails closed without calling Opus if Codex fails', async () => {
   const submitted = [];
+  const seen = [];
   const res = await cli.run({
     complexity: 'complex',
     expected: { repository, prNumber: 24, headSha: 'failcodex' },
@@ -470,20 +474,22 @@ test('complex fails closed if Codex fails even when Claude Code succeeds', async
     logWarning: () => {},
     submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
     spawn: async (cmd) => {
-      if (cmd === 'codex') return { status: 1, stdout: '', stderr: 'usage limit reached' };
-      if (cmd === '/bin/bash') return claudeResult(makeApproveMd(), 'claude-opus-5-6');
-      throw new Error(`unexpected cmd ${cmd}`);
+      seen.push(cmd);
+      return { status: 1, stdout: '', stderr: 'usage limit reached' };
     },
   });
 
   assert.equal(res.degraded, true);
   assert.equal(res.event, 'REQUEST_CHANGES');
   assert.equal(res.failures.length, 1);
-  assert.match(res.failures[0], /Codex \(gpt-6\.3-astra, effort=ultra\)/);
+  assert.match(res.failures[0], /Codex \(gpt-6\.3-astra, effort=xhigh\)/);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].payload.event, 'REQUEST_CHANGES');
   assert.match(submitted[0].payload.body, /requires \*\*all\*\* configured reviewers/);
-  assert.match(submitted[0].payload.body, /Completed \(discarded due to required peer failure\):.*Claude Code/);
+  assert.deepEqual(seen, ['codex']);
+  assert.deepEqual(res.providers, ['codex']);
+  assert.equal(res.models, 'codex:gpt-6.3-astra(xhigh)');
+  assert.doesNotMatch(submitted[0].payload.body, /Completed .*Claude Code/);
   // Must still carry a single valid findings ledger so headgatectl ledger & gate apply succeed cleanly.
   const ledger = decodeLedgerFromBody(submitted[0].payload.body);
   assert.deepEqual(ledger.findings, []);
@@ -515,7 +521,7 @@ test('complex fails closed on a Claude Code error envelope even when Codex succe
   assert.equal(res.degraded, true);
   assert.equal(res.event, 'REQUEST_CHANGES');
   assert.equal(res.failures.length, 1);
-  assert.match(res.failures[0], /Claude Code \(claude-opus-5-6, effort=xhigh\)/);
+  assert.match(res.failures[0], /Claude Code \(claude-opus-5-6, effort=high\)/);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].payload.event, 'REQUEST_CHANGES');
   assert.match(submitted[0].payload.body, /Completed \(discarded due to required peer failure\):.*Codex/);
@@ -603,7 +609,7 @@ test('CLI entrypoint keeps legacy errors but leaves provider failures inconclusi
     assert.match(fs.readFileSync(submittedEventFile, 'utf8'), /submit-review --event REQUEST_CHANGES --body-stdin/);
     const out = fs.readFileSync(githubOutputFile, 'utf8');
     assert.match(out, /degraded=true/);
-    assert.match(out, /^models=codex:gpt-6\.3-astra\(ultra\)\+claude:claude-opus-5-6\(xhigh\)$/m);
+    assert.match(out, /^models=codex:gpt-6\.3-astra\(xhigh\)$/m);
     fs.unlinkSync(submittedEventFile);
     fs.unlinkSync(githubOutputFile);
     fs.writeFileSync(path.join(tmpDir, 'review_plan.json'), JSON.stringify({
@@ -614,6 +620,7 @@ test('CLI entrypoint keeps legacy errors but leaves provider failures inconclusi
     assert.equal(fs.existsSync(submittedEventFile), false);
     assert.match(fs.readFileSync(githubOutputFile, 'utf8'), /^degraded=true$/m);
     assert.match(fs.readFileSync(githubOutputFile, 'utf8'), /^status=INCONCLUSIVE$/m);
+    assert.match(fs.readFileSync(githubOutputFile, 'utf8'), /^models=codex:gpt-6\.3-astra\(xhigh\)$/m);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -777,6 +784,7 @@ async function runTrivialReview({ expected, priorContext, findingRegistry, conte
 
 async function runComplexReview({ expected, priorContext, findingRegistry, codexResp, claudeResp, riskTier = 'R2', helpers = makeStubHelpers(), complexity = 'complex' }) {
   const submitted = [];
+  const seen = [];
   const res = await cli.run({
     complexity,
     priorContext,
@@ -789,16 +797,17 @@ async function runComplexReview({ expected, priorContext, findingRegistry, codex
     logWarning: () => {},
     submitReview: (repo, pr, payload) => submitted.push({ repo, pr, payload }),
     spawn: async (cmd, args) => {
+      seen.push(cmd);
       if (cmd === 'codex') {
         fs.writeFileSync(args[args.indexOf('-o') + 1], codexResp, 'utf8');
         return { status: 0, stdout: '', stderr: '' };
       }
       assert.equal(cmd, '/bin/bash');
-      assert.deepEqual(args, [claudeSession, 'review', 'claude-opus-5-6', 'xhigh']);
+      assert.deepEqual(args, [claudeSession, 'review', 'claude-opus-5-6', 'high']);
       return claudeResult(claudeResp, 'claude-opus-5-6');
     },
   });
-  return { res, submitted, body: submitted[0]?.payload.body };
+  return { res, submitted, seen, body: submitted[0]?.payload.body };
 }
 
 test('first review with no prior findings emits canonical empty json-reconciliation block and passes real headgatectl gate', async (t) => {
@@ -870,6 +879,32 @@ const findingMd = (severity) =>
 - Consequence: Contradictory prose could be accepted.
 - Fix: Validate the documented claim shape.`;
 
+test('a fresh Codex blocker stops complex review without resolving an earlier finding alone', async () => {
+  const expected = makeExpected('sha_early_block');
+  const closed = { ref: 'FAST-087', status: 'RESOLVED', evidence: 'Added length check at src/a.cpp:10' };
+  for (const severity of ['high', 'critical']) {
+    const { res, submitted, seen, body } = await runComplexReview({
+      expected, riskTier: 'R3',
+      priorContext: makePrior(expected, [makeThread('TH1', 'src/a.cpp', 10, 'FAST-087: missing check')]),
+      findingRegistry: makeReg(expected, [makeEntry(['FAST-087'], 'src/a.cpp', 10, 'missing check')]),
+      codexResp: [findingMd(severity), '## Reconciliation', makeClaimsFence({ claims: [closed] })].join('\n\n'),
+    });
+    assert.deepEqual(seen, ['codex']);
+    assert.deepEqual(res.providers, ['codex']);
+    assert.equal(res.models, 'codex:gpt-6.3-astra(xhigh)');
+    assert.equal(res.degraded, false);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].payload.earlyBlock, true);
+    assert.equal(submitted[0].payload.event, 'REQUEST_CHANGES');
+    assert.doesNotMatch(body, /multi-model review completed|### Reviewer 2/);
+    assert.match(body, /#### Finding CODEX-FAST-001/);
+    assert.deepEqual(decodeLedgerFromBody(body).findings.map(f => f.id), ['CODEX-FAST-001']);
+    assert.deepEqual(extractReconciliationBlock(body).entries, [
+      { prior_finding_ref: 'FAST-087', thread_id: 'TH1', status: 'STILL OPEN', automation_eligible: false, blocks_automation: true },
+    ]);
+  }
+});
+
 test('convergence discards a successful reviewer when its required peer returns a partial verdict', async (t) => {
   const expected = makeExpected('sha_partial');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-partial-'));
@@ -892,8 +927,10 @@ test('convergence discards a successful reviewer when its required peer returns 
       return claudeResult(makeApproveMd(), 'claude-opus-5-6', { subtype: 'error_max_turns' });
     },
   });
-  assert.deepEqual(seen.sort(), ['/bin/bash', 'codex']);
+  assert.deepEqual(seen, ['codex', '/bin/bash']);
   assert.equal(res.status, 'INCONCLUSIVE');
+  assert.deepEqual(res.providers, ['codex', 'claude']);
+  assert.equal(res.models, 'codex:gpt-6.3-astra(xhigh)+claude:claude-opus-5-6(high)');
   assert.equal(res.failures.length, 1);
   assert.match(res.failures[0], /Claude Code/);
 });
@@ -919,7 +956,7 @@ test('R3 route selects required reviewers without changing complexity or grantin
       spawn: (cmd, args) => {
         if (cmd === '/bin/bash') return claudeResult(makeApproveMd(), 'claude-opus-5-6', { is_error: true });
         assert.equal(cmd, 'codex');
-        assertFastCodex([cmd, ...args], 'ultra');
+        assertCodex([cmd, ...args], 'xhigh');
         fs.writeFileSync(args[args.indexOf('-o') + 1], makeApproveMd());
         return { status: 0 };
       },
@@ -937,9 +974,10 @@ test('clean R3 reviews require a human even when both reviewers approve', async 
   const expected = makeExpected('sha_r3');
   const fixture = { expected, ...makeCleanReconFixtures(expected), riskTier: 'R3' };
   for (const complexity of ['trivial', 'complex']) {
-    const { res, submitted, body } = await runComplexReview({
+    const { res, submitted, seen, body } = await runComplexReview({
       ...fixture, complexity, codexResp: makeApproveMd(), claudeResp: makeApproveMd(),
     });
+    assert.deepEqual(seen, ['codex', '/bin/bash']);
     assert.deepEqual(res.providers, ['codex', 'claude']);
     assert.equal(submitted[0].payload.event, 'COMMENT');
     assert.deepEqual(decodeLedgerFromBody(body).findings, []);
@@ -965,6 +1003,9 @@ test('advisory findings never veto single or dual reviews, even with the old par
   assert.equal(human.res.event, 'COMMENT');
   const mixed = await runComplexReview({ ...fixture, codexResp: findingMd('high'), claudeResp: findingMd('low') });
   assert.equal(mixed.res.event, 'REQUEST_CHANGES');
+  const unknown = await runComplexReview({ ...fixture, codexResp: findingMd('unknown'), claudeResp: makeApproveMd() });
+  assert.deepEqual(unknown.seen, ['codex', '/bin/bash']);
+  assert.equal(unknown.res.event, 'REQUEST_CHANGES');
 });
 
 test('dual reviews respect the runtime visibility policy in both the summary and the ledger', async (t) => {

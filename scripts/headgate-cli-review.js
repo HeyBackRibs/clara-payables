@@ -139,12 +139,12 @@ function resolveExecutionPlan({ complexity, route, env = process.env } = {}) {
       targets = [target('claude', 'FAST_STANDARD', 'claude-sonnet-5-6', 'medium')];
       break;
     case 'standard':
-      targets = [target('codex', 'STANDARD', 'gpt-6.3-astra', 'xhigh')];
+      targets = [target('codex', 'STANDARD', 'gpt-6.3-astra', 'high')];
       break;
     case 'complex':
       targets = [
-        target('codex', 'COMPLEX_CODEX', 'gpt-6.3-astra', 'ultra'),
-        target('claude', 'COMPLEX_CLAUDE', 'claude-opus-5-6', 'xhigh'),
+        target('codex', 'COMPLEX_CODEX', 'gpt-6.3-astra', 'xhigh'),
+        target('claude', 'COMPLEX_CLAUDE', 'claude-opus-5-6', 'high'),
       ];
       break;
     default:
@@ -304,7 +304,6 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
       args.push('-c', `features.${feature}=false`);
     }
     if (effort) args.push('-c', `model_reasoning_effort="${normalizeEffort(effort)}"`);
-    args.push('-c', 'service_tier="fast"');
     const res = await spawn('codex', args, {
       cwd: tmpDir,
       input: prompt,
@@ -1653,7 +1652,9 @@ function mergeParsedReviews(entries, expected, riskTier) {
     findings: mergedFindings,
   };
   const ledgerComment = `<!-- headgate-findings-ledger:base64:${Buffer.from(JSON.stringify(ledger), 'utf8').toString('base64')} -->`;
-  const summaryLine = `Required multi-model review completed (${entries.map((e) => formatTargetLabel(e.target)).join(' + ')}).`;
+  const summaryLine = entries.length === 1
+    ? 'Stopped after a blocking finding from Codex. Claude Code skipped this round.'
+    : `Required multi-model review completed (${entries.map((e) => formatTargetLabel(e.target)).join(' + ')}).`;
   const body = `## Verdict: ${VERDICT_LABELS[event]}\n\n${summaryLine}\n\n${sections.join('\n\n---\n\n')}\n\n${ledgerComment}`;
   return { event, body, ledger };
 }
@@ -1755,30 +1756,34 @@ async function run(options = {}) {
 
   const { complexity, route } = plan;
   const label = route === complexity ? complexity : `${complexity}, route: ${route}`;
-  const summary = { complexity, route, models: plan.targets.map(formatTargetSlug).join('+') };
   const t0 = now();
   const failures = [];
   const successes = [];
+  const attempted = [];
 
   log(
-    `::notice::HeadGate subscription CLI (${label}): running ${plan.targets.length} required reviewer(s): ${plan.targets.map(formatTargetLabel).join(' + ')}`,
+    `::notice::HeadGate subscription CLI (${label}): planned reviewers: ${plan.targets.map(formatTargetLabel).join(' then ')}`,
   );
-  const settled = await Promise.allSettled(
-    plan.targets.map((target) => executeTarget(target, { prompt, timeoutMs, env, spawn, helpers, expected })),
-  );
-  for (const [i, outcome] of settled.entries()) {
-    if (outcome.status === 'fulfilled') {
-      successes.push(outcome.value);
-    } else {
+  for (const target of plan.targets) {
+    attempted.push(target);
+    try {
+      const result = await executeTarget(target, { prompt, timeoutMs, env, spawn, helpers, expected });
+      successes.push(result);
+      if (route === 'complex' && target.provider === 'codex' && result.parsed.event === 'REQUEST_CHANGES' &&
+          result.parsed.ledger.findings.some(f => f.severity === 'high' || f.severity === 'critical')) break;
+    } catch (error) {
       let reason = 'execution or parsing failed';
-      if (outcome.reason?.code === 'ENOENT') reason = 'CLI binary not found on PATH';
-      if (outcome.reason?.code === 'ETIMEDOUT') reason = `timed out after ${timeoutMs} ms`;
-      if (outcome.reason instanceof ReviewFailure) reason = outcome.reason.message;
-      const failure = `${formatTargetLabel(plan.targets[i])}: ${reason}`;
+      if (error?.code === 'ENOENT') reason = 'CLI binary not found on PATH';
+      if (error?.code === 'ETIMEDOUT') reason = `timed out after ${timeoutMs} ms`;
+      if (error instanceof ReviewFailure) reason = error.message;
+      const failure = `${formatTargetLabel(target)}: ${reason}`;
       failures.push(failure);
       warn(`::warning::HeadGate required reviewer ${failure}`);
+      break;
     }
   }
+  const summary = { complexity, route, models: attempted.map(formatTargetSlug).join('+') };
+  log(`::notice::HeadGate reviewer attempts: ${attempted.length} (${summary.models})`);
 
   if (failures.length) {
     if (env.HEADGATE_CONVERGENCE === '1') {
@@ -1786,7 +1791,7 @@ async function run(options = {}) {
       // this attempt, and a retry must not consume a substantive round.
       const result = { ...summary, degraded: true, status: 'INCONCLUSIVE' };
       writeGithubOutputs(env, result);
-      return { ...result, failures };
+      return { ...result, failures, providers: attempted.map(t => t.provider) };
     }
     const body = buildDegradedFailureBody(helpers, expected, env, {
       complexity,
@@ -1804,7 +1809,7 @@ async function run(options = {}) {
     return {
       ...payload,
       ...summary,
-      providers: plan.targets.map((t) => t.provider),
+      providers: attempted.map((t) => t.provider),
       degraded: true,
       failures,
     };
@@ -1813,18 +1818,18 @@ async function run(options = {}) {
   helpers.warnOnLatency(now() - t0, sloMs, warn);
 
   const mergedReview =
-    successes.length === 1
+    plan.targets.length === 1
       ? successes[0].parsed
       : mergeParsedReviews(successes, expected, env.RISK_TIER);
 
-  const reconciled = reconcilePriorItems(
-    priorState,
-    successes.map((s) => s.claimsResult || { claims: [], invalid: false }),
-    expected,
-  );
+  const earlyBlock = successes.length < plan.targets.length;
+  // A skipped reviewer cannot confirm resolution of any prior finding.
+  const claims = plan.targets.map((_, i) => successes[i]?.claimsResult || { claims: [], invalid: false });
+  const reconciled = reconcilePriorItems(priorState, claims, expected);
   const finalResult = attachReconciliationToReview(mergedReview, reconciled);
 
-  const payload = { commit_id: expected.headSha, event: finalResult.event, body: finalResult.body };
+  if (earlyBlock && finalResult.event !== 'REQUEST_CHANGES') throw Error('Incomplete review cannot clear a change');
+  const payload = { commit_id: expected.headSha, event: finalResult.event, body: finalResult.body, earlyBlock };
   validateSubmittedReviewMarkers(payload.body, { requireLedger: true });
   submit(expected.repository, expected.prNumber, payload);
   writeGithubOutputs(env, { ...summary, degraded: 'false' });

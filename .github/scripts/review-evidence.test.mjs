@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { decideGate } from './human-gate.mjs';
-import { gateEvidence, receipt, stampReview } from './review-evidence.mjs';
+import { canReviewDelta, gateEvidence, receipt, stampReview } from './review-evidence.mjs';
 
 const context = { repo: 'org/repo', number: 6, head: 'a'.repeat(40), policy: 'b'.repeat(40),
   risk: 'R3', complexity: 'complex', route: 'complex' };
@@ -80,6 +80,22 @@ test('missing, weaker, stale-policy or incomplete reviewer evidence cannot autho
   ]) assert.ok(gateEvidence([{ ...comment, body: candidate }, approval], context).pending);
 });
 
+test('an early veto has no authority to clear R3 or serve as a delta baseline', () => {
+  const solo = receipt(context, true);
+  assert.deepEqual(solo.reviewers, [proof.reviewers[0]]);
+  const veto = { ...request, body: stampReview(body([], [blocker]), solo) };
+  assert.deepEqual(gateEvidence([veto, approval], context), { rows: [veto] });
+  assert.equal(canReviewDelta([veto], context), false);
+  assert.equal(canReviewDelta([veto, comment], context), true);
+  assert.equal(canReviewDelta([comment], { ...context, head: 'c'.repeat(40) }), false);
+  for (const state of ['COMMENTED', 'APPROVED']) {
+    assert.ok(gateEvidence([{ ...comment, state, body: stampReview(body(), solo) }, approval], context).pending);
+  }
+  const open = { ...comment, body: stampReview(body(), proof) };
+  assert.deepEqual(gateEvidence([veto, open, approval], context), { rows: [veto, open] });
+  assert.deepEqual(gateEvidence([veto, comment, approval], context), { rows: [comment], reconciledReviewId: comment.id });
+});
+
 test('a current R3 comment cannot authorize a blocking or unreadable findings ledger', () => {
   const verdict = rows => ({ ...comment, body: stampReview(body([], rows), proof) });
   for (const finding of [blocker, { ...blocker, severity: 'critical' }, { id: 'bad' }]) {
@@ -128,6 +144,9 @@ test('verified intermediate dispositions survive later rounds but plain comments
   const intermediate = { ...second, body: stampReview(body([closed], [critical]), proof) };
   const released = { rows: [final], reconciledReviewId: final.id };
   assert.deepEqual(gateEvidence([request, intermediate, final], context), released);
+  const solo = receipt(context, true);
+  const unconfirmed = { ...second, body: stampReview(body([{ ...resolved, prior_finding_ref: blocker.id }], [critical]), solo) };
+  assert.deepEqual(gateEvidence([request, unconfirmed, final], context), { rows: [request, unconfirmed, final] });
   const later = { ...second, id: 3, submitted_at: approval.submitted_at };
   assert.deepEqual(gateEvidence([request, comment, later, final], context), released);
   for (const unverified of ['Looks good', body([closed]), stampReview(body([closed]), { ...proof, risk: 'R2' })]) {

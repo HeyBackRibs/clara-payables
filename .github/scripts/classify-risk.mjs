@@ -31,9 +31,13 @@ export function changedFiles(base, head) {
   });
 }
 
-// Exact application or test paths that both reviewers and the owner agreed need only R2.
+// R2 requires exact paths approved by both reviewers and the owner.
 // Editing this list is a governance change, so it is always R3 itself.
-const approvedR2 = [];
+const approvedR2 = [
+  'tests/test_adoption.py',
+  'tests/test_funnel.py',
+  'payables/templates/pilot.html',
+];
 
 // The first match decides. Never infer safety from file contents: anything unlisted is R3.
 const rules = [

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { replayTargets, snapshot } from './replay-targets.mjs';
 import { receipt, stampReview } from './review-evidence.mjs';
@@ -42,6 +42,7 @@ function fixture(t, path = 'style.css', text = 'p { color: red; }') {
   git('update-ref', 'refs/heads/main', main);
   git('update-ref', 'refs/remotes/origin/main', main);
   git('read-tree', base);
+  mkdirSync(dirname(file(path)), { recursive: true });
   writeFileSync(file(path), text);
   const head = revision([path], base);
   git('update-ref', 'refs/heads/topic', head);
@@ -91,10 +92,12 @@ esac\n`, { mode: 0o700 });
       const run = cli.run;
       cli.run = async options => {
         const { submitReview } = options;
-        if (['review', 'audit'].includes(process.env.SCENARIO)) {
+        if (['review', 'audit', 'block'].includes(process.env.SCENARIO)) {
           return run({ ...options, spawn(cmd, args, { timeout }) {
             fs.appendFileSync('calls', cmd + ':' + timeout + '\\n');
-            const result = '## Verdict: APPROVE\\n\\n## Findings\\n\\nNo findings.';
+            const result = process.env.SCENARIO === 'block'
+              ? '## Verdict: REQUEST_CHANGES\\n\\n## Finding FAST-001\\n- Path: payment.py\\n- Line: 2\\n- Severity: high\\n- Category: correctness\\n- Evidence: No unit check\\n- Consequence: Incorrect payment\\n- Fix: Validate the unit'
+              : '## Verdict: APPROVE\\n\\n## Findings\\n\\nNo findings.';
             return { status: 0, stdout: cmd === 'codex' ? result : JSON.stringify({
               type: 'result', subtype: 'success', is_error: false, result, modelUsage: { [args[2]]: {} },
             }) };
@@ -107,7 +110,7 @@ esac\n`, { mode: 0o700 });
           fs.writeFileSync('pr', JSON.stringify(p)); submitReview('', 1, {});
         }
         if (process.env.SCENARIO === 'cancel') process.kill(process.pid, 'SIGKILL');
-        return { degraded: true };
+        return { degraded: true, providers: ['codex'], models: 'codex:gpt-6.3-astra(xhigh)' };
       };
       await import('${entry}');`;
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
@@ -186,6 +189,46 @@ for (const [path, text, scenario] of [
     assert.doesNotMatch(race.published, /state=success/);
   }
 });
+
+test('a blocked first round records only Codex and restores the entire diff for the next round', t => {
+  if (!runtime(t)) return;
+  const { pr, approval, run, file, revision, git } = fixture(t, 'payment.py', 'original = 1\namount = 1\n');
+  pr.labels = [{ name: 'risk:R3' }];
+  const first = run({ reviews: [], scenario: 'block' });
+  assert.equal(first.status, 0, first.stderr + first.stdout);
+  assert.equal(readFileSync(file('calls'), 'utf8'), 'codex:1200000\n');
+  assert.match(readFileSync(file('summary'), 'utf8'), /Reviewer attempts for #1 .*: 1 .*codex:/);
+  const { event, body } = JSON.parse(readFileSync(file('posted'), 'utf8'));
+  assert.equal(event, 'REQUEST_CHANGES');
+  const { clara_review: proof } = JSON.parse(body.match(/^```json-reconciliation\n(.+)$/m)[1]);
+  assert.deepEqual(proof.reviewers.map(r => r.provider), ['codex']);
+  const reviews = [{ ...approval, state: 'CHANGES_REQUESTED', body }];
+  assert.match(run({ reviews }).published, /state=failure/);
+  writeFileSync(file('comments'), '[[]]');
+  writeFileSync(file('payment.py'), 'original = 1\namount = 2\n');
+  pr.head.sha = revision(['payment.py'], pr.head.sha);
+  git('update-ref', 'refs/heads/topic', pr.head.sha);
+  const next = run({ reviews, scenario: 'review' });
+  assert.equal(next.status, 0, next.stderr + next.stdout);
+  const scope = readFileSync(file('temp/headgate-context/review_context.md'), 'utf8');
+  assert.match(scope, /Inspect the whole change/);
+  assert.match(scope, /\+original = 1\n\+amount = 2/);
+  assert.equal(readFileSync(file('calls'), 'utf8'), 'codex:1200000\ncodex:1200000\n/bin/bash:1200000\n');
+  assert.match(readFileSync(file('summary'), 'utf8'), /Reviewer attempts for #1 .*: 2 .*codex:.*claude:/);
+});
+
+for (const path of ['tests/test_funnel.py', 'payables/templates/pilot.html']) {
+  test(`small R2 review of ${path} needs only Sonnet`, t => {
+    if (!runtime(t)) return;
+    const { pr, run, file } = fixture(t, path);
+    pr.labels = [{ name: 'risk:R2' }];
+    const result = run({ reviews: [], scenario: 'review' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.published, /complexity=trivial route=fast-standard/);
+    assert.equal(readFileSync(file('calls'), 'utf8'), '/bin/bash:600000\n');
+    assert.equal(JSON.parse(readFileSync(file('posted'), 'utf8')).event, 'APPROVE');
+  });
+}
 
 test('hosted CI replay requires both models and rechecks approval, access, policy and model changes', t => {
   if (!runtime(t)) return;
