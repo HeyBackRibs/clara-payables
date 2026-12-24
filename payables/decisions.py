@@ -1,4 +1,4 @@
-from flask import current_app
+from flask import current_app, request
 
 from .calendar import SP
 
@@ -9,6 +9,15 @@ class DecisionError(ValueError):
     def __init__(self, code: str, status: int = 409):
         super().__init__(code)
         self.status = status
+
+
+def require_boleto_request():
+    """An alternate rail cannot be smuggled alongside an authorized boleto."""
+    for fields in (request.args, request.form):
+        if "pix_key" in fields or "pix" in fields.getlist("rail"):
+            raise DecisionError("PIX_RAIL_DISABLED", 400)
+        if "utility_bill" in fields.getlist("rail"):
+            raise DecisionError("UNSUPPORTED_UTILITY_BILL", 400)
 
 
 def decision_time():
