@@ -6,7 +6,7 @@
 - ASSUMPTION: Manual barcode entry causes typing errors, missed due dates, late fines, and reconciliation delays.
 - ASSUMPTION: Companies lack one audit trail linking invoices, installments, bills, approvals, and Clara Conta debits.
 - **Value Proposition**: A finance team collects the week's `boleto de cobrança` bills and approves one batch on Clara Conta. The batch goes out once for the updated total. Each boleto gets a result, and retries skip `PAID` items.
-- **Current MVP (P0)**: Test this weekly run locally in 1 mocked company workspace. Retain individual bill entry and partner-gated individual Pix.
+- **Current MVP (P0)**: Test this weekly run locally in 1 mocked company workspace. Retain individual boleto entry.
 - **Outside registry mock**: Request an updated amount for the payment date. Simulate refusals, timeouts, and partial failures so operators can reconcile each boleto.
 
 ## Target Market & User Segment
@@ -19,13 +19,13 @@
   - **Company Admin**: Configures company approval policy (`none` or `one_approver`) and monitors Clara Conta balance.
 - **Segment Validation Plan**: Analyze forthcoming `companies.csv`, `bills.csv`, `payments.csv`, and `requests.csv`. Measure segment mix, external bank-file share, overdue rates, and top blockers.
 - **Explicitly Out of Scope for Current MVP**:
-  - Reject 48-digit utility bills (`utility_bill`) at ingestion and execution. Reject Pix at both batch boundaries.
+  - Reject 48-digit utility bills (`utility_bill`) and Pix at ingestion and execution, individually and in batches.
   - Exclude multi-layer approvals (2–5 tiers), DDA UI, email agent, TED, and mobile UI.
 
 ## Opportunity Size & Impact
 
 - EVIDENCE GAP: Observed 90-day pilot bill TPV awaits `bills.csv`. Total supplier obligations outside those records require external ERP data.
-- EVIDENCE GAP: Measure eligible volume after excluding utility bills and disabled Pix. Verify actual Clara settlements against `payments.csv`.
+- EVIDENCE GAP: Measure historical eligible volume after excluding utilities and Pix without verified due-date entitlement. Verify actual Clara settlements against `payments.csv`.
 - ASSUMPTION: Supplier prefunding increases Clara Conta deposits. Treasury must verify incremental balances.
 - **Illustrative Base case (`pnl-model.md`)**: R$ 45,000,000 settled over 90 days yields +R$ 85,000 operating contribution. After upfront costs, Net Contribution totals -R$ 15,000. These volumes do not estimate observed demand.
 - **Recurring breakeven**: TARGET: >= R$ 8,574,000 settled over 90 days. That requires 2,858 payments at R$ 7.00 gross profit each.
@@ -35,7 +35,7 @@
 
 - **North Star Metric (90-Day Horizon)**: `clara_payables_share_of_wallet_pct` = `(SUM(bills.amount_centavos for 90-day cohort bills PAID via Clara Conta, excluding REVERSED) / SUM(bills.amount_centavos for all unique 90-day cohort bills)) * 100`.
   - Include unique bills across the 40 companies with `bills.due_date` in the 90-day pilot window. Count each bill once across batches and retries.
-  - Report Total Observed Share with external settlements in the denominator. Report Eligible-Rail Share separately, excluding utility bills and disabled Pix from both sums.
+  - Report Total Observed Share with external settlements in the denominator. Report historical Eligible-Rail Share separately, excluding utilities and Pix without verified due-date entitlement from both sums. Missing entitlement history blocks this view.
 - EVIDENCE GAP: Baseline and percentage target await `bills.csv` and `payments.csv`. Use the illustrative settled TPV thresholds above for financial planning.
 - **Leading Input Metrics (Canonical Set — Matching `prd.md`)**:
   - `weekly_active_paying_companies`: TARGET: >= 32 of 40 pilot companies settle >= 1 unique bill or batch per week.
@@ -75,7 +75,7 @@
 
 ## Go-to-Market Strategy
 
-- **Mock Rollout**: Exercise 1 local company with 3 default-deny flags. `ap_payment_execution_enabled` stops batch and individual execution when off. Only `ap_pix_rail_enabled` authorizes individual Pix. `ap_scheduled_payments_enabled` controls scheduling.
+- **Mock Rollout**: Exercise 1 local company with default-deny execution and scheduling flags. `ap_payment_execution_enabled` stops batch and individual execution when off. `ap_pix_rail_enabled` is historical only; test denial even when true. `ap_scheduled_payments_enabled` controls scheduling.
 - **Conditional Live Pilot**: After `ONE-WAY DOOR` sign-off, progress from 0 to 5, 20, then 40 companies. Check guardrails before each expansion.
 - **Live Onboarding**: Customer Happiness guides admins through approval policy, funding, and the first weekly boleto batch.
 - **Feedback Capture**: Sales and Customer Happiness log structured pilot friction in `requests.csv` to prioritize Wave 2 features.

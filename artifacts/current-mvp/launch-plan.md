@@ -10,23 +10,23 @@ Before execution work begins, Engineering Lead must sign off on four [engineerin
 
 ## Feature Flag & Kill Switch
 
-Payments on-call checks the Feature Flag Store for the mock company before batch release and every individual, member, scheduled or retry dispatch. Default all three flags to off. Deny missing permissions.
+Payments on-call checks the Feature Flag Store for the mock company before batch release and every individual, member, scheduled or retry dispatch. Default both execution and scheduling to off globally and per company. Deny missing permissions.
 
 | Control | On | Off |
 | --- | --- | --- |
 | `ap_payment_execution_enabled` | Allow mock sends subject to all other checks | Master kill switch overrides every combination. Return EXECUTION_PAUSED_BY_FLAG and continue reconciliation. |
 | `ap_scheduled_payments_enabled` | Offer Schedule Date; require master at execution | Hide Schedule Date. Pause existing schedules until operator reschedule or cancellation. |
-| `ap_pix_rail_enabled` | Authorize individual partner Pix only; record entitlement at dispatch | Reject new, pending and scheduled Pix with PIX_RAIL_DISABLED. Fail closed on store outage. |
+| `ap_pix_rail_enabled` (historical only) | Reject Pix with PIX_RAIL_DISABLED | Same denial, including when missing. |
 
-| Master / Schedule / Pix | Permitted mock dispatch |
+| Master / Schedule / Historical Pix field | Permitted mock dispatch |
 | --- | --- |
 | Off / either / either | None |
 | On / off / off | Immediate boleto only |
 | On / on / off | Immediate and scheduled boleto |
-| On / off / on | Immediate boleto and separate immediate individual Pix |
-| On / on / on | Immediate and scheduled boleto; separate individual Pix, immediate or scheduled |
+| On / off / on | Immediate boleto only |
+| On / on / on | Immediate and scheduled boleto only |
 
-Reject Pix at batch ingestion and execution even with partner entitlement. Reject 48-digit utilities at ingestion and execution on every path.
+Reject Pix and 48-digit utilities at ingestion and execution on every path. The historical Pix field is not a rollout control.
 
 ## Canary Ramp Phases
 
@@ -36,12 +36,12 @@ Use evidence, not elapsed time alone, to end each soak. Keep stage samples separ
 | --- | --- | --- |
 | Stage 0 — Engineering Lead | Verify that [engineering design](../../docs/engineering/current-mvp-design.md) sign-off on all four contracts preceded execution work. Keep all flags off through isolation, calendar, centavo, OTP and denial checks. Exercise concurrent claims, lost responses, cutoff and crash recovery against seeded records without sending. | One company; operator, approver and admin only. Zero dispatches, duplicate debits and centavo delta. Require the usability gate below. |
 | Stage 1 — Payments on-call | Enable master only. Run immediate weekly batches under both `none` and `one_approver` through >= 50 eligible standard first attempts. | Match every authorized quote, batch total, debit and item result. Check submission OTP and distinct approver OTP where required. Pass all guardrails. |
-| Stage 2 — Engineering Lead | Enable scheduling. Collect >= 200 eligible standard first attempts. Separately run every [registry fault](prd.md#dependencies), partial batch, concurrent replay, quote drift, insufficient funds, retry and both rollback drills below. | Pass both drills independently, all guardrails and every expected fault outcome. Verify individual Pix enablement and revocation separately, then turn Pix off. |
+| Stage 2 — Engineering Lead | Enable scheduling. Collect >= 200 eligible standard first attempts. Separately run every [registry fault](prd.md#dependencies), partial batch, concurrent replay, quote drift, insufficient funds, retry and both rollback drills below. | Pass both drills independently, all guardrails and every expected fault outcome. Verify individual and batch Pix denial with the historical flag both on and off. |
 | Stage 3 — Product + Data | Simulate 13 weekly runs over 90 days. Reconcile every batch, member event, ledger entry and all seven CSV mapping fixtures. | Match row counts, tenant keys and centavos; quarantine unknown enums. Pass all guardrails. Record results, turn all flags off and close the rehearsal. |
 
 **Stage 0 exit / Stage 1 entry:** Engineering Lead attaches passing isolated automated tests for all four design contracts (TASK-016). Keep rehearsal flags off and dispatches at zero. Use separate fixtures and flag state for the [rollback matrix](#quantitative-rollback-triggers). Test automatic denial and failed-controller manual fallback independently for the rate trigger and each safety trigger. Verify that 300 seconds passes and 301 seconds fails for both paths. These tests do not replace Stage 2 operational drills.
 
-**Usability before Stage 1:** Product Design moderates mock sessions with 8 operators and 4 approvers while sends remain disabled. Test overdue quotes, rollover dates, OTP and utility rejection. Require >= 90% unassisted completion and zero wrong-date approvals. Fix failures and repeat before enabling execution.
+**Usability before Stage 1:** Product Design moderates mock sessions with 8 operators and 4 approvers while sends remain disabled. Test overdue quotes, rollover dates, OTP and Pix and utility rejection. Require >= 90% unassisted completion and zero wrong-date approvals. Fix failures and repeat before enabling execution.
 
 **Stage 2 scheduled batch exit:** Record execution and reconciliation for each member of an 08:00 multi-boleto batch in `America/Sao_Paulo`. Settle one member and inject a definitive `PROVIDER_INTERNAL_ERROR` for another. Release the failed attempt's `HOLD` once and move it to `RETRY_SCHEDULED`.
 
@@ -64,7 +64,7 @@ Keep **0 → 5 → 20 → 40 companies** outside the mock. Require all [four ris
 | --- | --- |
 | Product Lead + Data | Validate all seven exports and actual first attempts. Compare both wallet shares and 90-day settled principal with the [Base case](pnl-model.md#unit-economics--breakeven). Investigate shortfalls through `requests.csv` before expansion. |
 | Product Design + Engineering Lead | Attach passing usability and feasibility results, including crash recovery and zero duplicate debits or ledger differences. |
-| Finance + Legal | Sign CIP and Pix vendor terms, service levels, clearing fees and settlement liability. |
+| Finance + Legal | Sign CIP vendor terms, service levels, clearing fees and settlement liability. Conditional Pix costs in the P&L do not authorize a Pix launch. |
 | Treasury + Finance | Verify incremental balances, float days, attribution, net CDI spread and actual vendor costs. Recompute combined inputs and sign the live P&L. Require operating viability; block scale on negative 90-day Net Contribution. |
 | Risk + Accounting + Engineering Lead | Sign production ledger, reconciliation, debit, reversal and crash-recovery procedures. |
 
@@ -93,7 +93,7 @@ Use the [instrumentation definitions](instrumentation-spec.md). Evaluate safety 
 | Trigger | Minimum volume |
 | --- | --- |
 | First-attempt success < 90.0% in any rolling 60 minutes | >= 20 resolved eligible standard first attempts in that dispatch window |
-| `duplicate_payout_count > 0`, `utility_bill_leakage_count > 0`, batch Pix acceptance, unauthorized dispatch, `cutoff_rollover_accuracy_pct < 100%` or `ledger_delta_centavos != 0` | None; test each safety breach separately |
+| `duplicate_payout_count > 0`, `utility_bill_leakage_count > 0`, any Pix acceptance, unauthorized dispatch, `cutoff_rollover_accuracy_pct < 100%` or `ledger_delta_centavos != 0` | None; test each safety breach separately |
 
 **Rate examples:** Divide unreversed `PAID` by resolved eligible first attempts. Keep reversed settlements in the denominator and exclude unsent reservations. With 17 `PAID` and 3 `PROCESSING`, block promotion and monitor timeouts without a rate rollback. With 17 `PAID` and 3 definitive `FAILED`, roll back within 5 minutes at 85% of 20. Apply late confirmations to the original `attempt_id` and dispatch window, never to a retry. Show unresolved count, age and held centavos. Alert separately when age exceeds the verified provider SLA.
 
@@ -102,7 +102,7 @@ Use the [instrumentation definitions](instrumentation-spec.md). Evaluate safety 
 1. Payments on-call records affected keys and timestamps. Verify denial on batch release, remaining members, individual sends, schedules and retries.
 2. Pause unreserved `PENDING_APPROVAL` and `SCHEDULED` work without debit. Pause retries and retain their locks. Never drain the queue automatically on restart.
 3. Engineering checks durable dispatch claims, including after crashes. For each provably unsent reserved member, apply `PROCESSING -> FAILED` with `rejection_code` `EXECUTION_PAUSED_BY_FLAG`. Post exactly one `RELEASE` for its `HOLD`. Never use `PROCESSING -> CANCELED` under REQ-015.
-4. Keep unknown items and their batch `PROCESSING`. Retain each unknown item's `HOLD` and lock until status polling resolves the outcome. Poll `GET /mock-registry/boletos/status/{idempotency_key}` with the original boleto key. Never resend. Reconcile in-flight individual Pix through its separate mock.
+4. Keep unknown items and their batch `PROCESSING`. Retain each unknown item's `HOLD` and lock until status polling resolves the outcome. Poll `GET /mock-registry/boletos/status/{idempotency_key}` with the original boleto key. Never resend.
 5. Convert each confirmed `PAID` hold into one `DEBIT`. Release each remaining hold once only upon definitive non-settlement. Record external settlements separately. Post one `REVERSAL` only for a confirmed reversal.
 6. Append immutable `reconciliation_logs` with `batch_id` for members. Derive `SETTLED`, `PARTIALLY_SETTLED` or `FAILED` only after every member resolves. Preserve successful payments.
 7. Engineering requires terminal outcomes for all `PROCESSING` attempts, zero centavo delta and passing regression tests. Payments on-call verifies trigger clearance before Product and Engineering sign for re-enablement. Repeat the affected stage without erasing failures.

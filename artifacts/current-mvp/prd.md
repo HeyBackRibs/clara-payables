@@ -7,8 +7,8 @@
 - The 40 selected companies form the future CSV pilot cohort, not local workspaces (source: stakeholder brief).
 - This PRD specifies web screens, financial invariants, local mocks, and the provisional 7-CSV superset data contract.
 - Every flow mirrors Clara web workflows ([Clara Contas a Pagar](https://www.clara.com/pt-br/produtos/contas-a-pagar), [Clara Help Center](https://ajuda.clara.com/hc/pt-br/articles/42531424668307-Como-fa%C3%A7o-um-pagamento-pela-Clara)) using English UI labels.
-- Current MVP enables `boleto de cobrança` by default and rejects 48-digit utility bills at payable ingestion and execution.
-- Authoritative feature flag `ap_pix_rail_enabled` gates Pix supplier transfers for allowlisted pilot partners.
+- Only `boleto de cobrança` is payable. Reject Pix and 48-digit utilities on every path, including individual payments. Execution defaults to off.
+- Keep historical Pix flags, cohorts and fields for read-only analysis and denial tests only. They grant no permission.
 - Money math uses integer centavos (`BRL`). Cut-offs evaluate in `America/Sao_Paulo` against `provider_calendar.csv`. Execution enforces atomic ledgers and idempotency.
 
 ## Goals
@@ -36,7 +36,7 @@
 - Mobile application UI (provisional CSV schema keeps `entry_channel = mobile`).
 - Automated DDA inbox UI and email invoice capture agent (provisional CSV schema keeps `source = dda`).
 - Multi-layer approval workflows with 2 to 5 tiers (MVP UI supports `none` or `one_approver`; historical `two_approvers` stays read-only).
-- Batch Pix CSV uploads (250 rows), TED transfers, Boleto API, supplier directory pages, and 48-digit utility bill execution.
+- Pix payments (individual or batch), TED, Boleto API, supplier directory pages and 48-digit utility bill payments.
 
 ## Requirements
 
@@ -45,7 +45,7 @@
 | Screen | Navigation Path | Key UI Elements |
 | --- | --- | --- |
 | **Login** | `/login` | Company workspace email, password, mock role selector (`operator`, `approver`, `admin`). |
-| **Digital Account Overview** | Sidebar `Digital Account > Overview` | `Available Balance` (mask toggle + exact BRL), `Pay` shortcut, immutable `ledger_entries` debit/reversal table. |
+| **Digital Account Overview** | Sidebar `Digital Account > Overview` | `Available Balance` (mask toggle + exact BRL), `Pay` shortcut, immutable `ledger_entries` debit/reversal table, admin-only Finance reconciliation CSV. |
 | **Payments Dashboard** | Sidebar `Accounts Payable > Payments` | Header `Payments`, gear icon (`Approval Settings`), `+ New Payment`; KPIs (`Balance`, `Sent for Payment`, `Pending Approval`); tabs (`Overview`, `Pending Approval`, `Drafts`); search and filters. |
 | **New Payment Modal** | CTA `+ New Payment` | Left dropzone (`.PDF, .XML, .PNG, .JPG`); Right form (`Payment Method`, `Identifier` + lookup, itemized quote, `Payment Date`: `Pay Now` / `Schedule Date`, `Expense Details`); footer (`Total Requested`, `Save Draft`, `Cancel`, `Review`). |
 | **Weekly Payment Run / Batch Builder** | Sidebar `Accounts Payable > Weekly Payment Run` | Week selector, eligible boletos, exclusions, target payment date, itemized registry quotes, total, `Review`, `Submit Batch`. |
@@ -60,10 +60,10 @@
 | --- | --- | --- |
 | REQ-001 | P0 | Authenticate `operator`, `approver`, and `admin` into one mocked Clara Conta company workspace. Every query and mutation MUST enforce `company_id` isolation. Historical CSV imports grant no workspace access. |
 | REQ-002 | P0 | `Accounts Payable > Payments` MUST render 3 KPIs (`Balance` from ledger, `Sent for Payment` = sum of `PROCESSING` + `SCHEDULED`, `Pending Approval` = sum of `PENDING_APPROVAL`), 3 count-badged tabs (`Overview`, `Pending Approval`, `Drafts`), search (`payee_name`, `payee_document`), and filters (`status`, `rail`, `due_date`). |
-| REQ-003 | P0 | `Digital Account > Overview` MUST show exact `available_balance_centavos` (`posted_balance_centavos - active_holds_centavos`) from `ledger_entries`, a `Pay` shortcut, and an append-only ledger table displaying every `HOLD`, `RELEASE`, `DEBIT`, and `REVERSAL` with `entry_id`, `payment_id`, `amount_centavos`, and `created_at_sp`. |
+| REQ-003 | P0 | `Digital Account > Overview` MUST show exact `available_balance_centavos` (`posted_balance_centavos - active_holds_centavos`) from `ledger_entries`, a `Pay` shortcut, and an append-only ledger table displaying every `HOLD`, `RELEASE`, `DEBIT`, and `REVERSAL` with `entry_id`, `payment_id`, `amount_centavos`, and `created_at_sp`. Only an admin may download the company's reconciliation CSV for Finance. Use integer centavos and `America/Sao_Paulo` timestamps. Exclude raw keys, payment codes and personal data. |
 | REQ-004 | P0 | `+ New Payment` MUST assign a `draft_id`, persist unsent drafts (`DRAFT`), support `Save Draft` and `Cancel` (`CANCELED`), and accept typed input (`source = typed`) or `.PDF/.XML/.PNG/.JPG` uploads <= 10 MB (`source = upload`) with explicit extraction error feedback. |
-| REQ-005 | P0 | Payable ingestion and dispatch MUST normalize digits into `canonical_payment_code`, deduplicate repeated typed/uploaded boletos onto one company-scoped obligation, accept 47-digit `boleto de cobrança`, reject 48-digit utility/convenio codes (`UNSUPPORTED_UTILITY_BILL`) and bad lengths (`INVALID_PAYMENT_CODE`), and permit `pix` only when Feature Flag Store `ap_pix_rail_enabled = true` (`PIX_RAIL_DISABLED`). |
-| REQ-006 | P0 | The outside boleto registry mock MUST quote each boleto for its payment date via `POST /mock-registry/boletos/quote`. Compute `quote_centavos = principal_centavos + fine_centavos + (days_late * daily_interest_centavos)` with `days_late = max(0, calendar_days(settlement_date - due_date))` and zero fine unless overdue. Use `POST /mock-registry/boletos/pay` for payment and `GET /mock-registry/boletos/status/{idempotency_key}` for recovery. Simulate all refusals and failures in Dependencies per boleto. |
+| REQ-005 | P0 | Payable ingestion and dispatch MUST normalize digits into `canonical_payment_code`, deduplicate repeated typed/uploaded boletos onto one company-scoped obligation, accept only 47-digit `boleto de cobrança`, reject 48-digit utility/convenio codes (`UNSUPPORTED_UTILITY_BILL`) and bad lengths (`INVALID_PAYMENT_CODE`), and always reject Pix (`PIX_RAIL_DISABLED`) regardless of `ap_pix_rail_enabled`. |
+| REQ-006 | P0 | The outside boleto registry mock MUST quote each boleto for its effective settlement date via `POST /mock-registry/boletos/quote`. Set `effective_due_date` to the first provider business day on or after the printed due date. Compute `days_late = max(0, calendar_days(settlement_date - effective_due_date))` and `quote_centavos = principal_centavos + fine_centavos + (days_late * daily_interest_centavos)` with zero fine unless overdue. Apply the registry terms in Dependencies. Use `POST /mock-registry/boletos/pay` for payment and `GET /mock-registry/boletos/status/{idempotency_key}` for recovery. Simulate all refusals and failures in Dependencies per boleto. |
 | REQ-007 | P0 | All backend math, quotes, pre-dispatch balance holds, ledger entries, totals, and UI formatters MUST store and compute money in integer centavos (`BRL`) or `Decimal` with zero IEEE-754 float math. |
 | REQ-008 | P0 | The calendar engine MUST evaluate `America/Sao_Paulo` against `provider_calendar` at submission, approval, scheduled run, and retry dispatch: `dispatch_at_sp <= boleto_cutoff_time` on `is_business_day = true` executes same day; `>` or non-business day rolls to next valid business day with re-quote and fresh authorization; missing calendar dates MUST fail closed (`CALENDAR_UNAVAILABLE`). |
 | REQ-009 | P0 | The payment form MUST support `Pay Now` and `Schedule Date` (gated by `ap_scheduled_payments_enabled`), rolling non-business dates to the next valid business day and persisting immutable authorized terms (`bill_id`, `payee_document`, `rail`, `amount_centavos`, `settlement_date`). |
@@ -71,7 +71,7 @@
 | REQ-011 | P0 | Company Admins MUST configure `Approval Flows: Payments` as `none` or `one_approver` (1 unique active company user) with immutable `approval_policy_audit_logs`; imported `two_approvers` companies MUST remain read-only (`UNSUPPORTED_APPROVAL_POLICY`) until Wave 2. |
 | REQ-012 | P0 | Under `one_approver`, submitted payments MUST snapshot `requester_user_id`, `approval_rule_snapshot`, and `designated_approver_id`, stay `PENDING_APPROVAL` until that approver runs `Approve and Pay` (with OTP) or `Reject` (reason required), reject self-approval (`requester_user_id == approved_by_user_id`) with zero overrides, and handle out-of-office only via audited pending reassignment (invalidating OTPs and blocking requester) or cancel-and-resubmit. |
 | REQ-013 | P0 | Bind unique `batch_idempotency_key` and per-boleto `idempotency_key` to canonical payload hashes. Identical replays MUST return stored progress or results; reject changed payloads under existing keys. Enforce active and settled locks on `(company_id, bill_id)` and `(company_id, canonical_payment_code)` across individual and batch paths. Never redispatch unresolved or `PAID` items. |
-| REQ-014 | P0 | Check `ap_payment_execution_enabled` before batch release and every individual, member, or retry dispatch. If false, block new sends with `EXECUTION_PAUSED_BY_FLAG`, pause unsent work without debit, and reconcile in-flight items. Record `pix_entitlement_verified_at_dispatch` for individual Pix. Batches MUST exclude Pix regardless of entitlement. |
+| REQ-014 | P0 | Check `ap_payment_execution_enabled` before batch release and every individual, member, or retry dispatch. If false, block new sends with `EXECUTION_PAUSED_BY_FLAG`, pause unsent work without debit, and reconcile in-flight items. No flag permits Pix or utility bills. Keep `pix_entitlement_verified_at_dispatch` false for boleto dispatches. |
 | REQ-015 | P0 | Enforce item transitions: `DRAFT -> CANCELED/PENDING_APPROVAL/SCHEDULED/PROCESSING`, `PENDING_APPROVAL -> REJECTED/CANCELED/SCHEDULED/PROCESSING`, `SCHEDULED -> CANCELED/PROCESSING`, `PROCESSING -> PAID/RETRY_SCHEDULED/FAILED`, `RETRY_SCHEDULED -> PROCESSING/CANCELED/FAILED`, `PAID -> REVERSED`. Simulate `INSUFFICIENT_BALANCE`, `DAILY_LIMIT_EXCEEDED`, `CALENDAR_UNAVAILABLE`, and registry errors. Keep dispatched batches `PROCESSING` until every item resolves. Derive `SETTLED` for all paid, `PARTIALLY_SETTLED` for mixed outcomes, or `FAILED` for none paid. |
 | REQ-016 | P0 | Before dispatch, one atomic transaction MUST claim all selected obligations, check aggregate available balance and daily limit, and post a durable `HOLD` per payment. Reserve all or none. Retain holds across crashes and unknown outcomes. Convert each confirmed `PAID` hold to one `DEBIT`; post `RELEASE` on definitive non-settlement and one `REVERSAL` on reversal. Append immutable `reconciliation_logs` for every attempt and outcome, including `batch_id` for members. |
 | REQ-017 | P0 | Support read-only historical ingestion for 40 companies from seven future CSVs (`companies`, `invoices`, `installments`, `bills`, `payments`, `provider_calendar`, `requests`). The header adapter MUST preserve composite tenant keys including `(company_id, bill_id)`, quarantine unknown enums, reconcile rows and centavos, and preserve unsupported policies. |
@@ -100,7 +100,8 @@
 ## Edge Cases & Failure Modes
 
 - **48-Digit Utility Bill**: Payable ingestion rejects any 48-digit convenio/utility code with `UNSUPPORTED_UTILITY_BILL`. Historical CSV imports store `utility_bill` read-only with `is_historical_import = true`.
-- **Pix Flag Revoked Mid-Flight**: Feature Flag Store `ap_pix_rail_enabled` is sole Pix authority. Revocation blocks new or scheduled Pix dispatches (`PIX_RAIL_DISABLED`); previously dispatched in-flight settlements reconcile cleanly.
+- **Rail override**: Reject a Pix rail or key even alongside a valid reviewed boleto and with every flag on. Never authorize, reserve or dispatch the substituted payment.
+- **Closed printed due date**: A boleto due on 25 or 26 December 2026 belongs to the week of 21 December. If the next provider business day is 28 December, settlement that day is on time. Settlement on 29 December is one day late.
 - **Pre-Dispatch Cut-Off & Missing Calendar**: Revalidate `dispatch_at_sp <= boleto_cutoff_time` and quote before every new dispatch (including same-day late approvals and 12:00 retries). Past cut-off rolls to next business day and requires fresh approval plus OTP; missing calendar dates fail closed (`CALENDAR_UNAVAILABLE`).
 - **Quote or Term Drift (`AMOUNT_CHANGED`)**: Before dispatch, execution re-fetches quote and verifies `(bill_id, payee_document, rail, amount_centavos, settlement_date)`. Drift closes the stale attempt `FAILED` (`AMOUNT_CHANGED`), releases `HOLD`, and requires a linked newly authorized payment (`supersedes_payment_id`) with fresh approval and OTP.
 - **Duplicate Boleto Across Typed & Upload**: Normalizing `canonical_payment_code` resolves repeated typed or uploaded boletos onto one company bill. Active or settled locks block duplicate submission and dispatch.
@@ -122,20 +123,20 @@ All four stages use one mocked company. Live expansion across the 40-company pil
 | Flag Name | Scope | Default | Precedence & Disabled Behavior |
 | --- | --- | --- | --- |
 | `ap_payment_execution_enabled` | Global + company allowlist | `false` | Master kill-switch overriding rail and schedule flags. Blocks new dispatches (`EXECUTION_PAUSED_BY_FLAG`); in-flight items reconcile to terminal state; `SCHEDULED` and `PENDING_APPROVAL` items pause without debit. |
-| `ap_pix_rail_enabled` | Company allowlist (authoritative) | `false` | Rejects new, pending, and scheduled Pix with `PIX_RAIL_DISABLED` (fail closed if store unavailable). |
+| `ap_pix_rail_enabled` | Historical company field only | `false` | Reject Pix with `PIX_RAIL_DISABLED` whether true, false or missing. |
 | `ap_scheduled_payments_enabled` | Global + company allowlist | `false` | Hides `Schedule Date` for new drafts; existing `SCHEDULED` payments stay paused and require operator reschedule or cancel. |
 
 ### Simulated Canary Stages & Promotion / Rollback Gates
 
 - **Stage 0 — Deny by default**: Verify one workspace, three roles, flags off, and zero dispatches. Test centavos, cutoff, OTP, and tenant isolation.
 - **Stage 1 — Weekly happy path**: Enable mock execution. Complete weekly batches under both policies and verify each debit, total, and result across >= 50 eligible attempts.
-- **Stage 2 — Recovery**: Run scheduled batches, partial failures, lost responses, duplicate clicks, and retry scenarios. Test individual Pix gating separately. Require correct outcomes for every fault fixture and >= 200 eligible standard attempts.
+- **Stage 2 — Recovery**: Run scheduled batches, partial failures, lost responses, duplicate clicks, and retry scenarios. Verify individual and batch Pix denial even with the historical flag on. Require correct outcomes for every fault fixture and >= 200 eligible standard attempts.
 - **Stage 3 — Pilot rehearsal**: Simulate 13 weekly runs over 90 days. Reconcile batch totals, item events, ledger entries, and seven-CSV mapping fixtures without provisioning additional workspaces.
 - Require all guardrails for promotion. Evaluate injected failures separately from standard traffic; never drop actual first attempts from pilot metrics.
 - **Hold / Investigate Band**: Freeze stage promotion whenever any guardrail fails, volume falls below stage minimum, or `90.0% <= first_attempt_settlement_success_rate_pct < 95.0%`.
 - **Automatic Rollback Triggers (Flip `ap_payment_execution_enabled = false` within 5 minutes)**:
   - `duplicate_payout_count >= 1`.
-  - `utility_bill_leakage_count >= 1` or any unauthorized Pix dispatch where `pix_entitlement_verified_at_dispatch = false`.
+  - `utility_bill_leakage_count >= 1` or any Pix acceptance or dispatch, regardless of flag values.
   - `first_attempt_settlement_success_rate_pct < 90.0%` over any 60-minute window with >= 20 eligible attempts.
   - `cutoff_rollover_accuracy_pct < 100%` or `ledger_entries` vs. `reconciliation_logs` delta != 0 centavos.
 - **Re-Enablement Gate**: Reconcile all `PROCESSING` attempts to terminal state and confirm 0 centavos ledger delta. Pass regression tests and obtain Product plus Engineering sign-off.
@@ -163,7 +164,7 @@ Every event carries `event_id` UUID, `occurred_at_sp` ISO-8601 `America/Sao_Paul
 | `ap_dashboard_viewed` | User opens `Accounts Payable > Payments` | `user_role`, `active_tab`, `pending_count` |
 | `ap_payment_draft_started` | User clicks `+ New Payment` | `draft_id`, `entry_channel`, `source` |
 | `ap_bill_uploaded` | Operator uploads PDF/XML/PNG/JPG file | `draft_id`, `cost_event_id`, `file_ext`, `file_size_bytes`, `extraction_status`, `ocr_cogs_centavos` |
-| `ap_bill_validation_rejected` | Ingestion blocks utility bill, disabled Pix, or bad code | `draft_id`, `bill_type`, `rejection_code`, `boundary` |
+| `ap_bill_validation_rejected` | Ingestion blocks utility bill, Pix, or bad code | `draft_id`, `bill_type`, `rejection_code`, `boundary` |
 | `ap_registry_quote_fetched` | Mock registry returns quote and rollover date | `draft_id`, `bill_id`, `cost_event_id`, `principal_centavos`, `fine_centavos`, `interest_centavos`, `requested_date`, `effective_settlement_date`, `cutoff_rolled`, `quote_cogs_centavos` |
 | `ap_payment_submitted` | Operator passes OTP and submits payment | `draft_id`, `payment_id`, `bill_id`, `rail`, `principal_centavos`, `amount_centavos`, `requested_date`, `effective_settlement_date`, `is_scheduled`, `approval_rule` |
 | `ap_approval_policy_updated` | Admin updates policy or reassigns pending approver | `changed_by_user_id`, `old_rule`, `new_rule`, `approver_user_id`, `reassigned_payment_id` |
@@ -189,7 +190,8 @@ The boleto registry is an outside service. For a payment date it returns the upd
 
 - **Deterministic refusals**: Return `ALREADY_PAID_ELSEWHERE`, `EXPIRED_OR_CANCELED_BOLETO`, `INVALID_PAYEE_DATA`, or `AMOUNT_CHANGED` without settlement. Reject a pay request if its authorized amount differs from the current quote.
 - **Failures**: Simulate `REGISTRY_TIMEOUT` through a missing response or return `PROVIDER_INTERNAL_ERROR`. Only explicit definitive non-settlement permits another payment attempt.
-- **Local Mock Pix Adapter**: Deterministic adapter gated exclusively by Feature Flag Store `ap_pix_rail_enabled`.
+- **Registry terms (REQ-006)**: The mock supplies missing charges for typed and uploaded boletos. Use 2% of principal once and 0.033% of principal per day. Round each half up to whole centavos before multiplying daily interest by days late. Save both terms on the bill at first successful review, even if on time. Preserve verified terms, including explicit zeros. Operators never supply rates or charges.
+- **Date basis**: Use only `provider_calendar` in `America/Sao_Paulo` for both date rolls. Cutoff affects settlement, not the due date. Missing dates block settlement (`CALENDAR_UNAVAILABLE`) or calculation of late charges (`DUE_CALENDAR_UNAVAILABLE`). Keep the printed `due_date` for weekly selection and cohort reporting.
 - **`provider_calendar` Store**: Authoritative Brazilian business-day and `boleto_cutoff_time` table in `America/Sao_Paulo` with fail-closed validation.
 - **Feature Flag Store**: Authoritative runtime store evaluating default-deny company allowlists and kill-switch precedence.
 - **Deterministic OTP Service**: Bind 5-digit codes to user, payment or batch, and authorized terms. Enforce 120-second expiry and 3-try lockout.
