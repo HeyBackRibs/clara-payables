@@ -27,7 +27,7 @@ def _identity(row, field):
 
 def _approval_rule(payload):
     rule = payload.get("approval_rule")
-    if rule not in ("one_approver", "none"):
+    if rule not in ("one_approver", "two_approvers", "none"):
         raise ValueError("Invalid approval rule")
     return rule
 
@@ -118,15 +118,17 @@ def _approvals(requests, outcomes, calendar, cancellation_coverage):
 def funnel(companies, events, calendar, sources, start, end, as_of, cancellations):
     starts, uploads, submitted = {}, {}, {}
     seen, payments, requests, outcomes, decisions = {}, {}, {}, {}, {}
+    payment_decisions = []
     missing_start = missing_submission = missing_upload = False
+    missing_approval_submission = False
     for event in events:
         company = _identity(event, "company_id")
         if company not in companies:
             continue
+        _unique(seen, _identity(event, "event_id"), event)
         at = _timestamp(event.get("occurred_at_sp"))
         if at and at > as_of:
             continue
-        _unique(seen, _identity(event, "event_id"), event)
         name, payload = _identity(event, "event_name"), event["payload"]
         if not isinstance(payload, dict):
             raise TypeError("Expected event properties")
@@ -146,7 +148,9 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             if batch != _identity(payload, "batch_id"):
                 raise ValueError("Inconsistent batch identity")
             key = company, "batch", batch
-            _unique(outcomes, key, ("approved", at, _approval_rule(payload)))
+            rule = _approval_rule(payload)
+            approved_at = None if rule == "two_approvers" else at
+            _unique(outcomes, key, ("approved", approved_at, rule))
 
         if name not in (
             "ap_payment_submitted",
@@ -164,22 +168,26 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _unique(requests, key, (at, rule))
             if at is None:
                 missing_submission = True
+                missing_approval_submission |= rule != "two_approvers"
                 continue
             if draft not in submitted or at < submitted[draft][0]:
                 submitted[draft] = at, {bill}
             elif at == submitted[draft][0]:
                 submitted[draft][1].add(bill)
         else:
-            _unique(decisions, payment, (key, name, at))
-            if name == "ap_payment_rejected":
-                _unique(outcomes, key, ("rejected", at, "one_approver"))
-            elif not batch:
-                _unique(outcomes, key, ("approved", at, "one_approver"))
+            payment_decisions.append((payment, key, name, at))
 
-    for payment, (key, name, at) in decisions.items():
+    for payment, key, name, at in payment_decisions:
         if payment not in payments or payments[payment][0] != key:
             raise ValueError("Decision does not match submitted payment")
-        if name == "ap_payment_approved" and outcomes.get(key) != (
+        if requests[key][1] == "two_approvers":
+            continue
+        _unique(decisions, payment, (key, name, at))
+        if name == "ap_payment_rejected":
+            _unique(outcomes, key, ("rejected", at, "one_approver"))
+        elif key[1] == "payment":
+            _unique(outcomes, key, ("approved", at, "one_approver"))
+        elif outcomes.get(key) != (
             "approved",
             at,
             "one_approver",
@@ -206,6 +214,8 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _identity(row, "batch_id"),
         ):
             raise ValueError("Cancellation does not match submitted payment")
+        if requests[key][1] == "two_approvers":
+            continue
         if payment in decisions:
             _, decision, decided = decisions[payment]
             if decision == "ap_payment_rejected":
@@ -251,7 +261,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             conversion = dict.fromkeys(conversion, UNKNOWN)
         elif missing_upload:
             conversion["uploaded"] = conversion["by_source"] = UNKNOWN
-        if missing_submission:
+        if missing_approval_submission:
             approval = dict.fromkeys(approval, UNKNOWN)
         result.append(
             {

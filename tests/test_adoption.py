@@ -125,7 +125,7 @@ def test_historical_entitlement_only_affects_eligible_view(flags, due):
     bills = [_bill("a", 100, type="pix"), _bill("b", 200, payment_code="1" * 44)]
     evidence = [{"company_id": "a", "date": END.isoformat(), "enabled": True}]
     evidence.extend(
-        {"company_id": "a", "date": START.isoformat(), "enabled": v} for v in flags
+        {"company_id": "a", "date": "20260101", "enabled": v} for v in flags
     )
     report = adoption(
         {"a", "b"}, bills, [_paid("a", rail="pix")], START, END, AS_OF, evidence
@@ -133,6 +133,26 @@ def test_historical_entitlement_only_affects_eligible_view(flags, due):
     assert report["observed"]["share_pct"] == "33.33"
     assert report["eligible"]["due_centavos"] == due
     assert report["eligible"]["share_pct"] == ("100.00" if due == 100 else UNKNOWN)
+
+
+@pytest.mark.parametrize("day", ["20260101", "2026-02-30", None, []])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unclear_pix_entitlements_preserve_observed_share(day, reverse):
+    evidence = [
+        {"company_id": "a", "date": START.isoformat(), "enabled": True},
+        {"company_id": "a", "date": day, "enabled": False},
+    ]
+    if reverse:
+        evidence.reverse()
+    bills = [_bill("a", 100, type="pix")]
+    payments = [_paid("a", rail="pix")]
+    report = adoption({"a"}, bills, payments, START, END, AS_OF, evidence)
+    assert report["observed"]["share_pct"] == "100.00"
+    assert report["eligible"] == {
+        "due_centavos": UNKNOWN,
+        "paid_centavos": UNKNOWN,
+        "share_pct": UNKNOWN,
+    }
 
 
 @pytest.mark.parametrize("missing", ["settled_at_sp", "paid_from"])

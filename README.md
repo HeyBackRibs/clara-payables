@@ -463,9 +463,16 @@ centavos and basis points, ISO dates and offset timestamps. Arrays use
 `company_id` on each row:
 
 - `entitlements`: `date` and boolean `enabled` for historical Pix on each due date.
-- `events`: the [event envelope and properties](artifacts/current-mvp/instrumentation-spec.md#event-taxonomy)
-  under `payload`; `cancellations`: `payment_id`, `canceled_at_sp` before approval.
+- `events`: supply `event_id`, `company_id`, `occurred_at_sp`, `event_name`,
+  `batch_id` for members, and [event properties](artifacts/current-mvp/instrumentation-spec.md#event-taxonomy)
+  in `payload`. Supply complete histories, including starts before the window.
+  `cancellations` records `payment_id` and `canceled_at_sp` before approval.
+  Use verified records only: duplicate IDs must agree, even outside the period.
   Missing provider hours block turnaround, never replaced by the boleto cutoff.
+  Only `one_approver` requests measure turnaround. A historical `two_approvers`
+  submission can count towards conversion without authorizing that policy here.
+  A submitted draft uses its bill source. Until submission the breakdown uses
+  `upload` if a file was uploaded, otherwise `unselected`, even after a quote.
 - `ledger`: `entry_id`, `payment_id` (null for funding), `entry_type`,
   `created_at_sp`, `amount_centavos`, including opening funding. `snapshots`:
   daily 23:59 `at_sp`, `posted_centavos`, `active_holds_centavos`,

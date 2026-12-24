@@ -87,6 +87,56 @@ def test_two_starts_abandoned_and_typed_switched_to_upload():
     assert missing["conversion_pct"] == "50.00"
 
 
+def test_future_events_are_excluded_but_cannot_reuse_an_event_id():
+    submission = submit("a")
+    future = event("payment_approved", "2026-04-04T15:00-03:00", payment_id="a")
+    assert report([submission, future])[0]["pending"] == 1
+    future["event_id"] = submission["event_id"]
+    for events in ([submission, future], [future, submission]):
+        with pytest.raises(ValueError, match="Conflicting workflow evidence"):
+            report(events)
+
+
+def test_two_approvers_convert_without_affecting_one_approver_metrics():
+    at = "2026-01-09T16:00-03:00"
+    later = "2026-01-09T17:00-03:00"
+    events = [
+        submit("measured"),
+        event("payment_approved", at, payment_id="measured"),
+        submit("pending"),
+        event("payment_draft_started", "2026-01-09T14:00-03:00", draft_id="d-a"),
+        submit("a", rule="two_approvers"),
+        event("payment_approved", at, payment_id="a"),
+        event("payment_approved", later, payment_id="a"),
+        submit("b", rule="two_approvers"),
+        event("payment_rejected", at, payment_id="b"),
+        submit("c", "run", rule="two_approvers"),
+        event("payment_approved", later, "run", payment_id="c"),
+        event(
+            "batch_approved",
+            later,
+            "run",
+            batch_id="run",
+            approval_rule="two_approvers",
+        ),
+        submit("d", rule="two_approvers"),
+    ]
+    for ordered in (events, events[::-1]):
+        first = report(ordered, sources={("co", "b-a"): "typed"})[0]
+        assert first["conversion_pct"] == "100.00"
+        assert first["by_source"]["typed"] == {"starts": 1, "submitted": 1}
+        assert first["median_hours"] == "1.00"
+        assert (first["pending"], first["rejected"], first["canceled"]) == (1, 0, 0)
+
+
+def test_missing_historical_times_do_not_hide_measured_pending_requests():
+    events = [submit("pending"), submit("a", rule="two_approvers", at=None)]
+    canceled = {"company_id": "co", "payment_id": "a", "canceled_at_sp": None}
+    first = report(events, cancellations=[canceled])[0]
+    assert first["conversion_pct"] == UNKNOWN
+    assert (first["pending"], first["canceled"]) == (1, 0)
+
+
 def test_earliest_upload_must_not_precede_start_in_any_event_order():
     at = "2026-01-09T15:00-03:00"
     start = event("payment_draft_started", at, draft_id="a")

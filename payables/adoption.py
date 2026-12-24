@@ -25,7 +25,8 @@ def _unique(companies: set[str], rows: list[dict], field: str) -> dict:
 
 def _eligible(bill: dict, flags: dict) -> bool | None:
     if bill["type"] == "pix":
-        return flags.get((bill["company_id"], bill["due_date"].isoformat()))
+        days = flags.get(bill["company_id"])
+        return days.get(bill["due_date"]) if days is not None else None
     try:
         canonical(bill["payment_code"], bill["type"])
     except ValueError:
@@ -52,15 +53,24 @@ def adoption(
 ) -> dict:
     flags = {}
     for entry in entitlements or ():
-        if entry["company_id"] not in companies:
+        company = entry["company_id"]
+        if company not in companies:
             continue
-        key = entry["company_id"], entry["date"]
+        days = flags.setdefault(company, {})
+        if days is None:
+            continue
+        try:
+            day = date.fromisoformat(entry.get("date"))
+        except (TypeError, ValueError):
+            # An undated flag could conflict with any Pix due day for this company.
+            flags[company] = None
+            continue
         enabled = entry.get("enabled")
         if (
             not isinstance(enabled, bool)
-            or flags.setdefault(key, enabled) is not enabled
+            or days.setdefault(day, enabled) is not enabled
         ):
-            flags[key] = None
+            days[day] = None
 
     principal = _unique(companies, bills, "bill_id")
     active = [set() for _ in range(0, (end - start).days + 1, 7)]
