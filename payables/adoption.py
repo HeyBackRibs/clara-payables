@@ -87,7 +87,9 @@ def adoption(
         day = stamp.astimezone(SP).date()
         index = (day - start).days // 7 if start <= day <= end else None
         if payment["paid_from"] == "clara_conta":
-            paid.setdefault(key, []).append((index, payment["rail"]))
+            paid.setdefault(key, []).append(
+                (index, payment["rail"], payment["amount_centavos"])
+            )
         else:
             unconfirmed.add(key)
             if index is not None:
@@ -96,9 +98,9 @@ def adoption(
 
     for key, confirmations in paid.items():
         company, _ = key
-        index, rail = confirmations[0]
+        index, rail, amount = confirmations[0]
         if len(confirmations) > 1:
-            weeks = {week for week, _ in confirmations}
+            weeks = {week for week, _, _ in confirmations}
             if weeks == {None}:
                 continue
             complete = False
@@ -109,7 +111,7 @@ def adoption(
                 continue
         if index is not None:
             active[index].add(company)
-            settled.append((rail, principal[key]["amount_centavos"]))
+            settled.append((rail, principal[key]["amount_centavos"], amount))
 
     due = collected = eligible_due = eligible_paid = 0
     observed_known = eligible_known = entitlement_known = True

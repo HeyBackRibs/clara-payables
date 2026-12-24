@@ -8,7 +8,11 @@ _START = date(2026, 1, 1)
 _END = date(2026, 3, 31)
 _UNKNOWN = "INSUFFICIENT_DATA"
 _COGS = "variable_rail_and_registry_cogs_brl"
-_SETTLED = [("boleto", 100_000), ("pix", 200_000), ("boleto", 300_000)]
+_SETTLED = [
+    ("boleto", 100_000, 100_500),
+    ("pix", 200_000, 200_000),
+    ("boleto", 300_000, 300_000),
+]
 
 
 def _report(evidence, settled=_SETTLED):
@@ -84,6 +88,7 @@ def evidence():
 def test_reconcile_all_daily_closes_and_count_incurred_charges_once(evidence):
     result = _report(evidence)
     assert result["settled_tpv_brl"] == "6000.00"
+    assert result["gross_settled_volume_brl"] == "6005.00"
     assert result["average_ticket_brl"] == "2000.00"
     assert result["rail_mix"] == {
         "boleto": {"count": 2, "pct": "66.67"},
@@ -209,7 +214,7 @@ def test_missing_or_invalid_inputs_are_not_zero(evidence):
     result = _report(evidence, [])
     assert result["unit_cogs_brl"] == result["implied_float_days"] == _UNKNOWN
     assert result[_COGS] == "3.00"
-    result = _report(dict(evidence, build_centavos=True), [("boleto", -1)])
+    result = _report(dict(evidence, build_centavos=True), [("boleto", -1, -1)])
     assert result["settled_tpv_brl"] == result["net_contribution_brl"] == _UNKNOWN
     assert result["operating_contribution_brl"] == "10.50"
     for key, value in (("attribution_bps", 10_001), ("annual_spread_bps", None)):

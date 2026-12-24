@@ -31,6 +31,7 @@ def _paid(company, day=START, **changes):
         "bill_id": "b",
         "payment_id": "p",
         "rail": "boleto",
+        "amount_centavos": 6000,
         "paid_from": "clara_conta",
         "status": "PAID",
         "settled_at_sp": datetime.combine(day, datetime.min.time(), SP),
@@ -59,7 +60,7 @@ def test_company_scoped_principal_external_bank_and_reversal():
         "due_centavos": 8000,
         "share_pct": "75.00",
     }
-    assert report["settled"] == [("boleto", 6000)]
+    assert report["settled"] == [("boleto", 6000, 6000)]
     assert report["weekly"][0]["active_pct"] == "33.33"
     assert report["weekly"][0]["target_met"] == UNKNOWN
 
@@ -85,7 +86,7 @@ def test_due_as_of_and_settlement_windows_are_independent():
     payments = [
         _paid("a", settled_at_sp=AS_OF),
         _paid("b", settled_at_sp=AS_OF + timedelta(seconds=1)),
-        _paid("c", END),
+        _paid("c", END, amount_centavos=305),
         _paid("d", START - timedelta(days=1)),
     ]
     report = adoption(set("abcd"), bills, payments, START, END, AS_OF, [])
@@ -94,7 +95,7 @@ def test_due_as_of_and_settlement_windows_are_independent():
         "due_centavos": 300,
         "share_pct": "33.33",
     }
-    assert report["settled"] == [("boleto", 300)]
+    assert report["settled"] == [("boleto", 300, 305)]
     assert [week["active"] for week in report["weekly"]] == [0] * 12 + [1]
     assert report["weekly"][-1]["start"] == (END - timedelta(days=5)).isoformat()
 
@@ -150,7 +151,7 @@ def test_missing_confirmation_is_not_zero(missing):
     )
 
 
-def test_replayed_payment_with_late_charges_counts_only_original_principal():
+def test_replayed_payment_separates_principal_from_settled_charges():
     payment = _paid("a", START + timedelta(days=1), amount_centavos=10500)
     report = adoption(
         {"a"}, [_bill("a", 10000)], [payment, payment.copy()], START, END, AS_OF, []
@@ -158,7 +159,7 @@ def test_replayed_payment_with_late_charges_counts_only_original_principal():
     for view in ("observed", "eligible"):
         assert report[view]["paid_centavos"] == 10000
         assert report[view]["share_pct"] == "100.00"
-    assert report["settled"] == [("boleto", 10000)]
+    assert report["settled"] == [("boleto", 10000, 10500)]
 
 
 @pytest.mark.parametrize(

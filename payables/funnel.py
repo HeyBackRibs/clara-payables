@@ -162,13 +162,13 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             elif at == submitted[draft][0]:
                 submitted[draft][1].add(bill)
         else:
-            _unique(decisions, payment, key)
+            _unique(decisions, payment, (key, name))
             if name == "ap_payment_rejected":
                 _unique(outcomes, key, ("rejected", at, "one_approver"))
             elif not batch:
                 _unique(outcomes, key, ("approved", at, "one_approver"))
 
-    for payment, key in decisions.items():
+    for payment, (key, _) in decisions.items():
         if payment not in payments or payments[payment][0] != key:
             raise ValueError("Decision does not match submitted payment")
     if not outcomes.keys() <= requests.keys():
@@ -192,6 +192,8 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _identity(row, "batch_id"),
         ):
             raise ValueError("Cancellation does not match submitted payment")
+        if decisions.get(payment) == (key, "ap_payment_rejected"):
+            raise ValueError("Rejected payment cannot be canceled")
         if at is None:
             cancellations = None
         elif requests[key][0] and at < requests[key][0]:

@@ -90,7 +90,8 @@ def _workflow(conn):
             FROM public.payments p JOIN public.boundary_audit_logs a ON p.company_id=a.company_id AND a.accepted AND
                 ((a.action='batch_cancel' AND a.batch_id=p.batch_id) OR
                  (a.action='payment_cancel' AND p.batch_id IS NULL AND a.payment_id=p.payment_id))
-            WHERE p.company_id='clara-demo' AND p.status='CANCELED' AND p.approved_at_sp IS NULL""").fetchall()
+            WHERE p.company_id='clara-demo' AND p.status='CANCELED' AND p.approved_at_sp IS NULL
+              AND p.submitted_at_sp IS NOT NULL AND p.approval_rule_snapshot='one_approver'""").fetchall()
     for row in events:
         row["occurred_at_sp"] = row["occurred_at_sp"].isoformat()
     for row in canceled:
@@ -173,7 +174,7 @@ def report(conn, through: date, *, workspace=False, evidence=None):
             "SELECT company_id,bill_id,type,source,payment_code,due_date,amount_centavos FROM history.bills"
         ).fetchall()
         payments = cur.execute(
-            "SELECT company_id,bill_id,payment_id,rail,status,paid_from,settled_at_sp FROM history.payments"
+            "SELECT company_id,bill_id,payment_id,rail,status,paid_from,settled_at_sp,amount_centavos FROM history.payments"
         ).fetchall()
     result.update(
         bills=len(bills), attempts=len(payments), themes=_themes(conn, start, through)

@@ -151,13 +151,16 @@ def economics(
     companies: set[str], settled, start: date, end: date, evidence: dict
 ) -> dict:
     count = len(settled) if settled is not None else None
-    tpv = mix = None
+    tpv = gross_volume = mix = None
     if settled is not None:
-        if all(_amount(amount) for _, amount in settled):
-            tpv = sum(amount for _, amount in settled)
+        # Instrumentation spec: TPV and implied float days use original principal.
+        if all(_amount(principal) for _, principal, _ in settled):
+            tpv = sum(principal for _, principal, _ in settled)
+        if all(_amount(amount) for _, _, amount in settled):
+            gross_volume = sum(amount for _, _, amount in settled)
         rails = ("boleto", "pix")
-        if all(rail in rails for rail, _ in settled):
-            counts = Counter(rail for rail, _ in settled)
+        if all(rail in rails for rail, _, _ in settled):
+            counts = Counter(rail for rail, _, _ in settled)
             mix = {
                 rail: {"count": counts[rail], "pct": _ratio(100 * counts[rail], count)}
                 for rail in rails
@@ -198,6 +201,7 @@ def economics(
     return {
         "settled_count": count if count is not None else _UNKNOWN,
         "settled_tpv_brl": _ratio(tpv, 100),
+        "gross_settled_volume_brl": _ratio(gross_volume, 100),
         "average_ticket_brl": _ratio(tpv, 100 * count if count else None),
         "rail_mix": mix or _UNKNOWN,
         "reconciled_company_days": coverage,

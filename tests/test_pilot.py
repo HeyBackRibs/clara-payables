@@ -37,7 +37,8 @@ def test_offline_cohort_excludes_workspace_and_preserves_gaps(db, pilot_export, 
     payments = pilot / "payments.csv"
     payments.write_text(
         payments.read_text().replace(
-            "unknown,,mobile,yes,", "paid,,mobile,yes,2026-03-10T11:10:00"
+            "0.29,pix,clara,unknown,,mobile,yes,",
+            "0.30,pix,clara,paid,,mobile,yes,2026-03-10T11:10:00",
         )
     )
     requests = pilot / "requests.csv"
@@ -55,6 +56,7 @@ def test_offline_cohort_excludes_workspace_and_preserves_gaps(db, pilot_export, 
     assert result["adoption"]["eligible"]["share_pct"] == "INSUFFICIENT_DATA"
     assert result["groups"]["Pays by file elsewhere"]["observed"]["paid_centavos"] == 0
     assert result["economics"]["settled_tpv_brl"] == "0.29"
+    assert result["economics"]["gross_settled_volume_brl"] == "0.30"
     assert result["economics"]["net_contribution_brl"] == "INSUFFICIENT_DATA"
     assert result["workflow"] == "INSUFFICIENT_DATA"
     assert result["themes"]["Approval"] == result["themes"]["Batch & file"] == 1

@@ -441,7 +441,10 @@ uv run python -m payables pilot-report --through 2026-10-31 --html > /tmp/clara-
 Open the offline HTML locally or omit `--html` for JSON. Use the final
 completed São Paulo day of a complete 90-day export. Share follows bills due in that
 window, with external settlements only in the denominator. Activity and
-principal TPV follow settlement dates, excluding fines and interest. Current outcomes reflect the loaded snapshot,
+principal TPV follow settlement dates. `settled_tpv_brl` uses original principal
+as defined by the [measurement contract](artifacts/current-mvp/instrumentation-spec.md#pilot-economics);
+`gross_settled_volume_brl` uses the actual amount paid including charges.
+Current outcomes reflect the loaded snapshot,
 not a reconstruction of an earlier export. No raw requests or identifiers
 belong in a report. Never commit pilot files, reports or supplemental inputs.
 

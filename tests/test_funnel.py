@@ -229,9 +229,11 @@ def test_only_the_last_member_cancellation_closes_the_request():
     approval = event(
         "batch_approved", later, "run", batch_id="run", approval_rule="one_approver"
     )
-    approved = report([*events, approval], cancellations=[first])[0]
-    assert (approved["pending"], approved["canceled"]) == (0, 0)
-    assert approved["median_hours"] == "1.50"
+    member = event("payment_approved", later, "run", payment_id="b")
+    for approvals in ([approval], [member, approval]):
+        approved = report([*events, *approvals], cancellations=[first])[0]
+        assert (approved["pending"], approved["canceled"]) == (0, 0)
+        assert approved["median_hours"] == "1.50"
 
     rejection = event("payment_rejected", later, "run", payment_id="b")
     rejected = report([*events, rejection], cancellations=[first])[0]
@@ -242,5 +244,7 @@ def test_only_the_last_member_cancellation_closes_the_request():
     )
 
     last = {"company_id": "co", "payment_id": "b", "canceled_at_sp": later}
+    with pytest.raises(ValueError, match="Rejected payment"):
+        report([*events, rejection], cancellations=[last])
     canceled = report(events, cancellations=[last, first])[0]
     assert (canceled["pending"], canceled["canceled"]) == (0, 1)
