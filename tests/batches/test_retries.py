@@ -275,6 +275,10 @@ def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
     assert not db.execute(
         "SELECT FROM payments WHERE batch_id=%s", (narrowed,)
     ).fetchall()
+    submit = run.code(reselected)
+    assert run.post(path).json["batch_id"] == reselected
+    assert run.confirm(reselected, submit).json["status"] == "FAILED"
+    assert sends == [10210, 9790, 9790, 10210]
 
 
 def test_failed_quote_keeps_evidence_and_an_unrelated_bill_needs_an_explicit_new_run(

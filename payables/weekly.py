@@ -377,13 +377,11 @@ def retry(conn, batch, audit):
         saved = _saved(conn, company, user, start, now, choices)
         # Preserve explicit removals; only newly eligible failures join the selection.
         selected = set(saved["quotes"])
-        ids = sorted(
-            (selected & choices.keys()) | (choices.keys() - set(offered or ()))
-        )
-        if not ids:
+        refreshed = (selected & choices.keys()) | (choices.keys() - set(offered or ()))
+        if not refreshed:
             raise DecisionError("RETRY_SELECTION_CHANGED")
         if (
-            offered == scope
+            refreshed == selected
             and not saved["stale"]
             and saved["requested_date"] == now.date()
             and saved["total_centavos"] is not None
@@ -394,6 +392,7 @@ def retry(conn, batch, audit):
                 version=saved["version"],
             )
             return {**result, "batch_id": bid}
+        ids = sorted(refreshed)
     payload = _digest([company, user, source, now.date().isoformat(), ids])
     _create(
         conn,
