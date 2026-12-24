@@ -3,7 +3,7 @@
 ## Executive Summary & Financial Verdict
 
 - **Recommendation**: Seek approval for the reversible Phase A local mock. Hold live funds until Finance, Treasury, Legal, Risk, and Accounting approve the `ONE-WAY DOOR` decision.
-- ASSUMPTION: Phase A costs R$ 40,000 and generates R$ 0 direct revenue. One Clara Conta workspace simulates weekly boleto batches and individual payments.
+- ASSUMPTION: Phase A costs R$ 40,000 and generates R$ 0 direct revenue. One Clara Conta workspace simulates weekly boleto batches and individual boleto payments.
 - The conditional live pilot covers 40 companies over 90 days, including 13 weekly boleto batch cycles.
 - ESTIMATE: Base generates +R$ 85,000 after recurring costs but leaves R$ 15,000 unrecovered at day 90.
 - ESTIMATE: Only Upside recovers the entire build within 90 days. Combined adverse stress loses R$ 14,500 before build costs.
@@ -21,7 +21,7 @@
 | `settled_tpv_brl` (principal) | Unknown | R$ 18,000,000 | R$ 45,000,000 | R$ 60,000,000 | Illustrative bands pending CSVs |
 | Average settled ticket | Unknown | R$ 3,000 | R$ 3,000 | R$ 3,000 | Illustrative ticket |
 | Settled payments | Unknown | 6,000 | 15,000 | 20,000 | Settled principal / average ticket |
-| Boleto / individual partner Pix | Unknown | 100% / 0% | 75% / 25% | 50% / 50% | `ap_pix_rail_enabled` gates individual Pix only |
+| Boleto / individual partner Pix | Unknown | 100% / 0% | 75% / 25% | 50% / 50% | Conditional live cost scenarios only; no Pix execution or rollout in the mock |
 | Incremental AP float attribution | Unknown | 100% | 100% | 100% | Treasury counterfactual pending |
 | Float holding period | Unknown | 15 days | 15 days | 15 days | Treasury balance history pending |
 | `avg_float_balance_brl` | Unknown | R$ 3,000,000 | R$ 7,500,000 | R$ 10,000,000 | Settled principal × 15 / 90 |
