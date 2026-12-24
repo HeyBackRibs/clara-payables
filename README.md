@@ -43,8 +43,10 @@ Download reconciliation CSV**. The download includes each observation of
 each attempt, not just its final status. Match by payment, batch, bill and
 attempt IDs or the same SHA-256 key fingerprint used in reporting. Amounts
 are integer centavos and timestamps carry the São Paulo offset. Empty
-fields mean not recorded, not zero. The file contains no raw payment
-instructions, idempotency keys or payee documents. Downloading it never
+fields mean not recorded, not zero. `OTHER` marks an unrecognized status,
+outcome or rejection; `ref:` identifies a fingerprint of a nonstandard
+legacy ID. The file excludes raw payment instructions, idempotency keys
+and payee documents. Downloading it never
 queries the registry, changes a payment or creates another log entry.
 
 ## Review a weekly payment run

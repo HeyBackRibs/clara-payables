@@ -111,8 +111,47 @@ _VALIDATION = {
     "pix": "PIX_RAIL_DISABLED",
     "utility_bill": "UNSUPPORTED_UTILITY_BILL",
 }
+RECONCILIATION_STATUSES = (
+    "CLAIM_ACQUIRED",
+    "DISPATCH_STARTED",
+    "UNKNOWN_TIMEOUT",
+    "CONFIRMED_PAID",
+    "DEFINITIVE_FAILED",
+    "REVERSED",
+)
+REJECTION_CODES = (
+    "EXPIRED_OR_CANCELED_BOLETO",
+    "INVALID_PAYEE_DATA",
+    "AMOUNT_CHANGED",
+    "ALREADY_PAID_ELSEWHERE",
+    "PROVIDER_INTERNAL_ERROR",
+    # A local refusal also emits a failure after fencing the reservation.
+    "DISPATCH_FENCED_UNSENT",
+    "EXECUTION_PAUSED_BY_FLAG",
+    "SCHEDULING_DISABLED",
+    "BILL_RECONCILIATION_REQUIRED",
+    "BILL_UNAVAILABLE",
+    "CALENDAR_UNAVAILABLE",
+    "DAILY_LIMIT_EXCEEDED",
+    "INSUFFICIENT_BALANCE",
+    "INVALID_APPROVER",
+    "REQUESTER_INACTIVE",
+    "SELF_APPROVAL",
+    "DUE_CALENDAR_UNAVAILABLE",
+    "LATE_TERMS_UNKNOWN",  # Pre-migration receipts can still await publication.
+    "QUOTE_OUT_OF_RANGE",
+    "REGISTRY_TIMEOUT",
+    *_VALIDATION.values(),
+)
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _REFERENCE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def valid_reference(value):
+    return bool(
+        _UUID.fullmatch(value)
+        or (_REFERENCE.fullmatch(value) and not re.search(r"[0-9]{6}", value))
+    )
 
 
 def _field(key, value, payload):
@@ -157,10 +196,7 @@ def _field(key, value, payload):
     if not isinstance(value, str):
         return False
     if key.endswith("_user_id") or key in ("bill_id", "company_id"):
-        return bool(
-            _UUID.fullmatch(value)
-            or (_REFERENCE.fullmatch(value) and not re.search(r"[0-9]{6}", value))
-        )
+        return valid_reference(value)
     if key.endswith("_id"):
         return bool(_UUID.fullmatch(value))
     if key.endswith(("_key", "_hash")):
@@ -168,43 +204,13 @@ def _field(key, value, payload):
     if key == "status":
         if "batch_id" in payload:
             return value in ("SETTLED", "PARTIALLY_SETTLED", "FAILED")
-        return value in (
-            "CLAIM_ACQUIRED",
-            "DISPATCH_STARTED",
-            "UNKNOWN_TIMEOUT",
-            "CONFIRMED_PAID",
-            "DEFINITIVE_FAILED",
-            "REVERSED",
-        )
+        return value in RECONCILIATION_STATUSES
     if key == "bill_type":
         return value in _VALIDATION
     if key == "rejection_code":
         if "bill_type" in payload:
             return value == _VALIDATION.get(str(payload["bill_type"]))
-        return value in (
-            "EXPIRED_OR_CANCELED_BOLETO",
-            "INVALID_PAYEE_DATA",
-            "AMOUNT_CHANGED",
-            "ALREADY_PAID_ELSEWHERE",
-            "PROVIDER_INTERNAL_ERROR",
-            # A local refusal also emits a failure after fencing the reservation.
-            "DISPATCH_FENCED_UNSENT",
-            "EXECUTION_PAUSED_BY_FLAG",
-            "SCHEDULING_DISABLED",
-            "BILL_RECONCILIATION_REQUIRED",
-            "BILL_UNAVAILABLE",
-            "CALENDAR_UNAVAILABLE",
-            "DAILY_LIMIT_EXCEEDED",
-            "INSUFFICIENT_BALANCE",
-            "INVALID_APPROVER",
-            "REQUESTER_INACTIVE",
-            "SELF_APPROVAL",
-            "DUE_CALENDAR_UNAVAILABLE",
-            "LATE_TERMS_UNKNOWN",  # Pre-migration receipts can still await publication.
-            "QUOTE_OUT_OF_RANGE",
-            "REGISTRY_TIMEOUT",
-            *_VALIDATION.values(),
-        )
+        return value in REJECTION_CODES
     try:
         if key == "settled_at_sp":
             stamp = datetime.fromisoformat(value)

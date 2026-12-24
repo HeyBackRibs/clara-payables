@@ -6,6 +6,7 @@ import pytest
 
 from payables.app import create_app
 from payables.seed import DEMO_USERS, seed
+from tests import test_execution as execution
 
 URL = "/account/reconciliation.csv"
 
@@ -87,6 +88,42 @@ def test_header_only_when_all_observations_belong_to_another_company(client, db)
     assert "log_id" in header and "status" in header
 
 
+@pytest.mark.parametrize(
+    "failure,status,outcome",
+    [
+        (None, "CONFIRMED_PAID", "PAID"),
+        ("INVALID_PAYEE_DATA", "DEFINITIVE_FAILED", "FAILED"),
+    ],
+)
+def test_export_payment_history(client, db, failure, status, outcome):
+    db.execute("""
+        UPDATE global_flags SET ap_payment_execution_enabled=true;
+        UPDATE companies SET ap_payment_execution_enabled=true,
+            approval_rule='none', approver_user_id=NULL;
+    """)
+    db.commit()
+    if failure:
+        execution._outcome(db, failure)
+    client.application.config["QUOTE_CLOCK"] = lambda: execution.NOW
+    execution._sign_in(client, "operator")
+    review = execution._review(client)
+    pid = review["payment_id"]
+    execution._post(
+        client, f"/payments/{pid}/confirm", **execution._challenge(client, review)
+    )
+
+    _login(client)
+    rows = list(csv.DictReader(StringIO(client.get(URL).text)))
+    assert {row["payment_id"] for row in rows} == {pid}
+    assert [
+        (row["status"], row["provider_outcome"], row["rejection_code"]) for row in rows
+    ] == [
+        ("CLAIM_ACQUIRED", "", ""),
+        ("DISPATCH_STARTED", "", ""),
+        (status, outcome, failure or ""),
+    ]
+
+
 def test_export_preserves_each_observation_and_protects_text(client, db):
     db.execute("""
         INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key, payload_hash,
@@ -115,7 +152,16 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
             idempotency_key, attempt_number, principal_centavos, fine_centavos, interest_centavos,
             status, rejection_code, created_at_sp, clearing_cogs_centavos)
         VALUES ('=1+1', 'clara-demo', 'bill-2', '+2', '-1', 'second-key', 1, 9790, 0, 0,
-            'DEFINITIVE_FAILED', '  @São,"x"', '2026-12-24 15:01+00', 9007199254740993);
+            'DEFINITIVE_FAILED', '00000000000002', '2026-12-24 15:01+00', 9007199254740993);
+        INSERT INTO reconciliation_logs (log_id, company_id, bill_id, payment_id, attempt_id,
+            idempotency_key, attempt_number, principal_centavos, fine_centavos, interest_centavos,
+            status, rejection_code, provider_outcome, created_at_sp)
+        SELECT id, 'clara-demo', 'bill-2', '+2', '-1', 'second-key', 1, 9790, 0, 0,
+            'private status', '00090000010000000000000000000018616670000010001',
+            '  @São,"x"', '2026-12-24 15:00:30+00'
+        FROM (VALUES ('admin@clara.test'), ('00.000.000/0000-02'),
+                     ('00090000010000000000000000000018616670000010001'),
+                     ('+55 (11) 99999-9999')) AS restricted(id);
     """)
     db.commit()
     _login(client)
@@ -123,15 +169,17 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
     assert response.status_code == 200
     assert client.get(URL).data == response.data
     rows = list(csv.DictReader(StringIO(response.text, newline="")))
-    assert [
-        (row["log_id"], row["status"], row["provider_outcome"]) for row in rows
-    ] == [
-        ("y", "UNKNOWN_TIMEOUT", "PROCESSING"),
-        ("z", "UNKNOWN_TIMEOUT", "REGISTRY_TIMEOUT"),
-        ("b", "CONFIRMED_PAID", "PAID"),
-        ("a", "REVERSED", "REVERSED"),
-        ("'=1+1", "DEFINITIVE_FAILED", ""),
+    assert [(r["status"], r["provider_outcome"]) for r in rows] == [
+        ("UNKNOWN_TIMEOUT", "PROCESSING"),
+        ("UNKNOWN_TIMEOUT", "REGISTRY_TIMEOUT"),
+        ("CONFIRMED_PAID", "PAID"),
+        ("REVERSED", "REVERSED"),
+        *([("OTHER", "OTHER")] * 4),
+        ("DEFINITIVE_FAILED", ""),
     ]
+    assert [r["log_id"] for r in rows[:4]] == ["y", "z", "b", "a"]
+    assert len({r["log_id"] for r in rows[4:]}) == 5
+    assert all(r["log_id"].startswith("ref:") for r in rows[4:])
     assert rows[2] == {
         "log_id": "b",
         "batch_id": "batch",
@@ -155,12 +203,17 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
     failed = rows[-1]
     assert failed["batch_id"] == failed["registry_quote_centavos"] == ""
     assert failed["clearing_cogs_centavos"] == "9007199254740993"
-    assert failed["payment_id"] == "'+2" and failed["attempt_id"] == "'-1"
-    assert failed["rejection_code"] == "'" + '  @São,"x"'
+    assert {r["payment_id"] for r in rows[4:]} == {"ref:" + sha256(b"+2").hexdigest()}
+    assert failed["attempt_id"] == "ref:" + sha256(b"-1").hexdigest()
+    assert all(row["rejection_code"] == "OTHER" for row in rows[4:])
     for private in (
         "private-key",
         "second-key",
         "private-batch-key",
+        "private status",
+        "São",
+        "00.000.000/0000-02",
+        "99999-9999",
         "@clara.test",
         "demo-001",
         "00000000000002",

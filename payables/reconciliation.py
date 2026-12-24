@@ -1,21 +1,39 @@
 import csv
 from datetime import datetime
+from hashlib import sha256
 from io import StringIO
 
 from flask import Response
 from psycopg import Connection
 
 from .calendar import SP
+from .publisher import RECONCILIATION_STATUSES, REJECTION_CODES, valid_reference
+
+_CODES = {
+    "status": RECONCILIATION_STATUSES,
+    "rejection_code": REJECTION_CODES,
+    "provider_outcome": (
+        "REGISTRY_TIMEOUT",
+        "PROCESSING",
+        "PROVIDER_INTERNAL_ERROR",
+        "FENCED_UNSENT",
+        "PAID",
+        "FAILED",
+        "REVERSED",
+    ),
+}
 
 
-def _cell(value):
+def _cell(column, value):
     if isinstance(value, datetime):
         return value.astimezone(SP).isoformat()
-    if isinstance(value, str) and (
-        value.startswith(("\t", "\r", "\n"))
-        or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
-    ):
-        return "'" + value
+    if not isinstance(value, str):
+        return value
+    if column in _CODES:
+        return value if value in _CODES[column] else "OTHER"
+    if column.endswith("_id") and not valid_reference(value):
+        # Preserve joins without exporting legacy free text or spreadsheet formulas.
+        return "ref:" + sha256(value.encode()).hexdigest()
     return value
 
 
@@ -35,9 +53,10 @@ def download(conn: Connection, company: str) -> Response:
     )
     output = StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(column.name for column in rows.description)
+    columns = [column.name for column in rows.description]
+    writer.writerow(columns)
     for row in rows:
-        writer.writerow(_cell(value) for value in row)
+        writer.writerow(_cell(column, value) for column, value in zip(columns, row))
     return Response(
         output.getvalue(),
         mimetype="text/csv",
