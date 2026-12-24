@@ -15,7 +15,7 @@ from .db import connect, lock_flags
 from .decisions import EXECUTION_PATHS, PAUSED, DecisionError
 from .recovery import sweep
 from .safety_checks import checks
-from .safety_rate import rates
+from .safety_rate import rates, sample_gate
 
 COMPANY = "clara-demo"
 DEADLINE = timedelta(seconds=300)
@@ -139,9 +139,15 @@ def dashboard(conn, now, *, sla_seconds=None):
         verified = None
     evidence = set()
     facts = _facts(conn, now, sla_seconds, evidence=evidence)
+    facts["incident"] = incident
+    facts["rate_incident_recorded"] = conn.execute(
+        """SELECT EXISTS (SELECT FROM safety_actions WHERE action IN ('automatic','manual','restart')
+                          AND 'rate'=ANY(reasons))"""
+    ).fetchone()[0]
     return {
         **facts,
-        "incident": incident,
+        "sample_50": sample_gate(facts, 50),
+        "sample_200": sample_gate(facts, 200),
         "verification_pending": bool(incident and not verified),
         "clearance_digest": _clearance(incident, evidence)
         if incident and evidence
@@ -418,6 +424,8 @@ def restart(
             product=product,
             engineering=engineering,
             regressions=True,
+            # Manual stops may predate the evaluator's first rate observation.
+            reasons=facts["breaches"],
             incident=last["seq"],
             remediation=remediation,
             cleared=sorted(evidence),

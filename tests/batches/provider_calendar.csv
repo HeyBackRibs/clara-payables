@@ -1,0 +1,12 @@
+business_date,is_business_day,business_open_time,business_close_time,boleto_cutoff_time,timezone
+2027-01-07,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-01-14,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-01-21,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-01-28,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-02-04,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-02-11,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-02-18,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-02-25,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-03-04,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-03-11,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo
+2027-03-18,true,08:00:00,18:00:00,17:00:00,America/Sao_Paulo

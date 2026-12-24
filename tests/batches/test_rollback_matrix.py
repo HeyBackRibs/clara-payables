@@ -25,10 +25,7 @@ TRIGGERS = (
 
 
 @pytest.fixture
-def stalled_evaluator(path, run, database_url):
-    if path != "stalled":
-        yield None
-        return
+def stalled_evaluator(run, database_url):
     started, scanned, resume = Event(), Event(), Event()
 
     def clock():
@@ -93,15 +90,40 @@ def test_rollback_matrix(
     baseline = db.execute(
         "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"
     ).fetchone()
-    page = manual = None
-    stalled = stalled_evaluator() if stalled_evaluator else None
+    page = None
+    stalled = stalled_evaluator() if path == "stalled" else None
     if path != "automatic":
         notice = _interrupt(run, db, database_url, path, clock)
         assert notice["breach_at_sp"] == breach
         page = notice["at_sp"]
+        assert page == run.now
 
-    # Issue valid consent and a live dispatch lease immediately before shutdown.
     run.now = breach + timedelta(seconds=297)
+    result, _ = stop_and_probe(
+        run, db, database_url, reserved, breach, seconds, page=page, stalled=stalled
+    )
+    expected = [trigger]
+    if trigger in ("duplicate", "cutoff"):
+        expected.append("unauthorized")
+    assert result["breaches"] == expected and result["breach_at_sp"] == breach
+    verify_mixed(run, db, database_url, bid)
+    assert sends == [1, 10210, 9790]
+    assert (
+        db.execute(
+            "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"
+        ).fetchone()
+        == baseline
+    )
+
+
+def stop_and_probe(
+    run, db, database_url, reserved, breach, seconds, *, page=None, stalled=None
+):
+    def clock():
+        return run.now
+
+    manual = None
+    # Issue valid consent and a live dispatch lease immediately before shutdown.
     member, batch, individual = prepare_release(run, db, database_url, reserved)
     run.now += timedelta(seconds=1)
     confirmed = {}
@@ -112,7 +134,7 @@ def test_rollback_matrix(
             confirmed["member"] = member()
 
     with request_started.connected_to(race_owner):
-        if path == "automatic":
+        if page is None:
             result = safety.evaluate(database_url, clock=clock)
             assert result["path"] == "automatic"
             assert not db.execute(
@@ -125,20 +147,16 @@ def test_rollback_matrix(
                 password=DEMO_PASSWORD,
                 clock=clock,
             )
+            if stalled:
+                worker, resume = stalled
+                assert not worker.done()
+                resume.set()
+                assert worker.result(timeout=5)["superseded"]
             assert result["path"] == "manual"
             manual = run.now
             assert db.execute(
                 "SELECT action,at_sp FROM safety_actions WHERE action IN ('page','manual') ORDER BY seq"
             ).fetchall() == [("page", page), ("manual", manual)]
-    if stalled:
-        worker, resume = stalled
-        assert not worker.done()
-        resume.set()
-        assert worker.result(timeout=5)["superseded"]
-    expected = [trigger]
-    if trigger in ("duplicate", "cutoff"):
-        expected.append("unauthorized")
-    assert result["breaches"] == expected and result["breach_at_sp"] == breach
     assert result["master_within_deadline"]
     assert db.execute(
         "SELECT ap_payment_execution_enabled FROM global_flags"
@@ -160,12 +178,5 @@ def test_rollback_matrix(
     assert effective_denial_at_sp - breach == timedelta(seconds=seconds)
     assert safety.prove(
         breach, result["master_off_at_sp"], denials, page=page, manual=manual
-    ) is (seconds == 300)
-    verify_mixed(run, db, database_url, bid)
-    assert sends == [1, 10210, 9790]
-    assert (
-        db.execute(
-            "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"
-        ).fetchone()
-        == baseline
-    )
+    ) is (seconds <= 300)
+    return result, confirmed

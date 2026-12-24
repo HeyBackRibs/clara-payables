@@ -221,6 +221,7 @@ def _boundaries(conn, now, record):
         "utility_bill_leakage_count": counts["utility"],
         "batch_pix_count": counts["batch_pix"],
         "unauthorized_count": counts["unauthorized"],
+        "cutoff_error_count": counts["cutoff"],
         "cutoff_rollover_accuracy_pct": accuracy,
         "incomplete": incomplete,
     }
