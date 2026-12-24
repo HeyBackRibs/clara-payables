@@ -111,39 +111,71 @@ def test_calendar_spans_christmas_and_weekend(db: Connection) -> None:
     ]
 
 
+@pytest.mark.parametrize("existing_company", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
-def test_init_extends_only_the_original_demo_calendar(db, custom):
-    seed(db)
+def test_init_extends_only_the_original_demo_calendar(db, custom, existing_company):
+    if existing_company:
+        seed(db)
+        db.execute("UPDATE users SET active=false WHERE user_id='demo-001'")
+    else:
+        path = (
+            Path(__file__).resolve().parents[1] / "fixtures" / "provider_calendar.csv"
+        )
+        with (
+            db.cursor() as cur,
+            cur.copy(
+                "COPY provider_calendar FROM STDIN WITH (FORMAT CSV, HEADER)"
+            ) as copy,
+        ):
+            copy.write(path.read_bytes())
     db.execute("""
         DELETE FROM provider_calendar WHERE business_date < '2026-12-21';
         UPDATE provider_calendar SET is_business_day=false, business_open_time=NULL,
                business_close_time=NULL, boleto_cutoff_time=NULL WHERE business_date='2026-12-31';
-        UPDATE users SET active=false WHERE user_id='demo-001';
     """)
+    calendar = "SELECT * FROM provider_calendar ORDER BY business_date"
     if custom:
         db.execute("""UPDATE provider_calendar SET boleto_cutoff_time='16:00'
                       WHERE business_date='2026-12-24'""")
+        before = db.execute(calendar).fetchall()
     db.commit()
-    seed(db)
-    seed(db)
-    assert db.execute("""
-        SELECT count(*), min(business_date), max(business_date),
-            max(boleto_cutoff_time) FILTER (WHERE business_date='2026-12-24'),
-            max(boleto_cutoff_time) FILTER (WHERE business_date='2026-12-31')
-        FROM provider_calendar
-    """).fetchone() == (
-        15 if custom else 157,
-        date(2026, 12, 21) if custom else date(2026, 8, 1),
-        date(2027, 1, 4),
-        time(16 if custom else 17),
-        None if custom else time(17),
-    )
+    for _ in range(2):
+        seed(db)
+        if custom:
+            assert db.execute(calendar).fetchall() == before
+        else:
+            assert db.execute("""
+                SELECT count(*), min(business_date), max(business_date),
+                    max(boleto_cutoff_time) FILTER (WHERE business_date='2026-12-24'),
+                    max(boleto_cutoff_time) FILTER (WHERE business_date='2026-12-31')
+                FROM provider_calendar
+            """).fetchone() == (
+                157,
+                date(2026, 8, 1),
+                date(2027, 1, 4),
+                time(17),
+                time(17),
+            )
     assert db.execute(
         "SELECT active FROM users WHERE user_id='demo-001'"
-    ).fetchone() == (False,)
+    ).fetchone() == (not existing_company,)
     assert db.execute(
         "SELECT entry_type,amount_centavos FROM ledger_entries"
     ).fetchall() == [("FUNDING", 20000)]
+
+
+def test_seed_preserves_preloaded_calendar_and_its_removal(db: Connection) -> None:
+    db.execute("""
+        INSERT INTO provider_calendar VALUES
+            ('2026-12-24', true, '09:00', '17:00', '16:00', 'America/Sao_Paulo')
+    """)
+    before = db.execute("SELECT * FROM provider_calendar").fetchall()
+    seed(db)
+    assert db.execute("SELECT * FROM provider_calendar").fetchall() == before
+
+    db.execute("DELETE FROM provider_calendar")
+    seed(db)
+    assert db.execute("SELECT * FROM provider_calendar").fetchall() == []
 
 
 def test_rejection_fixtures_cannot_become_payables(db: Connection) -> None:

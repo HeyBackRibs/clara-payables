@@ -21,42 +21,43 @@ def _demo_users() -> tuple[tuple[str, str, str, str], ...]:
     )
 
 
-def _seed_calendar(conn: Connection, *, upgrade: bool) -> None:
+def _seed_calendar(conn: Connection, *, new_company: bool) -> None:
+    source = _FIXTURES / "provider_calendar.csv"
     with conn.cursor() as cur:
         cur.execute("LOCK TABLE provider_calendar IN SHARE ROW EXCLUSIVE MODE")
-        if upgrade and cur.execute(
-            "SELECT count(*) FROM provider_calendar"
-        ).fetchone() != (15,):
+        (count,) = cur.execute("SELECT count(*) FROM provider_calendar").fetchone()
+        if not count and new_company:
+            with cur.copy(
+                "COPY provider_calendar FROM STDIN WITH (FORMAT CSV, HEADER)"
+            ) as copy:
+                copy.write(source.read_bytes())
+            return
+        if count != 15:
             return
 
+        # Upgrade only the intact old demo schedule, never an operator's calendar.
         cur.execute(
             "CREATE TEMP TABLE demo_days (LIKE provider_calendar) ON COMMIT DROP"
         )
-        with cur.copy("COPY demo_days FROM STDIN WITH (FORMAT CSV, HEADER)") as copy:
-            copy.write((_FIXTURES / "provider_calendar.csv").read_bytes())
-
-        # Upgrade only the intact old demo schedule, never an operator's calendar.
-        if (
-            not upgrade
-            or not cur.execute("""
-            SELECT * FROM provider_calendar
-            EXCEPT (
-                SELECT * FROM pg_temp.demo_days WHERE business_date BETWEEN '2026-12-21' AND '2027-01-04'
-                    AND business_date <> '2026-12-31'
-                UNION ALL SELECT DATE '2026-12-31', false, NULL, NULL, NULL, 'America/Sao_Paulo'
+        with cur.copy(
+            "COPY pg_temp.demo_days FROM STDIN WITH (FORMAT CSV, HEADER)"
+        ) as copy:
+            copy.write(source.read_bytes())
+        cur.execute("""
+            INSERT INTO provider_calendar SELECT * FROM pg_temp.demo_days
+            WHERE NOT EXISTS (
+                SELECT * FROM provider_calendar
+                EXCEPT (
+                    SELECT * FROM pg_temp.demo_days WHERE business_date BETWEEN '2026-12-21' AND '2027-01-04'
+                        AND business_date <> '2026-12-31'
+                    UNION ALL SELECT DATE '2026-12-31', false, NULL, NULL, NULL, 'America/Sao_Paulo'
+                )
             )
-        """).fetchone()
-        ):
-            cur.execute(
-                """
-                INSERT INTO provider_calendar SELECT * FROM pg_temp.demo_days
-                ON CONFLICT (business_date) DO UPDATE SET
-                    is_business_day=excluded.is_business_day, business_open_time=excluded.business_open_time,
-                    business_close_time=excluded.business_close_time, boleto_cutoff_time=excluded.boleto_cutoff_time
-                WHERE %s AND excluded.business_date='2026-12-31'
-            """,
-                (upgrade,),
-            )
+            ON CONFLICT (business_date) DO UPDATE SET
+                is_business_day=excluded.is_business_day, business_open_time=excluded.business_open_time,
+                business_close_time=excluded.business_close_time, boleto_cutoff_time=excluded.boleto_cutoff_time
+            WHERE excluded.business_date='2026-12-31'
+        """)
         cur.execute("DROP TABLE pg_temp.demo_days")
 
 
@@ -73,7 +74,7 @@ def seed(conn: Connection) -> None:
         """,
         (DEMO_USERS["approver"][0],),
     ).fetchone()
-    _seed_calendar(conn, upgrade=company is None)
+    _seed_calendar(conn, new_company=company is not None)
     if company is None:
         return
 

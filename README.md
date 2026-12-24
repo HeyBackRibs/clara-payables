@@ -203,9 +203,11 @@ money. No funds are reserved. Every review fetches a new quote.
 `ap_scheduled_payments_enabled` flags are on. Choose a future São Paulo
 date. The demo calendar covers 1 August 2026 through 4 January 2027.
 Run `uv run python -m payables init` to extend the original 15-day demo
-calendar. This also makes 31 December a business day. If you customized
-the calendar, `init` leaves it intact; supply missing dates from your
-provider before review. On a business day, the cutoff is
+calendar. This also makes 31 December a business day. `init` leaves
+custom calendars intact, even if you loaded one before creating the
+demo company. Verify existing rows as well as gaps against your provider:
+the supplied 31 December row is **open until 17:00 São Paulo**, not closed.
+On a business day, the cutoff is
 inclusive. After it or on a closed day the quote uses the next business
 day. Interest counts calendar days, including weekends. The sample XML
 settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three
