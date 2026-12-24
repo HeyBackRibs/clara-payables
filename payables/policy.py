@@ -34,7 +34,8 @@ def settings(conn, company, admin: bool, now) -> dict:
         cur.execute(
             """
             SELECT a.changed_at_sp, actor.email AS changed_by, a.old_rule, a.new_rule,
-                   prior.email AS old_approver, chosen.email AS new_approver, a.reassigned_payment_id
+                   prior.email AS old_approver, chosen.email AS new_approver,
+                   a.reassigned_payment_id, a.reassigned_batch_id
             FROM public.approval_policy_audit_logs a
             JOIN public.users actor ON actor.company_id = a.company_id AND actor.user_id = a.changed_by_user_id
             LEFT JOIN public.users prior ON prior.company_id = a.company_id AND prior.user_id = a.old_approver_id
@@ -61,6 +62,14 @@ def settings(conn, company, admin: bool, now) -> dict:
             (company, now),
         )
         result["locked"] = cur.fetchall()
+        result["locked_batches"] = cur.execute(
+            """SELECT b.batch_id, u.email AS requester_email FROM payment_otp o
+               JOIN payment_batches b USING (company_id, batch_id)
+               JOIN users u ON u.company_id=b.company_id AND u.user_id=b.requester_user_id
+               WHERE o.company_id=%s AND o.locked_until_sp > %s AND b.status IN ('DRAFT','PENDING_APPROVAL')
+               ORDER BY o.locked_until_sp, b.batch_id""",
+            (company, now),
+        ).fetchall()
         return result
 
 
@@ -80,17 +89,38 @@ def require_approver(conn, company, approver_id):
 
 
 def _audit(
-    conn, company, user, now, old_rule, new_rule, old_id, new_id, payment_id=None
+    conn,
+    company,
+    user,
+    now,
+    old_rule,
+    new_rule,
+    old_id,
+    new_id,
+    payment_id=None,
+    *,
+    batch_id=None,
 ):
     audit_id = str(uuid4())
     conn.execute(
         """
         INSERT INTO public.approval_policy_audit_logs
             (audit_id, company_id, changed_by_user_id, changed_at_sp, old_rule, new_rule,
-             old_approver_id, new_approver_id, reassigned_payment_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+             old_approver_id, new_approver_id, reassigned_payment_id, reassigned_batch_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (audit_id, company, user, now, old_rule, new_rule, old_id, new_id, payment_id),
+        (
+            audit_id,
+            company,
+            user,
+            now,
+            old_rule,
+            new_rule,
+            old_id,
+            new_id,
+            payment_id,
+            batch_id,
+        ),
     )
     _event(
         conn,
@@ -105,6 +135,7 @@ def _audit(
         },
         audit_id,
         at=now,
+        batch_id=batch_id,
     )
 
 
