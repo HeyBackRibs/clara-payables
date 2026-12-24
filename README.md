@@ -489,6 +489,60 @@ to inspect only the demo's draft funnel and approvals. Repeat publication after
 interruption; delivery does not initiate payments. Missing deliveries or
 quarantined events block the view. This is not evidence of pilot adoption.
 
+## Payment safety and rollback
+
+In the local rehearsal database, start **two separate supervised processes**
+before enabling any payment path. Both read committed sources, not analytics.
+Run recovery separately even when execution is paused.
+
+```sh
+uv run python -m payables safety evaluate --continuous
+uv run python -m payables safety watch --continuous
+```
+
+Each pass repeats after 15 seconds. Without `--continuous` each command runs
+once. Route the watchdog's `paged: true` output and any process failure to
+Payments on-call. A page is recorded in `safety_actions`; the demo does not
+send notifications to an external service. A one-shot page or missed deadline
+exits 1. Inspect **Admin → Payments → Payment safety** or run
+`uv run python -m payables safety status`. Supply `--sla-seconds` only if the
+provider has verified a timeout SLA. An unknown result keeps its hold.
+
+The evaluator disables the global master for a safety breach or fewer than
+90% successful first attempts among at least 20 resolved in a rolling hour.
+A reversal removes a success, not a dispatch. The watchdog checks for an
+unhandled breach, missing heartbeat, stalled source progress including
+expiries, or missing denial verification. Fault cases must be assigned to
+`safety_faults` before submitting the bill; they remain in safety checks.
+
+If automation fails, use the independent switch immediately. It prompts for
+the local admin password, never a payment code.
+
+```sh
+uv run python -m payables safety stop --email admin@clara.test
+uv run python -m payables recover
+```
+
+Verify the master and every execution gate within **300 seconds of the
+original breach**, not the alert. The controller reads back the committed
+master and checks the five permission decisions without creating live
+payments. The automated drills also exercise the real payment routes and
+worker paths. Repeat recovery to reconcile late results and drain remaining
+work. Do not resend, undo paid items, or release unknown holds.
+
+After a recorded stop, direct master re-enablement is blocked. Require a
+cleared trigger, complete evidence, terminal attempts, successful regressions,
+and distinct Product and Engineering sign-off references. Admin attests to
+the external sign-offs; this demo cannot authenticate external approvals.
+Never restart to clear a safety incident that still has unresolved evidence.
+
+```sh
+uv run python -m payables safety restart --email admin@clara.test \
+  --product "$PRODUCT_SIGNOFF" --engineering "$ENGINEERING_SIGNOFF" --regressions-passed
+```
+
+A restart does not resume paused schedules or authorize promotion.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database

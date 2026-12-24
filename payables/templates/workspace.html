@@ -102,6 +102,28 @@
         {{ metric('Pending Approval', pending) }}
       {% endif %}
     </dl>
+    {% if safety %}
+      <details class="safety">
+        <summary>Payment safety · {{ 'Execution enabled' if safety.enabled and safety.allowed else 'Execution paused' }} · {{ safety.unresolved }} unresolved</summary>
+        <p>Local rehearsal · {{ safety.as_of.strftime('%d/%m/%Y %H:%M:%S') }} São Paulo · <a href="/">Refresh</a></p>
+        {% if safety.breaches %}<p role="alert">Stop evidence: {{ safety.breaches|join(', ')|replace('_',' ') }}. Check the master switch and reconcile outstanding payments.</p>{% endif %}
+        {% if safety.incomplete %}<p>Insufficient evidence for promotion.</p>{% endif %}
+        <dl>
+          <dt>Master / company / scheduling</dt><dd>{{ 'On' if safety.enabled else 'Off' }} / {{ 'On' if safety.allowed else 'Off' }} / {{ 'On' if safety.scheduling else 'Off' }}</dd>
+          <dt>Standard first payments</dt><dd>{{ safety.paid }} paid of {{ safety.first }}</dd>
+          <dt>Last 60 minutes</dt><dd>{{ safety.rolling_paid }} paid of {{ safety.rolling_resolved }} resolved</dd>
+          <dt>Oldest unresolved send</dt><dd>{{ (safety.oldest_seconds|string + ' s') if safety.unresolved else 'None' }}</dd>
+          <dt>Unresolved funds held</dt><dd>{{ safety.held_centavos|brl }}</dd>
+          <dt>Ledger difference</dt><dd>{{ safety.ledger_delta_centavos|brl }}</dd>
+          <dt>Duplicates / utility / batch Pix</dt><dd>{{ safety.duplicate_payout_count }} / {{ safety.utility_bill_leakage_count }} / {{ safety.batch_pix_count }}</dd>
+          <dt>Unauthorized sends</dt><dd>{{ safety.unauthorized_count }}</dd>
+          <dt>Cutoff accuracy</dt><dd>{{ 'Unavailable' if safety.incomplete else safety.cutoff_rollover_accuracy_pct + '%' }}</dd>
+          <dt>Last evaluation</dt><dd>{{ safety.controller_at.strftime('%d/%m/%Y %H:%M:%S') if safety.controller_at else 'Not recorded' }}</dd>
+          <dt>Last safety action</dt><dd>{{ safety.latest_action|capitalize if safety.latest_action else 'None' }}</dd>
+          {% if safety.last_verification %}<dt>Last stop within 5 minutes</dt><dd>{{ {none:'Not measured',true:'Yes',false:'No'}[safety.last_verification.within_deadline] }}</dd>{% endif %}
+        </dl>
+      </details>
+    {% endif %}
     {% if account %}
       <div class="ledger-heading"><h2>Transaction history</h2><span>São Paulo time</span></div>
       <table aria-label="Transaction history">
