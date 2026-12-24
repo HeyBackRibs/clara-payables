@@ -144,6 +144,36 @@ def test_typed_validation_denials_commit_evidence_not_bills(
     _assert_private(db, "private-invalid-code", "private@pix.test")
 
 
+def test_pix_metadata_cannot_override_a_valid_typed_or_uploaded_boleto(
+    client, db, draft
+):
+    db.execute("UPDATE companies SET ap_pix_rail_enabled=true")
+    db.commit()
+    path = f"/drafts/{draft}"
+    for response in (
+        client.post(
+            f"{path}/lookup",
+            data={**CSRF, "payment_code": SEEDED, "pix_key": "private@pix.test"},
+        ),
+        client.post(f"{path}/upload?rail=pix", data=XML, headers=HEADERS),
+        client.post(f"{path}/upload?rail=utility_bill", data=XML, headers=HEADERS),
+    ):
+        assert response.status_code == 400
+    assert (
+        db.execute("""SELECT rail_classification,rejection_code FROM boundary_audit_logs
+        WHERE NOT accepted AND ap_pix_rail_enabled ORDER BY rail_classification""").fetchall()
+        == [
+            ("pix", "PIX_RAIL_DISABLED"),
+            ("pix", "PIX_RAIL_DISABLED"),
+            ("utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+        ]
+    )
+    assert db.execute(
+        "SELECT canonical_payment_code,payment_id FROM payment_drafts"
+    ).fetchall() == [(None, None)]
+    _assert_private(db, "private@pix.test")
+
+
 def test_bad_check_digit_rejected_at_every_entry_point(
     client: FlaskClient, db: Connection, draft: str
 ) -> None:

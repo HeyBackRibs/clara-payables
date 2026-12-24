@@ -21,7 +21,7 @@ from . import (
 )
 from .capture import _MESSAGES, _audit, _event
 from .db import lock_flags
-from .decisions import DecisionError, decision_time
+from .decisions import DecisionError, decision_time, require_boleto_request
 
 _ERRORS = {
     **_MESSAGES,
@@ -719,6 +719,7 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         raise DecisionError("FORBIDDEN", 403)
     if op == "view":
         return None
+    require_boleto_request()
     action = form.get("action") if op in ("code", "confirm") else op
     fields = (
         {"action"}

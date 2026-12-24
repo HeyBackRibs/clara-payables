@@ -482,6 +482,54 @@ def test_scheduled_timeout_reconciles_original_while_disabled(auto, db, database
     _evidence(db, pid, uncertain="REGISTRY_TIMEOUT", unknown_count=1, sent_at=MORNING)
 
 
+@pytest.fixture
+def pix_flag(auto, db):
+    db.execute("UPDATE companies SET ap_pix_rail_enabled = true")
+    db.commit()
+    return auto
+
+
+@pytest.mark.parametrize(
+    "injection,rail,error",
+    [
+        ({"rail": "pix"}, "pix", "PIX_RAIL_DISABLED"),
+        ({"pix_key": "private@clara.test"}, "pix", "PIX_RAIL_DISABLED"),
+        ({"rail": "utility_bill"}, "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+    ],
+)
+def test_boleto_commands_reject_other_rails(pix_flag, db, injection, rail, error):
+    review = _review(pix_flag)
+    pid = review["payment_id"]
+    otp = _challenge(pix_flag, review)
+    original = db.execute("SELECT * FROM payment_otp").fetchall()
+    issue = {"action": "submit", "quote_id": review["quote_id"]}
+    for command, form in (("code", issue), ("confirm", otp)):
+        response = pix_flag.post(
+            f"/payments/{pid}/{command}", data={**CSRF, **form, **injection}
+        )
+        assert (response.status_code, response.json["error"]) == (400, error)
+        assert all(
+            secret not in response.text
+            for secret in (CODE, CSRF["csrf_token"], otp["code"], "@clara.test")
+        )
+    assert db.execute("""
+        SELECT action, rail_classification, rejection_code FROM boundary_audit_logs
+        WHERE NOT accepted AND ap_pix_rail_enabled ORDER BY action
+    """).fetchall() == [("submit_code", rail, error), ("submit_confirm", rail, error)]
+    assert db.execute("SELECT * FROM payment_otp").fetchall() == original
+    assert db.execute("SELECT status, attempt_id FROM payments").fetchall() == [
+        ("DRAFT", None)
+    ]
+    assert not db.execute("""
+        SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL
+        UNION ALL SELECT 1 FROM authorization_receipts
+        UNION ALL SELECT 1 FROM adapter_acceptance
+        UNION ALL SELECT 1 FROM reconciliation_logs
+    """).fetchone()
+    assert _post(pix_flag, f"/payments/{pid}/confirm", **otp)["status"] == "PAID"
+    _evidence(db, pid)
+
+
 @pytest.mark.preflight
 def test_auto_pay_overdue_once_and_reverse_once(
     auto: FlaskClient, db: Connection
@@ -840,9 +888,9 @@ def _start(auto, dsn, claim):
         return payload
 
 
-def test_adapter_replay_after_lost_acknowledgment(auto, db, database_url):
-    claim = _reserve(auto, database_url)
-    request = _start(auto, database_url, claim)
+def test_adapter_replay_after_lost_acknowledgment(pix_flag, db, database_url):
+    claim = _reserve(pix_flag, database_url)
+    request = _start(pix_flag, database_url, claim)
     key = request["idempotency_key"]
     registry = local_registry(database_url, "clara-demo", lambda: NOW)
     headers = {"X-Dispatch-Owner": claim.owner}
@@ -850,14 +898,27 @@ def test_adapter_replay_after_lost_acknowledgment(auto, db, database_url):
     assert registry.post(pay, json=request).json == {"error": "DISPATCH_NOT_OWNED"}
     for change, error in (
         ({"canonical_payment_code": "1" * 48}, "UNSUPPORTED_UTILITY_BILL"),
+        ({"rail": "utility_bill"}, "UNSUPPORTED_UTILITY_BILL"),
         ({"canonical_payment_code": CODE[:-1]}, "INVALID_PAYMENT_CODE"),
         ({"rail": "pix"}, "PIX_RAIL_DISABLED"),
+        ({"pix_key": "private@clara.test"}, "PIX_RAIL_DISABLED"),
         ({"payee_document": "00000000000001"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
         ({"settlement_date": "2026-12-28"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
         ({"amount_centavos": 10209}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
     ):
         denial = registry.post(pay, json={**request, **change}, headers=headers)
-        assert (denial.status_code, denial.json["error"]) == (409, error)
+        assert (denial.status_code, denial.json) == (409, {"error": error})
+    assert db.execute("""
+        SELECT rail_classification, rejection_code FROM boundary_audit_logs
+        WHERE action = 'pay' AND NOT accepted AND ap_pix_rail_enabled
+          AND rejection_code IN ('PIX_RAIL_DISABLED', 'UNSUPPORTED_UTILITY_BILL')
+        ORDER BY rail_classification
+    """).fetchall() == [
+        ("pix", "PIX_RAIL_DISABLED"),
+        ("pix", "PIX_RAIL_DISABLED"),
+        ("utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+        ("utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+    ]
     assert not db.execute("SELECT 1 FROM adapter_acceptance").fetchone()
     accepted = registry.post(pay, json=request, headers=headers)
     assert accepted.json["status"] == "PAID" and accepted.json["idempotency_key"] == key
@@ -880,9 +941,16 @@ def test_adapter_replay_after_lost_acknowledgment(auto, db, database_url):
         )
     db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
     db.commit()
-    auto.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(minutes=2)
-    assert _post(auto, f"/payments/{claim.payment_id}/reconcile")["status"] == "PAID"
+    pix_flag.application.config["QUOTE_CLOCK"] = lambda: NOW + timedelta(minutes=2)
+    assert (
+        _post(pix_flag, f"/payments/{claim.payment_id}/reconcile")["status"] == "PAID"
+    )
     _evidence(db, claim.payment_id)
+    for (row,) in db.execute("""
+        SELECT row_to_json(r)::text FROM reconciliation_logs r
+        UNION ALL SELECT mock_request::text FROM adapter_acceptance
+    """):
+        assert "private@clara.test" not in row
 
 
 @pytest.mark.parametrize("started", [False, True])

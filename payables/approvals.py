@@ -5,7 +5,7 @@ from flask import abort, request, session
 from . import authorization, otp, policy
 from .capture import _MESSAGES, _audit, _event
 from .db import lock_flags
-from .decisions import DecisionError, decision_time
+from .decisions import DecisionError, decision_time, require_boleto_request
 
 _FIELDS = {
     "settings": {"approval_rule", "approver_user_id"},
@@ -132,6 +132,8 @@ def handle(conn, company, operation, payment_id):
     mode = form.get("action") if operation in ("code", "confirm") else operation
     label = f"{mode}_{operation}" if mode in ("submit", "approve") else operation
     try:
+        if writing and operation != "settings":
+            require_boleto_request()
         if writing and (
             form.keys() - _FIELDS[operation] - {"csrf_token"}
             or any(

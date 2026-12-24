@@ -17,6 +17,7 @@ CSRF = {"csrf_token": "private-quote-token"}
 CODE = "00090000010000000000000000000018616670000010001"
 OTHER = "00090000010000000000000000000026616700000009790"
 NOW = {**CSRF, "canonical_payment_code": CODE, "timing": "now"}
+PIX_KEY = "private@pix.test"
 
 
 def _sign_in(client: FlaskClient, role: str) -> None:
@@ -83,7 +84,7 @@ def _assert_review_only(db: Connection, status: str = "DRAFT") -> None:
             "private supplies",
             "Papelaria Demo",
             "00000000000002",
-            "private@pix.test",
+            PIX_KEY,
             "private-rail",
         ):
             assert private not in row
@@ -347,6 +348,42 @@ def test_schedule_requires_both_flags_and_a_future_local_date(
     _assert_review_only(db)
 
 
+def test_scheduled_quote_rejects_pix_key_even_with_pix_flag_enabled(
+    client: FlaskClient, db: Connection, saved: dict
+) -> None:
+    db.execute("""
+        UPDATE global_flags SET ap_scheduled_payments_enabled = true;
+        UPDATE companies SET ap_scheduled_payments_enabled = true, ap_pix_rail_enabled = true
+    """)
+    db.commit()
+    form = {
+        **NOW,
+        "draft_id": saved["draft_id"],
+        "timing": "schedule",
+        "settlement_date": "2026-12-24",
+    }
+    rejected = client.post(QUOTE, data={**form, "pix_key": PIX_KEY})
+    assert rejected.status_code == 400
+    assert rejected.json["error"] == "PIX_RAIL_DISABLED"
+    assert PIX_KEY not in rejected.get_data(as_text=True)
+    assert db.execute("""
+        SELECT draft_id, rail_classification, rejection_code, ap_pix_rail_enabled,
+               ap_scheduled_payments_enabled
+        FROM boundary_audit_logs
+        WHERE action = 'quote' AND boundary = 'validation' AND NOT accepted
+    """).fetchall() == [(saved["draft_id"], "pix", "PIX_RAIL_DISABLED", True, True)]
+    assert not db.execute("SELECT 1 FROM registry_quotes").fetchone()
+    _assert_review_only(db)
+
+    review = client.post(QUOTE, data=form)
+    assert review.status_code == 200
+    assert review.json["payment_id"] == saved["payment_id"]
+    assert review.json["is_scheduled"] is True
+    assert review.json["settlement_date"] == form["settlement_date"]
+    assert PIX_KEY not in review.get_data(as_text=True)
+    _assert_review_only(db)
+
+
 def test_missing_intervening_calendar_day_blocks_before_registry(
     client: FlaskClient, db: Connection, saved: dict
 ) -> None:
@@ -560,7 +597,7 @@ def test_quote_revalidates_identifier_and_rail_before_calling_registry(
         (CODE + "1", "boleto", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
         (CODE, "utility_bill", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
         (CODE, "pix", "pix", "PIX_RAIL_DISABLED"),
-        ("private@pix.test", "pix", "pix", "PIX_RAIL_DISABLED"),
+        (PIX_KEY, "pix", "pix", "PIX_RAIL_DISABLED"),
         (CODE, "private-rail", "invalid", "INVALID_PAYMENT_CODE"),
     )
     for code, rail, _, error in cases:

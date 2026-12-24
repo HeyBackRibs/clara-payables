@@ -10,7 +10,7 @@ from psycopg.rows import dict_row
 
 from . import boletos, calendar, registry
 from .capture import _MESSAGES, _audit, _event, _quote_event
-from .decisions import DecisionError, decision_time
+from .decisions import DecisionError, decision_time, require_boleto_request
 from .eligibility import week_bills
 
 _WEEK = timedelta(days=7)
@@ -73,12 +73,7 @@ def reviewed_terms(members, settlement):
 
 def _selection(form):
     # Only internal bill IDs are selectable. Classify attempts to inject a rail separately.
-    for rail in form.getlist("rail"):
-        if rail in ("pix", "utility_bill"):
-            raise DecisionError(
-                "PIX_RAIL_DISABLED" if rail == "pix" else "UNSUPPORTED_UTILITY_BILL",
-                400,
-            )
+    require_boleto_request()
     for code in form.getlist("canonical_payment_code"):
         try:
             boletos.canonical(code)
