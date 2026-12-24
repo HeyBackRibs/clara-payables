@@ -8,66 +8,69 @@ import { changedFiles, classify } from './classify-risk.mjs';
 
 const file = (path, lines = 1) => ({ path, lines });
 
-function check(changes, risk, complexity, options) {
+function check(changes, risk, complexity, route, options) {
   const result = classify(changes, options);
-  assert.deepEqual([result.risk, result.complexity], [risk, complexity], JSON.stringify(changes));
-  assert.ok(result.reasons.some(reason => reason.startsWith('risk:')));
-  assert.ok(result.reasons.some(reason => reason.startsWith('complexity:')));
+  assert.deepEqual([result.risk, result.complexity, result.route], [risk, complexity, route], JSON.stringify(changes));
 }
 
-test('ordinary documentation, UI, tests, data and cross-component changes', () => {
-  check([file('README.md'), file('docs/payment-rails.md'), file('artifacts/current-mvp/prd.md')], 'R0', 'trivial');
-  check([file('payables/static/tokens.css'), file('payables/templates/workspace.html')], 'R1', 'trivial');
-  check([file('tests/test_layout.py'), file('src/button.test.js')], 'R1', 'trivial');
-  check([file('data/requests.csv')], 'R2', 'standard');
-  check([file('tests/fixtures/example.json')], 'R2', 'standard');
-  check([file('web/index.html'), file('api/search.js')], 'R2', 'complex');
-  check([file('web/index.html'), file('data/requests.csv')], 'R2', 'complex');
+test('each file reports its tier and rule, and the highest tier decides the PR', () => {
+  const expected = {
+    'README.md': 'R0 documentation', 'docs/SECURITY.md': 'R0 documentation', 'scripts/mac-runner/README.md': 'R0 documentation',
+    'payables/static/approvals.css': 'R1 styling',
+    'payables/search.py': 'R3 application', 'payables/static/dashboard.js': 'R3 application',
+    'payables/templates/workspace.html': 'R3 application',
+    'tests/test_layout.py': 'R3 tests',
+    'sql/001_workspace.sql': 'R3 database', 'fixtures/provider_calendar.csv': 'R3 database', 'scripts/recover.sql': 'R3 governance',
+    '.github/workflows/application-ci.yml': 'R3 governance', '.github/notes.md': 'R3 governance', '.headgate.yml': 'R3 governance',
+    '.omp/rules/payables-invariants.md': 'R3 governance', '.env.local': 'R3 governance', 'scripts/verify.sh': 'R3 governance',
+    'pyproject.toml': 'R3 governance', 'uv.lock': 'R3 governance',
+    'docs/AGENTS.md': 'R3 agent-instructions', 'CLAUDE.md': 'R3 agent-instructions', 'docs/CODEOWNERS': 'R3 agent-instructions',
+    'AGENTS.override.md': 'R3 agent-instructions', 'payables/AGENTS.override.md': 'R3 agent-instructions',
+    'docs/CLAUDE.local.md': 'R3 agent-instructions', 'artifacts/current-mvp/prd.md': 'R0 documentation',
+    'NOTES.md': 'R3 unlisted', 'payables/prompt.md': 'R3 application',
+    'web/new.ts': 'R3 unlisted', 'Dockerfile': 'R3 unlisted', 'package.json': 'R3 unlisted',
+  };
+  const { risk, files } = classify(Object.keys(expected).map(path => file(path)));
+  assert.equal(risk, 'R3');
+  assert.deepEqual(Object.fromEntries(files.map(f => [f.path, `${f.tier} ${f.rule}`])), expected);
+  check([file('README.md')], 'R0', 'trivial', 'trivial');
+  check([file('README.md'), file('payables/static/app.css')], 'R1', 'trivial', 'trivial');
 });
 
-test('protected files require human review even in mixed or tiny changes', () => {
-  for (const path of [
-    'payables/app.py', 'payables/seed.py', 'payables/db.py', 'payables/history.py', 'payables/lib/new.py',
-    'sql/001_workspace.sql', 'custom/view.sql', 'migrations/001.py', 'fixtures/provider_calendar.csv',
-    'fixtures/rejections.csv', 'fixtures/users.csv', 'tests/test_history.py', 'tests/test_seed.py', 'tests/test_schema.py',
-    'tests/conftest.py', 'tests/test_auth.py', 'tests/test_fees.py', 'tests/fixtures/bills.csv',
-    'src/BRLFormatter.ts', 'lib/centavos.js', 'lib/fine.js', 'lib/interest.ts', 'lib/amount.js',
-    'providers/registry.ts', 'lib/cut-off.js', 'lib/rails.ts', 'lib/idempotency.js', 'lib/ledger.js',
-    'lib/reconciliation.ts', 'lib/transfer.js', 'lib/runBatch.js', 'lib/limits.ts', 'lib/scheduling.js',
-    'lib/rollback.js', 'config/feature_flags.yaml', 'src/execute.ts', 'tests/test_utility_bill.py',
-    'payables/templates/login.html', 'web/ApprovalDialog.jsx', 'web/OTPInput.tsx', 'web/PaymentForm.tsx',
-    'web/PayNow.vue', 'web/BoletoUpload.vue', 'web/PixForm.tsx', 'src/auth/tokens.css', '.env.local',
-    'docs/SECURITY.md', 'auth/session.js', 'secrets.yaml', '.github/workflows/check.yml', '.github/notes.md',
-    '.omp/AGENTS.md', 'docs/HeadGate.md', '.headgate.yml', 'scripts/verify.sh', 'pyproject.toml', 'uv.lock',
-    'requirements-dev.txt', 'package-lock.json', 'package.json', 'pnpm-lock.yaml', 'docs/CODEOWNERS',
-    'AGENTS.md', 'policy.md', 'docs/governance.md',
-  ]) {
-    check([file('README.md'), file(path, 0)], 'R3', 'complex', { labels: ['risk-override:R0'] });
+test('source, tests, governance and unknown files need both reviewers however small', () => {
+  for (const path of ['payables/dispatch.py', 'payables/new_module.py', 'tests/test_layout.py', 'sql/099_new.sql',
+    '.github/workflows/application-ci.yml', 'scripts/headgate-cli-review.js', 'unknown.txt']) {
+    check([file('README.md'), file(path, 0)], 'R3', 'trivial', 'complex', { labels: ['risk-override:R0'] });
   }
 });
 
-test('implementation thresholds exclude editorial and test lines, total thresholds do not', () => {
-  for (const [lines, risk, complexity] of [
-    [149, 'R1', 'trivial'], [150, 'R1', 'fast-standard'], [799, 'R1', 'fast-standard'],
-    [800, 'R2', 'standard'], [999, 'R2', 'standard'], [1000, 'R2', 'complex'],
-  ]) check([file('ui/styles.css', lines)], risk, complexity);
-  for (const [files, risk, complexity] of [
-    [4, 'R1', 'trivial'], [5, 'R1', 'fast-standard'], [10, 'R1', 'fast-standard'], [11, 'R2', 'standard'],
-  ]) check(Array.from({ length: files }, (_, i) => file(`src/color${i}.js`)), risk, complexity);
-  check([file('README.md', 399)], 'R0', 'trivial');
-  check([file('README.md', 400)], 'R0', 'fast-standard');
-  check([file('README.md', 1000), file('tests/test_layout.py', 1000)], 'R1', 'fast-standard');
+test('implementation scope, not risk, determines complexity', () => {
+  for (const [lines, complexity] of [
+    [49, 'trivial'], [50, 'fast-standard'], [149, 'fast-standard'], [150, 'standard'], [999, 'standard'], [1000, 'complex'],
+  ]) {
+    check([file('ui/styles.css', lines)], 'R1', complexity, complexity === 'trivial' ? 'trivial' : 'fast-standard');
+    check([file('ui/styles.css', lines)], 'R2', complexity, complexity === 'trivial' ? 'fast-standard' : complexity,
+      { labels: ['risk-override:R2'] });
+    check([file('payables/ledger.py', lines)], 'R3', complexity, 'complex');
+  }
+  for (const [files, complexity] of [
+    [2, 'trivial'], [3, 'fast-standard'], [4, 'fast-standard'], [5, 'standard'], [14, 'standard'], [15, 'complex'],
+  ]) check(Array.from({ length: files }, (_, i) => file(`payables/part${i}.py`)), 'R3', complexity, 'complex');
+  check([file('README.md', 399)], 'R0', 'trivial', 'trivial');
+  check([file('README.md', 400)], 'R0', 'fast-standard', 'fast-standard');
+  check([file('uv.lock', 2000), file('tests/test_ledger.py', 1000)], 'R3', 'fast-standard', 'complex');
+  check([file('.github/notes.md', 150)], 'R3', 'trivial', 'complex');
+  check([file('package-lock.json', 1000)], 'R3', 'fast-standard', 'complex');
 });
 
-test('audit, findings and overrides only raise review floors', () => {
+test('audit, findings and overrides raise the route, never the measured complexity', () => {
   const docs = [file('README.md')];
-  check(docs, 'R0', 'standard', { audit: true });
-  check(docs, 'R0', 'standard', { unresolved: true });
-  check(docs, 'R1', 'trivial', { labels: ['risk-override:R1', 'risk-override:R30'] });
-  check(docs, 'R2', 'standard', { labels: ['risk-override:R2', 'risk-override:R0'] });
-  check(docs, 'R3', 'complex', { labels: ['risk-override:R1', 'risk-override:R3', 'risk-override:R2'] });
-  check([file('data/requests.csv')], 'R2', 'standard', { labels: ['risk-override:R1'] });
-  check([file('src/payment.js')], 'R3', 'complex', { audit: true, unresolved: true });
+  check(docs, 'R0', 'trivial', 'standard', { audit: true });
+  check(docs, 'R0', 'trivial', 'standard', { unresolved: true });
+  check(docs, 'R1', 'trivial', 'trivial', { labels: ['risk-override:R1', 'risk-override:R30'] });
+  check(docs, 'R2', 'trivial', 'fast-standard', { labels: ['risk-override:R2', 'risk-override:R0'] });
+  check(docs, 'R3', 'trivial', 'complex', { labels: ['risk-override:R1', 'risk-override:R3', 'risk-override:R2'] });
+  check([file('payables/app.py')], 'R3', 'trivial', 'complex', { audit: true, unresolved: true });
 });
 
 test('invalid manifests and non-SHA revisions fail closed', () => {
@@ -103,37 +106,31 @@ function repository(t) {
   };
 }
 
-test('real Git diff retains deleted critical paths and spaced names', t => {
+test('real Git diff classifies both sides of a rename and reads spaced names and legacy encodings', t => {
   const snapshot = repository(t);
-  writeFileSync('payments.js', 'one\ntwo\n');
+  mkdirSync('payables');
+  writeFileSync('payables/pay.py', 'one\ntwo\n');
   const base = snapshot();
   assert.throws(() => changedFiles(base, base), /manifest/);
-  renameSync('payments.js', 'plain text.md');
+  renameSync('payables/pay.py', 'plain text.md');
   const head = snapshot(base);
   const changes = changedFiles(base, head);
-  assert.deepEqual(changes, [file('payments.js', 2), file('plain text.md', 2)]);
-  check(changes, 'R3', 'complex');
+  assert.deepEqual(changes, [file('payables/pay.py', 2), file('plain text.md', 2)]);
+  check(changes, 'R3', 'trivial', 'complex');
+  writeFileSync('legacy.csv', 'preço\n', 'latin1');
+  const legacy = snapshot(head);
+  assert.deepEqual(changedFiles(head, legacy), [file('legacy.csv')]);
   writeFileSync('line\nbreak.md', 'x');
-  assert.throws(() => changedFiles(base, snapshot(head)), /path/);
+  assert.throws(() => changedFiles(head, snapshot(legacy)), /path/);
 });
 
-test('Git binary markers require human review in mixed changes and on both sides of a rename', t => {
+test('binary content requires both reviewers whatever its extension', t => {
   const snapshot = repository(t);
-  mkdirSync('payables/static', { recursive: true });
-  const css = 'payables/static/layout.css';
-  const js = 'payables/static/layout.js';
-  writeFileSync(css, 'body { margin: 0; }\n');
+  writeFileSync('app.css', 'body { margin: 0; }\n');
   const base = snapshot();
-  writeFileSync(css, 'body { margin: 1px; }\n');
-  writeFileSync(js, '/*\0*/\ndocument.body.hidden = true;\n');
-  const head = snapshot(base);
-  const changes = changedFiles(base, head);
-  const binary = { path: js, lines: 0, binary: true };
-  assert.deepEqual(changes, [file(css, 2), binary]);
-  check(changes, 'R3', 'complex', { labels: ['risk-override:R1'] });
-
-  renameSync(js, 'notes.md');
-  const renamed = changedFiles(head, snapshot(head));
-  assert.deepEqual(renamed, [{ ...binary, path: 'notes.md' }, binary]);
-  for (const change of renamed) check([change], 'R3', 'complex');
+  writeFileSync('app.css', 'body { margin: 1px; }\n');
+  writeFileSync('notes.md', '/*\0*/\n');
+  const changes = changedFiles(base, snapshot(base));
+  assert.deepEqual(changes, [file('app.css', 2), { path: 'notes.md', lines: 0, binary: true }]);
+  check(changes, 'R3', 'trivial', 'complex', { labels: ['risk-override:R1'] });
 });

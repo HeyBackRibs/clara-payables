@@ -12,7 +12,7 @@ const app = { type: 'Bot', login: 'headgate-code-reviewer[bot]' };
 const writer = { type: 'User', login: 'alice' };
 
 // Only GitHub and the model boundary are simulated. Use a real clone and pinned gate.
-function fixture(t) {
+function fixture(t, path = 'style.css', text = 'p { color: red; }') {
   const root = mkdtempSync(join(tmpdir(), 'gate-run-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = name => join(root, name);
@@ -27,11 +27,11 @@ function fixture(t) {
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'fixture');
   git('config', 'user.email', 'fixture@example.test');
-  for (const name of ['scripts/mac-runner', '.github']) mkdirSync(file(name), { recursive: true });
+  for (const name of ['scripts/mac-runner', '.github/workflows']) mkdirSync(file(name), { recursive: true });
   writeFileSync(file('.headgate.yml'), 'auto-approval:\n  enabled: true\n  auto-merge:\n    enabled: false\n  human-review:\n    tiers: [R3]\n');
   writeFileSync(file('.github/version'), '1');
   writeFileSync(file('scripts/headgate-cli-review.js'), '');
-  writeFileSync(file('scripts/mac-runner/setup-ai-clis.sh'), 'exit 0\n');
+  writeFileSync(file('scripts/mac-runner/setup-ai-clis.sh'), 'echo "$*" > "$HOME/check"\n');
   function revision(paths, parent) {
     git('add', '--', ...paths);
     return git('commit-tree', git('write-tree'), '-m', 'fixture', ...(parent ? ['-p', parent] : []));
@@ -42,8 +42,8 @@ function fixture(t) {
   git('update-ref', 'refs/heads/main', main);
   git('update-ref', 'refs/remotes/origin/main', main);
   git('read-tree', base);
-  writeFileSync(file('style.css'), 'p { color: red; }');
-  const head = revision(['style.css'], base);
+  writeFileSync(file(path), text);
+  const head = revision([path], base);
   git('update-ref', 'refs/heads/topic', head);
   const pr = { number: 1, user: writer, state: 'open', draft: false, base: { sha: base, ref: 'main' },
     head: { sha: head, repo: { full_name: repo }, ref: 'topic' }, labels: [{ name: 'risk:R1' }] };
@@ -51,15 +51,15 @@ function fixture(t) {
     'HEAD:scripts/mac-runner').split('\n');
   const ledger = Buffer.from(JSON.stringify({ schema_version: 1, repository: repo, pr_number: 1, head_sha: head, findings: [] })).toString('base64');
   const block = JSON.stringify({ pr: 1, head_sha: head, reconciliation_failed: false, entries: [] });
-  const reviewBody = (verdict, risk, complexity) => stampReview(
+  const reviewBody = (verdict, risk, complexity, route) => stampReview(
     `## Verdict: ${verdict}\n\n\`\`\`json-reconciliation\n${block}\n\`\`\`\n\n<!-- headgate-findings-ledger:base64:${ledger} -->`,
-    receipt({ risk, complexity, policy }));
+    receipt({ risk, complexity, route, policy }));
   const approval = { id: 123, user: app, submitted_at: '2026-12-10T10:00:00Z', state: 'APPROVED', commit_id: head,
-    body: reviewBody('Ship It', 'R1', 'trivial') };
+    body: reviewBody('Ship It', 'R1', 'trivial', 'trivial') };
   writeFileSync(file('gh'), `#!/bin/sh
 case "$1 $2" in
   'pr view') echo '{}' ;;
-  'pr diff') echo style.css ;;
+  'pr diff') echo '${path}' ;;
   'api graphql')
     if [ "$3" = '--input' ]; then
       if grep -q 'lastEditedAt'; then cat "$HOME/comment-node"; else cat "$HOME/identities"; fi
@@ -68,7 +68,9 @@ case "$1 $2" in
   'api repos/${repo}/collaborators/'*) cat "$HOME/permission" ;;
   'api repos/${repo}/pulls/1') cat "$HOME/pr" ;;
   'api repos/${repo}/pulls?'*) cat "$HOME/pulls" ;;
+  'api repos/${repo}/pulls/1/files') echo '[[{"filename":"${path}"}]]' ;;
   'api repos/${repo}/pulls/1/reviews'*)
+    if [ "$3 $4" = '--method POST' ]; then cat > "$HOME/posted"; exit; fi
     cat "$HOME/reviews"
     if [ -f "$HOME/late" ]; then mv "$HOME/late" "$HOME/reviews"; fi ;;
   'api repos/${repo}/issues/1/comments'*)
@@ -86,9 +88,22 @@ esac\n`, { mode: 0o700 });
     for (const [name, value] of Object.entries({ pr, pulls: [pulls], reviews: [reviews] })) writeFileSync(file(name), JSON.stringify(value));
     writeFileSync(file('status'), '');
     const script = `import fs from 'node:fs'; import cli from '${adapter}';
-      cli.run = async ({ submitReview }) => {
-        if (process.env.SCENARIO === 'moved') {
-          const p = JSON.parse(fs.readFileSync('pr')); p.head.sha = 'b'.repeat(40);
+      const run = cli.run;
+      cli.run = async options => {
+        const { submitReview } = options;
+        if (['review', 'audit'].includes(process.env.SCENARIO)) {
+          return run({ ...options, spawn(cmd, args, { timeout }) {
+            fs.appendFileSync('calls', cmd + ':' + timeout + '\\n');
+            const result = '## Verdict: APPROVE\\n\\n## Findings\\n\\nNo findings.';
+            return { status: 0, stdout: cmd === 'codex' ? result : JSON.stringify({
+              type: 'result', subtype: 'success', is_error: false, result, modelUsage: { [args[2]]: {} },
+            }) };
+          } });
+        }
+        if (['moved', 'override'].includes(process.env.SCENARIO)) {
+          const p = JSON.parse(fs.readFileSync('pr'));
+          if (process.env.SCENARIO === 'moved') p.head.sha = 'b'.repeat(40);
+          else p.labels.push({ name: 'risk-override:R3' });
           fs.writeFileSync('pr', JSON.stringify(p)); submitReview('', 1, {});
         }
         if (process.env.SCENARIO === 'cancel') process.kill(process.pid, 'SIGKILL');
@@ -96,7 +111,8 @@ esac\n`, { mode: 0o700 });
       };
       await import('${entry}');`;
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-      cwd: root, encoding: 'utf8', env: { ...env, SCENARIO: scenario, REVIEW_MODE: scenario ? 'gate' : 'gate-replay' }, timeout: 10000,
+      cwd: root, encoding: 'utf8', env: { ...env, SCENARIO: scenario,
+        REVIEW_MODE: scenario === 'audit' ? 'audit' : scenario ? 'gate' : 'gate-replay' }, timeout: 10000,
     });
     if (!scenario) assert.equal(result.status, 0, result.stderr);
     return { ...result, published: readFileSync(file('status'), 'utf8') };
@@ -132,13 +148,53 @@ test('advanced main, duplicate SHA in either order, reviewer dismissal and label
   assert.deepEqual(readdirSync(env.RUNNER_TEMP).filter(name => name.startsWith('review-head-')), []);
 });
 
-test('R3 replay picks up a racing approval and invalidates success on revoked access, policy or model changes', t => {
+const applicationCI = `name: Application CI
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: pytest
+`;
+for (const [path, text, scenario] of [
+  ['payment.py', 'amount = 1', 'review'],
+  ['.github/workflows/application-ci.yml', applicationCI, 'review'],
+  ['.github/workflows/application-ci.yml', applicationCI, 'audit'],
+]) test(`trivial R3 ${path} ${scenario} uses both reviewers and still needs human approval`, t => {
   if (!runtime(t)) return;
-  const { pr, approval, run, file, policy, reviewBody } = fixture(t);
+  const { pr, run, file, approval } = fixture(t, path, text);
+  pr.labels = [{ name: 'risk:R3' }];
+  const result = run({ reviews: [], scenario });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.published, /complexity=trivial route=complex/);
+  assert.ok(result.stdout.includes(`  R3 ${path === 'payment.py' ? 'unlisted' : 'governance'}: ${path}\n`), result.stdout);
+  assert.equal(readFileSync(file('check'), 'utf8').trim(), '--check complex');
+  const calls = readFileSync(file('calls'), 'utf8').trim().split('\n').sort();
+  assert.deepEqual(calls, ['/bin/bash:1200000', 'codex:1200000']);
+  const { event, body } = JSON.parse(readFileSync(file('posted'), 'utf8'));
+  assert.equal(event, 'COMMENT');
+  const { clara_review: proof } = JSON.parse(body.match(/^```json-reconciliation\n(.+)$/m)[1]);
+  assert.equal(proof.complexity, 'trivial');
+  assert.equal(proof.route, 'complex');
+  const comment = { ...approval, state: 'COMMENTED', body };
+  assert.match(run({ reviews: [comment] }).published, /state=failure.*requires independent approval/);
+  if (path !== 'payment.py' && scenario === 'review') {
+    const race = run({ reviews: [], scenario: 'override' });
+    assert.match(race.stderr, /PR changed before review submission/);
+    assert.doesNotMatch(race.published, /state=success/);
+  }
+});
+
+test('hosted CI replay requires both models and rechecks approval, access, policy and model changes', t => {
+  if (!runtime(t)) return;
+  const { pr, approval, run, file, policy, reviewBody } = fixture(t, '.github/workflows/application-ci.yml',
+    applicationCI.replace('run: pytest', 'run: |\n          exit 0'));
   const head = pr.head.sha;
-  pr.labels = [{ name: 'risk:R3' }, { name: 'risk-override:R3' }];
+  pr.labels = [{ name: 'risk:R3' }];
   pr.commits = 1;
-  const comment = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'complex') };
+  const comment = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'trivial', 'complex') };
   const independent = { ...approval, id: 124, user: { type: 'User', login: 'carol' }, author_association: 'COLLABORATOR',
     submitted_at: '2026-12-10T10:01:00Z', body: 'Checked the rollout.' };
   const reviews = [comment, independent];
@@ -149,6 +205,9 @@ test('R3 replay picks up a racing approval and invalidates success on revoked ac
   save('identities', { data: { repository: { pullRequest: { commits: page([{ commit }]) } } } });
   save('activity', [[{ activity_type: 'branch_creation', before: '0'.repeat(40), after: head, actor: writer }]]);
   save('permission', { permission: 'write' });
+  // Reproduce the old R3 Codex-only receipt without minting one under the new policy.
+  const single = reviewBody('Human Review Required', 'R2', 'trivial', 'standard').replace('"risk":"R2"', '"risk":"R3"');
+  assert.match(run({ reviews: [{ ...comment, body: single }, independent] }).published, /state=pending.*audit mode/);
   assert.match(run({ reviews: [comment] }).published, /state=failure.*requires independent approval/);
   pr.commits = 2;
   assert.match(run({ reviews }).published, /state=failure.*Cannot verify R3 contributor identities/);
@@ -183,7 +242,7 @@ test('sole owner signs off through a live PR comment only after the current comp
   pr.labels = [{ name: 'risk:R3' }, { name: 'risk-override:R3' }];
   env.GITHUB_EVENT_NAME = 'issue_comment';
   env.GITHUB_ACTOR = owner.login;
-  const model = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'complex') };
+  const model = { ...approval, state: 'COMMENTED', body: reviewBody('Human Review Required', 'R3', 'trivial', 'complex') };
   const signed = { id: 321, node_id: 'IC_321', user: owner, author_association: 'OWNER', performed_via_github_app: null,
     body: `/headgate approve ${pr.head.sha}`, created_at: '2026-12-10T10:01:00Z', updated_at: '2026-12-10T10:01:00Z' };
   const save = (comments, name = 'comments') => writeFileSync(file(name), JSON.stringify([comments]));
