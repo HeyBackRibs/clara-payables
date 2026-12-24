@@ -48,15 +48,23 @@ _MESSAGES = {
 }
 
 
-def _event(conn, company, name, payload, key=None, *, at=None):
+def _event(conn, company, name, payload, key=None, *, at=None, batch_id=None):
     event_id = uuid4()
     if name == "ap_bill_validation_rejected":
         key = f"{payload['draft_id']}:{payload['boundary']}:{event_id}"
     conn.execute(
         """INSERT INTO public.outbox_events
-               (event_id, company_id, event_name, business_key, occurred_at_sp, payload)
-           VALUES (%s, %s, %s, %s, coalesce(%s, CURRENT_TIMESTAMP), %s)""",
-        (event_id, company, name, f"{company}:{key or event_id}", at, Jsonb(payload)),
+               (event_id, company_id, event_name, business_key, occurred_at_sp, payload, batch_id)
+           VALUES (%s, %s, %s, %s, coalesce(%s, CURRENT_TIMESTAMP), %s, %s)""",
+        (
+            event_id,
+            company,
+            name,
+            f"{company}:{key or event_id}",
+            at,
+            Jsonb(payload),
+            batch_id,
+        ),
     )
 
 
@@ -105,8 +113,11 @@ def _audit(
     requested=None,
     effective=None,
     version=None,
+    batch_id=None,
 ):
-    if action in ("lookup", "upload", "quote"):
+    if action == "batch_review":
+        boundary = "selection"
+    elif action in ("lookup", "upload", "quote"):
         boundary = "validation"
     elif action in ("start", "save", "cancel", "discard"):
         boundary = "capture"
@@ -119,12 +130,12 @@ def _audit(
                (audit_id, company_id, payment_id, draft_id, boundary, decided_at_sp, rail_classification,
                 accepted, rejection_code, action, ap_payment_execution_enabled,
                 ap_pix_rail_enabled, ap_scheduled_payments_enabled,
-                requested_date, effective_settlement_date, calendar_version, actor_user_id)
+                requested_date, effective_settlement_date, calendar_version, actor_user_id, batch_id)
            SELECT %s, c.company_id, %s, d.draft_id, %s, coalesce(%s, CURRENT_TIMESTAMP), %s, %s, %s, %s,
                   coalesce(g.ap_payment_execution_enabled, false) AND c.ap_payment_execution_enabled,
                   c.ap_pix_rail_enabled,
                   coalesce(g.ap_scheduled_payments_enabled, false) AND c.ap_scheduled_payments_enabled,
-                  %s, %s, %s, %s
+                  %s, %s, %s, %s, %s
            FROM public.companies c LEFT JOIN public.global_flags g ON true
            LEFT JOIN public.payment_drafts d ON d.company_id = c.company_id
                AND (d.requester_user_id = %s OR d.payment_id = %s) AND d.draft_id = %s
@@ -142,6 +153,7 @@ def _audit(
             effective,
             version,
             user,
+            batch_id,
             user,
             payment_id,
             draft_id,
@@ -165,7 +177,7 @@ def _requested_date(today: date) -> tuple[date, bool]:
     return selected, True
 
 
-def _quote_event(conn, company, draft_id, quote, at):
+def _quote_event(conn, company, draft_id, quote, at, *, batch_id=None):
     _event(
         conn,
         company,
@@ -184,6 +196,7 @@ def _quote_event(conn, company, draft_id, quote, at):
         },
         quote["quote_id"],
         at=at,
+        batch_id=batch_id,
     )
 
 
