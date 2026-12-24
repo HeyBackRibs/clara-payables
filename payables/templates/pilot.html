@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
+<title>{{ data.source }} · Clara Payables</title>
+<style>
+/* Hallmark · pre-emit critique: P5 H5 E4 S5 R5 V4 */
+{{ tokens|safe }}
+html,body{overflow-x:clip}body{color:var(--color-ink);background:var(--color-paper);margin:0;font:0.95rem/1.5 var(--font-body);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,header div{max-width:64rem;margin:auto;padding:var(--space-lg) clamp(1rem,4vw,3rem)}header{background:var(--color-sidebar);color:var(--color-paper)}header small{color:var(--color-highlight)}
+h1,h2,h3{font-family:var(--font-display);line-height:1.2;letter-spacing:-.025em}h1{margin:.5rem 0}h2{margin-top:2rem}main>h2:first-child{margin-top:0}p{color:var(--color-muted)}
+details,dt,dd{border-top:1px solid var(--color-rule);padding:.7rem 0}summary{cursor:pointer;color:var(--color-action);font-weight:600}summary:focus-visible{outline:2px solid var(--color-accent)}
+dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin:.5rem 0}dd{margin:0;text-align:right;font-weight:600}b{color:var(--color-action)}small{font-size:.85rem}em{font-style:normal;color:var(--color-amber)}
+.week{display:grid;grid-template-columns:repeat(13,minmax(0,1fr));gap:.4rem;list-style:none;padding:0}.week li{background:var(--color-soft);padding:.6rem .3rem;text-align:center;border-radius:var(--radius-control)}.week strong{display:block;font-size:1.15rem}
+@media(max-width:52rem){.week{grid-template-columns:repeat(auto-fit,minmax(4rem,1fr))}}
+</style>
+{% macro value(x,unit='') %}{% if x==unknown %}<em>Unavailable</em>{% elif x is boolean %}{{ 'Met' if x else 'Missed' }}{% else %}{{ x }}{{ unit }}{% endif %}{% endmacro %}
+{% macro amount(x) %}{% if x==unknown %}{{ value(x) }}{% else %}R$ {{ '{:,}'.format(x // 100).replace(',', '.') }},{{ '%02d'|format(x % 100) }}{% endif %}{% endmacro %}
+{% macro shares(a) %}
+<dl>{% for name,measure in [('Total observed',a.observed),('Eligible rail',a.eligible)] %}
+<dt>{{ name }}</dt><dd>{{ value(measure.share_pct,'%') }}</dd>
+<dt>Clara principal / due principal</dt><dd>{{ amount(measure.paid_centavos) }} / {{ amount(measure.due_centavos) }}</dd>
+{% endfor %}</dl>
+<ol class="week" aria-label="Active companies by settlement week">{% for w in a.weekly %}<li><small>{{ w.start[5:] }}</small><strong>{{ value(w.active) }}</strong><small>{{ value(w.active_pct,'%') }}</small></li>{% endfor %}</ol>
+{% endmacro %}
+<header><div><small>Clara Conta · Internal reporting</small><h1>{{ data.source }}</h1>{{ data.start }} – {{ data.through }} · São Paulo</div></header>
+<main>
+{% if data.companies is defined %}
+<h2>Pilot adoption</h2><p>{{ data.companies }} companies · {{ data.quarantined_rows }} quarantined rows</p>
+{% if data.adoption==unknown %}<p>Insufficient data. Load a clean 40-company snapshot covering this 90-day window. Declared ending date: {{ value(data.snapshot_through) }}.</p>
+{% else %}
+<p>{{ data.bills }} bills and {{ data.attempts }} attempts in the import. Other-bank payments count only in due principal. The eligible view requires verified historical Pix permissions.</p>
+<h3>Share of wallet and weekly activity</h3>
+{{ shares(data.adoption) }}
+<p>Active companies by week starting MM-DD. Target: 32 of 40. Final week: six days.</p>
+<details><summary>Segments and external file use</summary>{% for group,figures in data.groups.items() %}<h3>{{ group|capitalize }} · {{ figures.companies }}</h3>{{ shares(figures) }}{% endfor %}</details>
+<details><summary>Request themes</summary><p>Keyword matches in the period. A note can count in more than one theme.</p><dl>{% for name,count in data.themes.items() %}<dt>{{ name }}</dt><dd>{{ count }}</dd>{% endfor %}</dl></details>
+{% endif %}{% endif %}
+<h2>Drafts and approval</h2>
+{% if data.workflow==unknown %}<p>Insufficient event coverage. Payment attempts alone do not measure abandoned drafts or approval time.</p>
+{% else %}
+<p>Starts by week · 80% conversion target · 8 business hours or less for approval.</p>
+{% for w in data.workflow %}
+<details><summary>{{ w.start }} · {{ w.submitted }} of {{ w.starts }} submitted · {{ value(w.conversion_pct,'%') }}</summary>
+<dl><dt>Conversion target</dt><dd>{{ value(w.conversion_target_met) }}</dd>
+<dt>Approval target</dt><dd>{{ value(w.approval_target_met) }}</dd>
+<dt>Drafts with uploads</dt><dd>{{ value(w.uploaded) }}</dd>
+{% if w.by_source is mapping %}{% for source,row in w.by_source.items() %}<dt>{{ source|capitalize }} · submitted / started</dt><dd>{{ row.submitted }} / {{ row.starts }}</dd>{% endfor %}{% else %}<dt>Source breakdown</dt><dd>Unavailable</dd>{% endif %}
+<dt>Median approval</dt><dd>{{ value(w.median_hours,' h') }}</dd><dt>Pending · Rejected · Canceled</dt><dd>{{ value(w.pending) }} · {{ value(w.rejected) }} · {{ value(w.canceled) }}</dd></dl></details>
+{% endfor %}{% endif %}
+{% if data.economics is defined and data.economics is mapping %}
+<h2>Pilot economics</h2><p>Settled TPV counts original principal, not charges. The settlement window is independent of due dates. Missing inputs are not zero.</p>
+<dl>{% for name,metric in data.economics.items() %}{% if metric is mapping %}{% for rail,part in metric.items() %}<dt>{{ rail|capitalize }} settlements</dt><dd>{{ part.count }} · {{ value(part.pct,'%') }}</dd>{% endfor %}{% else %}<dt>{{ name|replace('_brl',' (BRL)')|replace('_',' ')|replace('tpv','TPV')|replace('cogs','COGS') }}</dt><dd>{{ value(metric) }}</dd>{% endif %}{% endfor %}</dl>
+{% endif %}
+<p><small>As of {{ data.as_of }} · No payment controls</small></p></main></html>

@@ -424,6 +424,71 @@ invalid rows such as unknown enum values, and reports row counts and centavos
 for reconciliation. Imports grant no login access and create no operational
 payments. Never commit real credentials or pilot data.
 
+### Internal pilot reporting
+
+Use a **fresh, dedicated** local database for each read-only snapshot. Never
+point the customer demo at it. `import-history` also accepts the provided
+seven-file BRL layout. Naive times in that layout are Brasília local time;
+the provisional `*_at_sp` format still requires an offset. Reconcile the
+reported accepted and quarantined rows and centavos before using the figures.
+
+```sh
+uv run python -m payables init
+uv run python -m payables import-history data --through 2026-10-31
+uv run python -m payables pilot-report --through 2026-10-31 --html > /tmp/clara-pilot.html
+```
+
+Only declare `--through` on import if the source covers all 90 days ending
+on that completed São Paulo day. Omitting it allows inspection but not
+measurement. Reports require the same end date, a clean seven-file import
+and matching stored row counts. Use a fresh database for a new snapshot.
+
+Open the offline HTML locally or omit `--html` for JSON. Share follows bills due in that
+window, with external settlements only in the denominator. Activity and
+principal TPV follow settlement dates. `settled_tpv_brl` uses original principal
+as defined by the [measurement contract](artifacts/current-mvp/instrumentation-spec.md#pilot-economics);
+`gross_settled_volume_brl` uses the actual amount paid including charges.
+Current outcomes reflect the loaded snapshot,
+not a reconstruction of an earlier export. No raw requests or identifiers
+belong in a report. Never commit pilot files, reports or supplemental inputs.
+
+`INSUFFICIENT_DATA` means the input is missing, ambiguous or incomplete,
+not zero. Do not infer Pix eligibility from payment history or an operational
+flag. The read-only report needs 40 companies and no quarantine. Request
+themes are non-exclusive keyword matches, not verified customer intent.
+
+Pass `--evidence path.json` only for independently verified, complete inputs
+for that same snapshot. Supply only the sections available. Use integer
+centavos and basis points, ISO dates and offset timestamps. Arrays use
+`company_id` on each row:
+
+- `entitlements`: `date` and boolean `enabled` for historical Pix on each due date.
+- `events`: supply `event_id`, `company_id`, `occurred_at_sp`, `event_name`,
+  `batch_id` for members, and [event properties](artifacts/current-mvp/instrumentation-spec.md#event-taxonomy)
+  in `payload`. Supply complete histories, including starts before the window.
+  `cancellations` records `payment_id` and `canceled_at_sp` before approval.
+  Use verified records only: duplicate IDs must agree, even outside the period.
+  Missing provider hours block turnaround, never replaced by the boleto cutoff.
+  Only `one_approver` requests measure turnaround. A historical `two_approvers`
+  submission can count towards conversion without authorizing that policy here.
+  A submitted draft uses its bill source. Until submission the breakdown uses
+  `upload` if a file was uploaded, otherwise `unselected`, even after a quote.
+- `ledger`: `entry_id`, `payment_id` (null for funding), `entry_type`,
+  `created_at_sp`, `amount_centavos`, including opening funding. `snapshots`:
+  daily 23:59 `at_sp`, `posted_centavos`, `active_holds_centavos`,
+  `available_centavos`, `prefund_centavos` attributable to payables.
+- `costs`: one `cost_event_id`, `component`, `source_ref`, `incurred_at_sp`
+  and `amount_centavos` per charge, including unsuccessful work. Include
+  `attribution_bps`, `annual_spread_bps`, `recurring_centavos` and
+  `build_centavos` at the top level for measured contributions. Do not
+  substitute the [illustrative scenarios](artifacts/current-mvp/pnl-model.md).
+
+In the **separate demo database**, run `uv run python -m payables publish`
+until no events remain. Then use `pilot-report --through YYYY-MM-DD --workspace`
+to inspect only the demo's draft funnel and approvals. Repeat publication after
+interruption; delivery does not initiate payments. Missing deliveries or
+quarantined events block the view. This is not evidence of pilot adoption.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
