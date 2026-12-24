@@ -1,6 +1,6 @@
 import argparse
 import json
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -10,6 +10,8 @@ from .app import create_app
 from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
+from .pilot import html_report, read_evidence, report
+from .publisher import publish
 from .recovery import RecoveryError, sweep
 from .scheduler import run_due
 from .seed import seed
@@ -27,10 +29,35 @@ def main() -> None:
     )
     commands.add_parser("snapshot", help="Record the 23:59 São Paulo balance if due")
     commands.add_parser("import-history").add_argument("directory", type=Path)
+    commands.add_parser("publish", help="Deliver one page of local outbox events")
+    pilot = commands.add_parser("pilot-report", help="Read-only 90-day internal report")
+    pilot.add_argument("--through", type=date.fromisoformat, required=True)
+    pilot.add_argument("--html", action="store_true")
+    source = pilot.add_mutually_exclusive_group()
+    source.add_argument("--workspace", action="store_true")
+    source.add_argument("--evidence", type=Path)
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
     try:
+        if args.command == "publish":
+            print(f"Acknowledged {publish()} events.")
+            return
+        if args.command == "pilot-report":
+            try:
+                evidence = read_evidence(args.evidence) if args.evidence else None
+                with connect() as conn:
+                    result = report(
+                        conn, args.through, workspace=args.workspace, evidence=evidence
+                    )
+            except (TypeError, ValueError, KeyError, OverflowError, OSError):
+                parser.error(
+                    "Check the reporting window, local database and evidence inputs."
+                )
+            print(
+                html_report(result) if args.html else json.dumps(result, sort_keys=True)
+            )
+            return
         if args.command == "schedule":
             run_due()
             return

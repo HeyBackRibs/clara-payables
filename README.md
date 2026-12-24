@@ -424,6 +424,57 @@ invalid rows such as unknown enum values, and reports row counts and centavos
 for reconciliation. Imports grant no login access and create no operational
 payments. Never commit real credentials or pilot data.
 
+### Internal pilot reporting
+
+Use a **fresh, dedicated** local database for each read-only snapshot. Never
+point the customer demo at it. `import-history` also accepts the provided
+seven-file BRL layout. Naive times in that layout are Brasília local time;
+the provisional `*_at_sp` format still requires an offset. Reconcile the
+reported accepted and quarantined rows and centavos before using the figures.
+
+```sh
+uv run python -m payables init
+uv run python -m payables import-history data
+uv run python -m payables pilot-report --through 2026-10-31 --html > /tmp/clara-pilot.html
+```
+
+Open the offline HTML locally or omit `--html` for JSON. Use the final
+covered day of a complete 90-day export. Share follows bills due in that
+window, with external settlements only in the denominator. Activity and
+TPV follow settlement dates. Current outcomes reflect the loaded snapshot,
+not a reconstruction of an earlier export. No raw requests or identifiers
+belong in a report. Never commit pilot files, reports or supplemental inputs.
+
+`INSUFFICIENT_DATA` means the input is missing, ambiguous or incomplete,
+not zero. Do not infer Pix eligibility from payment history or an operational
+flag. The read-only report needs 40 companies and no quarantine. Request
+themes are non-exclusive keyword matches, not verified customer intent.
+
+Pass `--evidence path.json` only for independently verified, complete inputs
+for that same snapshot. Supply only the sections available. Use integer
+centavos and basis points, ISO dates and offset timestamps. Arrays use
+`company_id` on each row:
+
+- `entitlements`: `date` and boolean `enabled` for historical Pix on each due date.
+- `events`: the [event envelope and properties](artifacts/current-mvp/instrumentation-spec.md#event-taxonomy)
+  under `payload`; `cancellations`: `payment_id`, `canceled_at_sp` before approval.
+  Missing provider hours block turnaround, never replaced by the boleto cutoff.
+- `ledger`: `entry_id`, `payment_id` (null for funding), `entry_type`,
+  `created_at_sp`, `amount_centavos`, including opening funding. `snapshots`:
+  daily 23:59 `at_sp`, `posted_centavos`, `active_holds_centavos`,
+  `available_centavos`, `prefund_centavos` attributable to payables.
+- `costs`: one `cost_event_id`, `component`, `source_ref`, `incurred_at_sp`
+  and `amount_centavos` per charge, including unsuccessful work. Include
+  `attribution_bps`, `annual_spread_bps`, `recurring_centavos` and
+  `build_centavos` at the top level for measured contributions. Do not
+  substitute the [illustrative scenarios](artifacts/current-mvp/pnl-model.md).
+
+In the **separate demo database**, run `uv run python -m payables publish`
+until no events remain. Then use `pilot-report --through YYYY-MM-DD --workspace`
+to inspect only the demo's draft funnel and approvals. Repeat publication after
+interruption; delivery does not initiate payments. Missing deliveries or
+quarantined events block the view. This is not evidence of pilot adoption.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
