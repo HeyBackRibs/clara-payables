@@ -1,3 +1,6 @@
+import re
+
+
 def _refused(db, response, error, reviews):
     assert (response.status_code, response.json["error"]) == (409, error)
     assert (
@@ -37,14 +40,37 @@ def test_registry_recovery_does_not_complete_an_incomplete_review(run, db):
     _refused(db, response, "REVIEW_REQUIRED", [(bid, "DRAFT", False)])
 
 
+def _assert_actionable(page, bid):
+    assert page.status_code == 200 and "out of date" not in page.text
+    button = re.search(r'<button[^>]*id="submit-batch"[^>]*>', page.text)
+    assert button and f'data-batch="{bid}"' in button[0] and "disabled" not in button[0]
+
+
+def test_refusal_on_unselected_bill_does_not_stale_saved_review(run, db):
+    bid = run.review(ids=("bill-1",))
+    db.execute("""INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
+                  VALUES ('clara-demo','bill-2','INVALID_PAYEE_DATA')""")
+    db.commit()
+    _assert_actionable(run.client.get("/weekly"), bid)
+
+
 def test_refusal_before_code_invalidates_saved_review_without_issuing_otp(run, db):
     bid = run.review()
+    page = run.client.get("/weekly")
+    _assert_actionable(page, bid)
+    assert "R$ 200,00" in page.text
     db.execute("""INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
                   VALUES ('clara-demo','bill-1','INVALID_PAYEE_DATA')""")
     db.commit()
-    # Reading a saved snapshot must not call the registry or inspect its fault controls.
-    run.client.get("/weekly")
+    # The registry can report availability for display without a new quote or authorization.
+    page = run.client.get("/weekly")
+    assert page.status_code == 200 and "out of date" in page.text
+    assert 'id="submit-batch"' not in page.text and "Submit Batch" not in page.text
+    assert "review-total" not in page.text and "R$ 200,00" not in page.text
     assert db.execute("SELECT count(*) FROM registry_quotes").fetchone() == (2,)
+    assert not db.execute("SELECT 1 FROM payment_otp").fetchone()
+
+    # An older tab can still request a code directly.
     denied = run.post(f"/batches/{bid}/code", action="submit")
     _refused(db, denied, "INVALID_PAYEE_DATA", [(bid, "DRAFT", True)])
     assert denied.json["review_required"]

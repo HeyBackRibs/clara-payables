@@ -355,6 +355,9 @@ def _saved(conn, company, user, start, now, choices):
                     None,
                 )
             )
+    # An incomplete review already shows its individual refusals and valid siblings.
+    if not stale and batch["total_centavos"] is not None:
+        stale = not registry.quotes_available(conn, company, list(quotes))
     batch.update(stale=stale, quotes=quotes, version=version)
     if stale:
         batch["total_centavos"] = None
