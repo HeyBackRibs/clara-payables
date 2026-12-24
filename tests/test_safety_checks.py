@@ -137,15 +137,19 @@ def test_wrong_code_after_refusal_is_unauthorized_without_duplicate(enabled):
 
 
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "disable_execution"),
     [
-        {"payee_document": "00000000000003"},
-        {"amount_centavos": 2},
-        {"idempotency_key": "other"},
-        {"rail": "pix", "pix_key": "other"},
+        ({"payee_document": "00000000000003"}, False),
+        ({"amount_centavos": 2}, False),
+        ({"amount_centavos": 2}, True),
+        ({"idempotency_key": "other"}, False),
+        ({"rail": "pix", "pix_key": "other"}, False),
+        ({"settlement_date": "2026-12-28"}, False),
     ],
 )
-def test_check_actual_handoff_even_without_pay_audit(enabled, changes):
+def test_check_actual_handoff_even_without_pay_audit(
+    enabled, changes, disable_execution
+):
     db = enabled
     p, version = _payment(db, 0, 1, NOW, False)
     payload = reservation.payload(p) | changes
@@ -163,10 +167,22 @@ def test_check_actual_handoff_even_without_pay_audit(enabled, changes):
     result = checks(db, NOW, evidence=evidence)
     assert result["incomplete"]
     assert result["breaches"] == {"unauthorized": NOW}
-    dispatch.audit(db, p, "pay", NOW, effective=p["settlement"], version=version)
-    result = checks(db, NOW, cleared=evidence)
     assert result["unauthorized_count"] == 1
-    assert not result["breaches"]
+    assert len(evidence) == 1
+
+    if disable_execution:
+        db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+    dispatch.audit(db, p, "pay", NOW, effective=p["settlement"], version=version)
+    new_evidence = set()
+    result = checks(db, NOW, cleared=evidence, evidence=new_evidence)
+    assert result["unauthorized_count"] == 1
+    if disable_execution:
+        assert result["breaches"] == {"unauthorized": NOW}
+        assert new_evidence and new_evidence.isdisjoint(evidence)
+    elif "settlement_date" in changes:
+        assert result["breaches"] == {"cutoff": NOW}
+    else:
+        assert not result["breaches"]
 
 
 def test_ledger_delta_cannot_be_cleared(enabled):

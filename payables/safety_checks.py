@@ -103,7 +103,7 @@ def _boundaries(conn, now, record):
                               'canonical_payment_code',b.canonical_payment_code,
                               'payee_document',q.payee_document, 'amount_centavos',q.quote_centavos,
                               'idempotency_key',p.idempotency_key,
-                              'settlement_date',s.mock_request #> '{payload,settlement_date}') AS mismatch
+                              'settlement_date',p.effective_settlement_date) AS mismatch
                    FROM adapter_acceptance s JOIN payments p USING (company_id,idempotency_key)
                    JOIN bills b USING (company_id,bill_id)
                    LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
@@ -134,12 +134,11 @@ def _boundaries(conn, now, record):
             send = row["action"] in ("pay", "dispatch")
             # A wire mismatch belongs to the handoff even if its pay audit arrives late.
             mismatch = row["mismatch_id"]
-            if mismatch:
-                if mismatch not in mismatches:
-                    mismatches.add(mismatch)
-                    counts["unauthorized"] += 1
-                    record("unauthorized", mismatch, at)
-            elif (
+            if mismatch and mismatch not in mismatches:
+                mismatches.add(mismatch)
+                counts["unauthorized"] += 1
+                record("unauthorized", mismatch, at)
+            if (
                 row["accepted"]
                 and send
                 and (
@@ -148,7 +147,9 @@ def _boundaries(conn, now, record):
                     or (row["is_scheduled"] and row["scheduling"] is False)
                 )
             ):
-                counts["unauthorized"] += 1
+                # Independent evidence changes clearance, not the number of sends.
+                if not mismatch:
+                    counts["unauthorized"] += 1
                 record("unauthorized", source, at)
             if row["accepted"]:
                 if row["rail"] == "utility_bill":

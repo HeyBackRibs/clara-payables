@@ -500,6 +500,17 @@ quarantined events block the view. This is not evidence of pilot adoption.
 
 ## Payment safety and rollback
 
+Before upgrading a populated workspace to migration 030, stop all writers,
+reconcile in-flight payments and back up the database and original provider
+calendar. `init` restores decision evidence only if the original calendar
+version matches every consulted day. If it cannot verify the historical
+calendar, it aborts the upgrade. Restore the exact original calendar from
+backup and retry. If versions conflict or evidence is absent (including an
+old missing-calendar refusal), preserve the old workspace and its logs for
+reconciliation and initialize a **separate, empty demo database**. Do not
+copy payment instructions, edit audit history or reset migration records.
+Later calendar edits never re-score prior decisions.
+
 In the local rehearsal database, start **two separate supervised processes**
 before enabling any payment path. Both read committed sources, not analytics.
 Run recovery separately even when execution is paused.

@@ -5,9 +5,11 @@ from pathlib import Path
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
+from .calendar import resolve
+
 
 class LegacyWorkspaceError(Exception):
-    """Recorded migrations predate the public-only workspace."""
+    """An upgrade needs operator intervention before activation."""
 
 
 def connect(dsn: str | None = None) -> psycopg.Connection:
@@ -55,6 +57,34 @@ def lock_flags(conn: psycopg.Connection, company: str) -> tuple[bool, bool]:
     return master[0] and allowed[0], master[1] and allowed[1]
 
 
+def _restore_calendar_evidence(conn):
+    # The new trigger holds off concurrent audit writers until this upgrade commits.
+    rows = conn.execute("""
+        SELECT audit_id, requested_date, decided_at_sp, calendar_version
+        FROM public.boundary_audit_logs
+        WHERE company_id='clara-demo' AND rail_classification='boleto'
+          AND boundary NOT IN ('import','history') AND action NOT IN ('import','reconcile')
+          AND (calendar_version IS NOT NULL OR rejection_code='CALENDAR_UNAVAILABLE'
+               OR (accepted AND action IN ('quote','submit','approve','submit_code','approve_code',
+                    'batch_submit_code','batch_approve_code','reserve','schedule','retry',
+                    'dispatch','pay','batch_review','batch_retry')))
+    """)
+    for audit, requested, at, original in rows:
+        error = "Cannot verify historical calendar. Restore the original provider calendar or see README.md before upgrading."
+        if not requested or not original:
+            raise LegacyWorkspaceError(error)
+        try:
+            expected, version = resolve(conn, requested, at)
+        except ValueError as exc:
+            raise LegacyWorkspaceError(error) from exc
+        if version != original:
+            raise LegacyWorkspaceError(error)
+        conn.execute(
+            "INSERT INTO public.safety_calendar (audit_id,expected_date) VALUES (%s,%s)",
+            (audit, expected),
+        )
+
+
 def migrate(conn: psycopg.Connection) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('payables.migrations'))")
     conn.execute(
@@ -77,6 +107,8 @@ def migrate(conn: psycopg.Connection) -> None:
     for path in sorted(directory.glob("*.sql")):
         if path.name not in applied:
             conn.execute(path.read_text(encoding="utf-8"))
+            if path.name == "030_calendar_evidence.sql":
+                _restore_calendar_evidence(conn)
             conn.execute(
                 "INSERT INTO public.schema_migrations VALUES (%s)", (path.name,)
             )

@@ -135,7 +135,9 @@ def test_rollback_matrix(
         assert not worker.done()
         resume.set()
         assert worker.result(timeout=5)["superseded"]
-    expected = ["duplicate", "unauthorized"] if trigger == "duplicate" else [trigger]
+    expected = [trigger]
+    if trigger in ("duplicate", "cutoff"):
+        expected.append("unauthorized")
     assert result["breaches"] == expected and result["breach_at_sp"] == breach
     assert result["master_within_deadline"]
     assert db.execute(
