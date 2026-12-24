@@ -6,7 +6,7 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, batches, dispatch, safety, weekly
+from . import approvals, batches, dispatch, reconciliation, safety, weekly
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
@@ -181,6 +181,7 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.route("/", methods=["GET", "POST"])
     @app.get("/account", endpoint="account")
+    @app.get("/account/reconciliation.csv", endpoint="reconciliation_csv")
     def workspace() -> ResponseReturnValue:
         if "company_id" not in session:
             return redirect("/login")
@@ -188,6 +189,8 @@ def create_app(dsn: str | None = None) -> Flask:
         with connect(dsn) as conn:
             # Membership, KPIs, rows and the view event must describe the same snapshot.
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            if request.endpoint == "reconciliation_csv":
+                conn.execute("SET TRANSACTION READ ONLY")
             member = conn.execute(
                 """
                 SELECT c.name, u.email, u.role,
@@ -204,6 +207,10 @@ def create_app(dsn: str | None = None) -> Flask:
                 session.clear()
                 return redirect("/login")
             name, email, role, schedule_enabled = member
+            if request.endpoint == "reconciliation_csv":
+                if role != "admin":
+                    abort(403)
+                return reconciliation.download(conn, _COMPANY)
             values = balance(conn, _COMPANY)
             if account:
                 values["entries"] = entries(conn, _COMPANY)

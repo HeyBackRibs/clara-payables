@@ -133,10 +133,11 @@ def valid_binding(conn, b, *, before_send=False):
                 live.type=q.rail AND NOT live.is_historical_import
                 AND live.payee_document=q.payee_document AND live.due_date=q.due_date
                 AND live.amount_centavos=q.principal_centavos
+                AND coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
                 AND live.daily_interest_centavos=q.daily_interest_centavos
-                AND (q.settlement_date<=q.due_date OR (
-                    coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
-                    AND live.fine_centavos=q.fine_centavos))
+                AND coalesce(q.charge_from,q.due_date)=public.boleto_charge_date(q.due_date,q.settlement_date)
+                AND (q.settlement_date<=coalesce(q.charge_from,q.due_date)
+                    OR live.fine_centavos=q.fine_centavos)
             ))) IS TRUE)
         FROM payments p JOIN payment_batches b USING (company_id,batch_id)
         JOIN bills live USING (company_id,bill_id)
@@ -332,14 +333,16 @@ def _recheck(conn, b, rows, user, now, version):
             "batch_id": b["batch_id"],
             "payment_id": q["pid"],
             "draft_id": q["draft_id"],
+            "review_quote_id": q["quote_id"],
             "requested": b["requested_date"],
             "settlement": b["effective_settlement_date"],
             "scheduled": b["is_scheduled"],
         }
         try:
-            fresh.append(
-                authorization.requote(conn, member, q["live"], user, now, version)
-            )
+            quote = authorization.requote(conn, member, q["live"], user, now, version)
+            if quote["terms_changed"]:
+                failures.append("AMOUNT_CHANGED")
+            fresh.append(quote)
         except DecisionError as exc:
             failures.append(str(exc))
     if failures:
@@ -552,7 +555,7 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
         or q["live"]["daily_interest_centavos"] != q["daily_interest_centavos"]
         or q["live"]["due_date"] != q["due_date"]
         or (
-            q["due_date"] < q["settlement_date"]
+            (q["charge_from"] or q["due_date"]) < q["settlement_date"]
             and q["live"]["fine_centavos"] != q["fine_centavos"]
         )
         for q in rows
@@ -812,7 +815,7 @@ def handle(conn, company, bid, op):
                     "INVALID_PAYEE_DATA",
                     "REGISTRY_TIMEOUT",
                     "PROVIDER_INTERNAL_ERROR",
-                    "LATE_TERMS_UNKNOWN",
+                    "DUE_CALENDAR_UNAVAILABLE",
                     "QUOTE_OUT_OF_RANGE",
                 )
             )
@@ -827,6 +830,7 @@ def handle(conn, company, bid, op):
             "EXECUTION_PAUSED_BY_FLAG",
             "SCHEDULING_DISABLED",
             "CALENDAR_UNAVAILABLE",
+            "DUE_CALENDAR_UNAVAILABLE",
             "BILL_UNAVAILABLE",
             "AMOUNT_CHANGED",
         ):

@@ -1,0 +1,190 @@
+import pytest
+
+TYPED = "00190000330000000000000000000000116700000001999"
+SATURDAY = "00190000330000000000000000000000716720000010001"
+QUOTE = "/mock-registry/boletos/quote"
+
+
+def _save(run, draft, code, amount, due):
+    saved = run.post(
+        f"/drafts/{draft}/save",
+        payment_code=code,
+        amount=amount,
+        due_date=due,
+        payee_name="Gráfica Ipê",
+        payee_document="00000000000004",
+    )
+    assert saved.status_code == 200, saved.text
+    return saved.json
+
+
+def _paid_once(db, sends, pid, principal, fine, interest, total):
+    assert sends == [total]
+    assert db.execute(
+        """SELECT entry_type, amount_centavos FROM ledger_entries
+           WHERE payment_id=%s ORDER BY entry_type""",
+        (pid,),
+    ).fetchall() == [("DEBIT", total), ("HOLD", total)]
+    assert db.execute(
+        """SELECT status, principal_centavos, fine_centavos, interest_centavos,
+                  registry_quote_centavos FROM reconciliation_logs
+           WHERE payment_id=%s ORDER BY status""",
+        (pid,),
+    ).fetchall() == [
+        (status, principal, fine, interest, total)
+        for status in ("CLAIM_ACQUIRED", "CONFIRMED_PAID", "DISPATCH_STARTED")
+    ]
+
+
+@pytest.mark.parametrize(
+    "verified, fine, daily, interest, total",
+    [(False, 40, 1, 4, 2043), (True, 0, 0, 0, 1999)],
+)
+def test_overdue_typed_boleto_pays_registry_terms_once(
+    run, db, sends, verified, fine, daily, interest, total
+):
+    run.policy("none")
+    run.now = run.now.replace(day=28)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=TYPED)
+    assert lookup.json["bill"] is None
+    saved = _save(run, draft, TYPED, "19,99", "2026-12-24")
+    if verified:
+        db.execute(
+            "UPDATE bills SET late_terms_verified=true WHERE bill_id=%s",
+            (saved["bill_id"],),
+        )
+        db.commit()
+    review = {"draft_id": draft, "canonical_payment_code": TYPED, "timing": "now"}
+    forged = run.post(QUOTE, **review, fine_centavos="1", daily_interest_centavos="9")
+    assert (forged.status_code, forged.json["error"]) == (400, "INVALID_FORM")
+    quote = run.post(QUOTE, **review).json
+    assert (quote["days_late"], quote["quote_centavos"]) == (4, str(total))
+    assert db.execute(
+        """SELECT late_terms_verified, fine_centavos, daily_interest_centavos
+           FROM bills WHERE bill_id=%s""",
+        (saved["bill_id"],),
+    ).fetchone() == (True, fine, daily)
+    pid = saved["payment_id"]
+    otp = run.post(
+        f"/payments/{pid}/code", action="submit", quote_id=quote["quote_id"]
+    ).json
+    assert not sends
+    for _ in range(2):
+        paid = run.post(
+            f"/payments/{pid}/confirm",
+            action="submit",
+            challenge_id=otp["challenge_id"],
+            code=otp["mock_code"],
+        )
+        assert paid.json["status"] == "PAID"
+    _paid_once(db, sends, pid, 1999, fine, interest, total)
+
+
+@pytest.fixture
+def saturday_approval(run, db, sends):
+    run.now = run.now.replace(day=28)
+    draft = run.post("/drafts").json["draft_id"]
+    upload = run.client.post(
+        f"/drafts/{draft}/upload",
+        data=f"<boleto><payment_code>{SATURDAY}</payment_code></boleto>".encode(),
+        headers={"X-CSRF-Token": "private-batch-token", "X-File-Extension": ".xml"},
+    )
+    assert upload.status_code == 200, upload.text
+    assert upload.json["bill"] is None
+    saved = _save(run, draft, SATURDAY, "100,01", "2026-12-26")
+    bid = run.review([saved["bill_id"]], requested="2026-12-28", week="2026-12-21")
+    assert db.execute(
+        """SELECT b.source, b.fine_centavos, b.daily_interest_centavos,
+                  q.due_date::text, q.charge_from::text, q.settlement_date::text,
+                  q.fine_centavos, q.interest_centavos, q.quote_centavos
+           FROM bills b JOIN registry_quotes q USING (company_id, bill_id)
+           WHERE q.batch_id=%s AND NOT q.is_recheck""",
+        (bid,),
+    ).fetchall() == [
+        ("upload", 200, 3, "2026-12-26", "2026-12-28", "2026-12-28", 0, 0, 10001)
+    ]
+    pending = run.confirm(bid, run.code(bid)).json
+    assert pending["status"] == "PENDING_APPROVAL"
+    assert pending["total_centavos"] == "10001"
+    run.login("approver")
+    form = run.code(bid, "approve")
+    assert not sends
+    return bid, form, saved["payment_id"]
+
+
+def test_uploaded_saturday_bill_settles_on_time_in_printed_week_run(
+    run, db, sends, saturday_approval
+):
+    bid, form, pid = saturday_approval
+    for _ in range(2):
+        result = run.confirm(bid, form).json
+        assert (result["status"], result["paid_centavos"]) == ("SETTLED", "10001")
+    _paid_once(db, sends, pid, 10001, 0, 0, 10001)
+
+
+def _open_saturday(db):
+    db.execute("""UPDATE provider_calendar SET is_business_day=true,
+                  business_open_time='08:00', business_close_time='18:00',
+                  boleto_cutoff_time='17:00' WHERE business_date='2026-12-26'""")
+    db.commit()
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["submit", "approve"])
+def test_reclassified_due_day_invalidates_zero_rate_review(run, db, sends, pending):
+    run.now = run.now.replace(day=28)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=SATURDAY)
+    assert lookup.json["bill"] is None
+    saved = _save(run, draft, SATURDAY, "100,01", "2026-12-26")
+    db.execute(
+        """UPDATE bills SET late_terms_verified=true, fine_centavos=0,
+                  daily_interest_centavos=0 WHERE bill_id=%s""",
+        (saved["bill_id"],),
+    )
+    db.commit()
+    bid = run.review([saved["bill_id"]], requested="2026-12-28", week="2026-12-21")
+    weekly = "/weekly?week_start=2026-12-21"
+    page = run.client.get(weekly)
+    assert page.status_code == 200 and f'data-batch="{bid}"' in page.text
+    assert "review-total" in page.text and "R$ 100,01" in page.text
+    if pending:
+        assert run.confirm(bid, run.code(bid)).json["status"] == "PENDING_APPROVAL"
+        run.login("approver")
+        form = run.code(bid, "approve")
+
+    _open_saturday(db)
+    if pending:
+        denied = run.confirm(bid, form)
+    else:
+        page = run.client.get(weekly)
+        assert page.status_code == 200 and "out of date" in page.text
+        assert "review-total" not in page.text and 'id="submit-batch"' not in page.text
+        denied = run.post(f"/batches/{bid}/code", action="submit")
+        assert denied.json["review_required"]
+        assert not db.execute("SELECT 1 FROM payment_otp").fetchone()
+    assert (denied.status_code, denied.json["error"]) == (409, "AMOUNT_CHANGED")
+    assert not sends
+    assert db.execute(
+        """SELECT q.charge_from::text, q.settlement_date::text, q.quote_centavos,
+                  b.fine_centavos, b.daily_interest_centavos
+           FROM registry_quotes q JOIN bills b USING (company_id, bill_id)
+           WHERE q.batch_id=%s AND NOT q.is_recheck""",
+        (bid,),
+    ).fetchall() == [("2026-12-28", "2026-12-28", 10001, 0, 0)]
+
+
+def test_reclassified_due_day_blocks_approval_even_with_same_settlement(
+    run, db, sends, saturday_approval
+):
+    bid, form, _ = saturday_approval
+    _open_saturday(db)
+    denied = run.confirm(bid, form)
+    assert (denied.status_code, denied.json["error"]) == (409, "AMOUNT_CHANGED")
+    assert not sends
+    assert not db.execute("""
+        SELECT 1 FROM payments WHERE attempt_id IS NOT NULL
+        UNION ALL SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL
+        UNION ALL SELECT 1 FROM adapter_acceptance
+        UNION ALL SELECT 1 FROM reconciliation_logs
+    """).fetchone()

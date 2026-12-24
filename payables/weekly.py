@@ -462,7 +462,8 @@ def _saved(conn, company, user, start, now, choices):
         rows = cur.execute(
             """SELECT q.bill_id, q.due_date, q.payee_document, q.principal_centavos,
                  q.fine_centavos, q.daily_interest_centavos, q.interest_centavos, q.quote_centavos,
-                 q.rejection_code
+                 q.rejection_code, coalesce(q.charge_from, q.due_date) AS charge_from,
+                 public.boleto_charge_date(q.due_date, q.settlement_date) AS current_charge_from
             FROM registry_quotes q
             WHERE q.company_id=%s AND q.batch_id=%s AND NOT q.is_recheck""",
             (company, batch["batch_id"]),
@@ -496,8 +497,10 @@ def _saved(conn, company, user, start, now, choices):
             stale = (
                 q["payee_document"] != bill["payee_document"]
                 or q["due_date"] != bill["due_date"]
+                or q["charge_from"] != q["current_charge_from"]
+                or not bill["late_terms_verified"]
                 or q["daily_interest_centavos"] != bill["daily_interest_centavos"]
-                or registry.price(bill, effective)[:4]
+                or registry.price(bill, effective, q["charge_from"])[:4]
                 != (
                     q["quote_centavos"],
                     q["fine_centavos"],

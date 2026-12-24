@@ -130,7 +130,12 @@
       </details>
     {% endif %}
     {% if account %}
-      <div class="ledger-heading"><h2>Transaction history</h2><span>São Paulo time</span></div>
+      <div class="ledger-heading">
+        <div><h2>Transaction history</h2><span>São Paulo time</span></div>
+        {% if role == 'admin' %}
+          <a class="control" href="{{ url_for('reconciliation_csv') }}" download>Download reconciliation CSV</a>
+        {% endif %}
+      </div>
       <table aria-label="Transaction history">
         <thead><tr><th>Date and time</th><th>Type</th><th>Entry ID</th><th>Payment ID</th><th class="numeric">Amount</th></tr></thead>
         <tbody>

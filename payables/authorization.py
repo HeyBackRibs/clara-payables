@@ -31,6 +31,7 @@ def payment(conn, company, payment_id, *, batch_id=None):
                       coalesce(q.due_date, b.due_date) AS due_date,
                       coalesce(q.principal_centavos, b.amount_centavos) AS principal,
                       q.fine_centavos AS fine, q.interest_centavos AS interest,
+                      q.daily_interest_centavos AS daily,
                       coalesce(q.quote_centavos, p.amount_centavos) AS total,
                       coalesce(q.requested_date, p.requested_date) AS requested,
                       coalesce(q.settlement_date, p.effective_settlement_date) AS settlement,
@@ -194,8 +195,6 @@ def check_terms(conn, p, action, bill, now, audit):
         action in ("submit", "approve") and p["scheduled"] and effective <= now.date()
     ):
         raise DecisionError("TERMS_CHANGED")
-    if effective > bill["due_date"] and not bill["late_terms_verified"]:
-        raise DecisionError("LATE_TERMS_UNKNOWN")
     if (
         bill["payee_document"] != p["payee_document"]
         or bill["due_date"] != p["due_date"]
@@ -212,7 +211,11 @@ def check_terms(conn, p, action, bill, now, audit):
 
 def requote(conn, p, bill, user, now, version):
     company = p["company_id"]
-    draft = {"bill": bill, "payment_id": p["payment_id"]}
+    draft = {
+        "bill": bill,
+        "payment_id": p["payment_id"],
+        "review_quote_id": p["review_quote_id"],
+    }
     batch_id = p.get("batch_id")
     if batch_id is not None:
         draft.update(
@@ -245,11 +248,12 @@ def requote(conn, p, bill, user, now, version):
 
 
 def matching_quote(p, result):
-    return (
+    return not result["terms_changed"] and (
         result["quote_centavos"],
         result["fine_centavos"],
         result["interest_centavos"],
-    ) == (p["total"], p["fine"], p["interest"])
+        result["daily_interest_centavos"],
+    ) == (p["total"], p["fine"], p["interest"], p["daily"])
 
 
 def _record(conn, p, action, digest, now):

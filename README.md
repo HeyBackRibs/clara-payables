@@ -38,6 +38,17 @@ always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
 Payments. You can rehearse approvals there without sending money.
 
+For Finance, sign in as **Admin** and open **Digital Account → Overview →
+Download reconciliation CSV**. The download includes each observation of
+each attempt, not just its final status. Match by payment, batch, bill and
+attempt IDs or the same SHA-256 key fingerprint used in reporting. Amounts
+are integer centavos and timestamps carry the São Paulo offset. Empty
+fields mean not recorded, not zero. `OTHER` marks an unrecognized status,
+outcome or rejection; `ref:` identifies a fingerprint of a nonstandard
+legacy ID. The file excludes raw payment instructions, idempotency keys
+and payee documents. Downloading it never
+queries the registry, changes a payment or creates another log entry.
+
 ## Review a weekly payment run
 
 Run `uv run python -m payables init` to apply pending migrations. As **Operator**,
@@ -198,13 +209,24 @@ settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three
 days of R$ 0,03 interest: **R$ 102,10**.
 
 This is the [REQ-006](artifacts/current-mvp/prd.md#canonical-requirements-registry-frozen-ids)
-mock formula, not a live bank tariff. The calendar rolls the settlement
-date only. A boleto due on a Saturday and settled on Monday counts two
-days late in this mock. Confirm the provider's treatment of closed-day
-due dates before any live use. A standalone boleto with unknown late
-charges can be quoted for on-time settlement. If settlement falls after
-the due date, even because of a cutoff, review stops **before authorization**
-with HTTP 409 `LATE_TERMS_UNKNOWN`. The demo does not assume zero charges.
+mock formula, not a live bank tariff. At the first successful review of
+a new typed or uploaded boleto, the mock registry supplies a one-time
+fine of 2% and daily interest of 0.033% of principal. Each is rounded
+half up to the nearest centavo before accrual. An existing verified rate,
+including zero, takes precedence. A failed lookup never verifies charges.
+
+The printed due date determines the weekly selection. If it falls on a
+closed day, payment is on time through the first provider business day
+after it. For example, a boleto due Friday 25 or Saturday 26 December
+2026 incurs no charges on Monday 28. Tuesday 29 is one day late. After
+that grace period, count all calendar days. Missing provider dates
+needed to establish lateness block the quote (`DUE_CALENDAR_UNAVAILABLE`).
+
+When upgrading, keep the original quote and key for accepted payments,
+including timeouts. Never send them again. Review unsent payments again
+if their rates are still unverified, even when the total stays the same.
+One such boleto blocks every unsent member of its batch. A changed
+charge date also invalidates a saved weekly review.
 
 For failure testing, run this on a disposable database before reviewing
 the sample draft:

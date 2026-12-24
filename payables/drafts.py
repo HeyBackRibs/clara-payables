@@ -359,8 +359,8 @@ def save(
             bill = cur.execute(
                 """INSERT INTO public.bills (company_id, bill_id, type, source, payment_code,
                        canonical_payment_code, payee_name, payee_document, amount_centavos,
-                       due_date, fine_centavos, daily_interest_centavos)
-                   VALUES (%s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, 0, 0)
+                       due_date, fine_centavos, daily_interest_centavos, late_terms_verified)
+                   VALUES (%s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, 0, 0, false)
                    ON CONFLICT (company_id, canonical_payment_code)
                      WHERE type = 'boleto' AND NOT is_historical_import DO NOTHING
                    RETURNING bill_id, payee_name, payee_document, amount_centavos, due_date""",
