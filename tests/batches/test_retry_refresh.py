@@ -1,3 +1,6 @@
+import pytest
+
+
 def _refused(run):
     run.policy("none")
     source = run.review(["bill-1"])
@@ -60,21 +63,53 @@ def test_retry_requotes_on_new_day_and_settles_only_on_business_day(run, db, sen
     ).fetchall() == [("FAILED", "INVALID_PAYEE_DATA", 10210)]
 
 
-def test_retry_includes_newly_confirmed_refusal_without_resending(run, db, sends):
+@pytest.mark.parametrize(
+    "edit", ["none", "save_after_refusal", "narrow_before_refusal"]
+)
+def test_retry_includes_newly_confirmed_refusal_without_resending(run, db, sends, edit):
+    bills = ["bill-1", "bill-2"]
+    expected_sends = [10210, 9790]
+    if edit == "narrow_before_refusal":
+        code = "00190000330000000000000000000000900000000000000"
+        db.execute("UPDATE companies SET daily_limit_centavos=50000")
+        db.execute(
+            "INSERT INTO ledger_entries VALUES ('top-up','clara-demo',NULL,'FUNDING',30000,50000,%s)",
+            (run.now,),
+        )
+        db.execute(
+            """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+                   canonical_payment_code, due_date, amount_centavos, fine_centavos,
+                   daily_interest_centavos, payee_document, payee_name)
+               VALUES ('clara-demo', 'bill-0', 'boleto', 'typed', %s, %s, '2026-12-24',
+                       100, 0, 0, '00000000000004', 'Paper')""",
+            (code, code),
+        )
+        bills.insert(0, "bill-0")
+        expected_sends.insert(0, 100)
+        run.fault("bill-0", "INVALID_PAYEE_DATA")
     run.policy("none")
-    source = run.review()
+    source = run.review(bills)
     run.fault("bill-1", "REGISTRY_TIMEOUT")
     run.fault("bill-2", "INVALID_PAYEE_DATA")
     assert run.confirm(source, run.code(source)).json["status"] == "PROCESSING"
     path = f"/batches/{source}/retry"
     first = run.post(path).json["batch_id"]
     second_bill = ("bill-2", "2026-12-24", "2026-12-24", 9790)
+    if edit == "narrow_before_refusal":
+        assert _quotes(db, first) == [
+            ("bill-0", "2026-12-24", "2026-12-24", 100),
+            second_bill,
+        ]
+        first = run.review(["bill-2"], prior=first)
     assert _quotes(db, first) == [second_bill]
     db.execute("""INSERT INTO mock_payment_updates (idempotency_key, outcome)
                   SELECT idempotency_key, 'INVALID_PAYEE_DATA' FROM payments
                   WHERE bill_id='bill-1'""")
     db.commit()
     assert run.post(f"/batches/{source}/reconcile").json["status"] == "FAILED"
+    if edit == "save_after_refusal":
+        first = run.review(["bill-2"], prior=first)
+        assert _quotes(db, first) == [second_bill]
     retry = run.post(path).json["batch_id"]
     assert retry != first
     assert _quotes(db, retry) == [
@@ -82,7 +117,7 @@ def test_retry_includes_newly_confirmed_refusal_without_resending(run, db, sends
         second_bill,
     ]
     assert run.post(path).json["batch_id"] == retry
-    assert sends == [10210, 9790]
+    assert sends == expected_sends
 
 
 def test_retry_denies_missing_calendar_without_creating_review(run, db, sends):

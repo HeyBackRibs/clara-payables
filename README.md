@@ -99,7 +99,9 @@ Review the selection, then submit and confirm again under the current policy.
 The original debits and results remain unchanged. Each new attempt has a
 fresh key and links to the failed payment. Reopening an unchanged retry returns
 its saved draft. A changed day or newly confirmed failure refreshes prices.
-Narrowing the selection keeps its source batch. To include other bills, select
+Narrowing the selection keeps its source batch. If none of your selected
+items are still eligible, choose again in Weekly Payment Run rather than
+automatically adding anything you removed. To include other bills, select
 **Start a separate run** before Review. A different open review for the week
 is never overwritten by Retry Failed Items.
 

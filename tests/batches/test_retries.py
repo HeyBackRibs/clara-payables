@@ -222,17 +222,39 @@ def test_retry_leaves_unknown_sibling_held_and_only_latest_failure_retryable(
     assert sends == [10210, 9790, 9790]
 
 
-def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
-    run, db, other_operator, sends
-):
+def _narrowed_retry(run, selected):
     run.policy("none")
     source = run.review()
     for bill in ("bill-1", "bill-2"):
         run.fault(bill, "INVALID_PAYEE_DATA")
     assert run.confirm(source, run.code(source)).json["status"] == "FAILED"
+    first = run.post(f"/batches/{source}/retry").json["batch_id"]
+    return source, run.review([selected], prior=first)
+
+
+def _draft_quotes(db, source):
+    return db.execute(
+        """SELECT b.batch_id, q.bill_id, q.requested_date, q.quote_centavos
+           FROM payment_batches b JOIN registry_quotes q USING (company_id,batch_id)
+           WHERE b.retry_of_batch_id=%s AND b.status='DRAFT' AND NOT q.is_recheck""",
+        (source,),
+    ).fetchall()
+
+
+def test_next_day_retry_requotes_only_the_narrowed_selection(run, db, sends):
+    source, narrowed = _narrowed_retry(run, "bill-1")
+    run.now = run.now.replace(day=25)
+    refreshed = run.post(f"/batches/{source}/retry").json["batch_id"]
+    assert refreshed != narrowed
+    assert _draft_quotes(db, source) == [(refreshed, "bill-1", run.now.date(), 10222)]
+    assert sends == [10210, 9790]
+
+
+def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
+    run, db, other_operator, sends
+):
+    source, narrowed = _narrowed_retry(run, "bill-2")
     path = f"/batches/{source}/retry"
-    first = run.post(path).json["batch_id"]
-    narrowed = run.review(["bill-2"], prior=first)
     assert run.post(path).json["batch_id"] == narrowed
     assert db.execute(
         """SELECT retry_of_batch_id,item_count,total_centavos FROM payment_batches
@@ -243,7 +265,12 @@ def test_narrowed_retry_keeps_source_and_rejects_a_newer_failure(
     owner, run.client = run.client, other_operator
     later = run.review(["bill-2"])
     assert run.confirm(later, run.code(later)).json["status"] == "FAILED"
-    _denied(run.confirm(narrowed, code, owner), "BILL_UNAVAILABLE")
+    run.client = owner
+    _denied(run.post(path), "RETRY_SELECTION_CHANGED")
+    assert _draft_quotes(db, source) == [(narrowed, "bill-2", run.now.date(), 9790)]
+    _denied(run.confirm(narrowed, code), "BILL_UNAVAILABLE")
+    reselected = run.review(["bill-1"], prior=narrowed)
+    assert _draft_quotes(db, source) == [(reselected, "bill-1", run.now.date(), 10210)]
     assert sends == [10210, 9790, 9790]
     assert not db.execute(
         "SELECT FROM payments WHERE batch_id=%s", (narrowed,)

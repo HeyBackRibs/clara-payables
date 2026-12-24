@@ -27,6 +27,7 @@ _ERRORS = {
     **approvals._ERRORS,
     "BATCH_NOT_FOUND": "Batch not found.",
     "NO_RETRYABLE_ITEMS": "No confirmed unpaid items are available to retry.",
+    "RETRY_SELECTION_CHANGED": "Your selection is no longer available. Open Weekly Payment Run and select the items to review.",
     "REVIEW_IN_PROGRESS": "You already have a review for this week. Open Weekly Payment Run to finish it.",
     "REVIEW_REQUIRED": "Review every boleto again before submitting this batch.",
     "AMOUNT_CHANGED": "Batch terms changed. Cancel any pending request and review again.",

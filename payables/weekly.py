@@ -137,7 +137,7 @@ def _save(conn, company, user, start, requested, audit):
         (company, ids),
     )
     rows = conn.execute(
-        """SELECT batch_id, request_id, payload_hash, status, retry_of_batch_id FROM payment_batches
+        """SELECT batch_id, request_id, payload_hash, status, retry_of_batch_id, retry_scope FROM payment_batches
         WHERE company_id=%s AND requester_user_id=%s AND request_id IS NOT NULL
           AND (request_id=%s OR (week_start=%s AND status='DRAFT'))
         ORDER BY batch_id FOR UPDATE""",
@@ -145,9 +145,8 @@ def _save(conn, company, user, start, requested, audit):
     ).fetchall()
     current = ""
     replay = False
-    source = None
-    for batch_id, request_id, saved, status, retry_of in rows:
-        source = retry_of
+    source = offered = None
+    for batch_id, request_id, saved, status, source, offered in rows:
         if request_id == key:
             if status != "DRAFT":
                 raise DecisionError("STALE_REVIEW")
@@ -170,9 +169,11 @@ def _save(conn, company, user, start, requested, audit):
         source = None
     scope = None
     if source:
-        scope = sorted(_retry_bills(conn, company, source, choices.values()))
-        if not set(ids).issubset(scope):
+        available = _retry_bills(conn, company, source, choices.values())
+        if not set(ids).issubset(available):
             raise DecisionError("STALE_REVIEW" if replay else "BILL_UNAVAILABLE")
+        # A failure confirmed while the form was open was not an explicit removal.
+        scope = sorted(set(offered or ()).union(ids))
     if replay:
         # Reuse the immutable quotes, but never acknowledge a stale result as current.
         snapshot = _saved(conn, company, user, start, now, choices)
@@ -376,11 +377,11 @@ def retry(conn, batch, audit):
         saved = _saved(conn, company, user, start, now, choices)
         # Preserve explicit removals; only newly eligible failures join the selection.
         selected = set(saved["quotes"])
-        if offered:
-            ids = (
-                sorted((selected & choices.keys()) | (choices.keys() - set(offered)))
-                or scope
-            )
+        ids = sorted(
+            (selected & choices.keys()) | (choices.keys() - set(offered or ()))
+        )
+        if not ids:
+            raise DecisionError("RETRY_SELECTION_CHANGED")
         if (
             offered == scope
             and not saved["stale"]
