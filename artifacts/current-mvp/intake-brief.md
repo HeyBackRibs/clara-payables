@@ -11,16 +11,16 @@
 - Model 1 company workspace on Clara Conta with `operator`, `approver`, and `admin` roles. Use English web labels and defer mobile.
 - Keep `company_id` for the 7 future CSV exports covering 40 selected companies. Evaluate that business cohort over 90 days.
 - **P0 weekly boleto batch payment run**: Collect the week's `boleto de cobrança` bills. Dispatch the approved batch once for the updated total and show a result for each boleto.
-- Retain individual typed and uploaded bills, immediate and scheduled payments, and partner-gated individual Pix. Reject 48-digit utility bills everywhere.
+- Retain typed and uploaded boletos, immediate and scheduled. Reject Pix and 48-digit utility bills everywhere.
 - Apply `none` or `one_approver` and 5-digit OTP. Forbid self-approval.
-- Default all flags to deny. `ap_payment_execution_enabled` controls batch and individual execution. `ap_scheduled_payments_enabled` controls scheduling. Only `ap_pix_rail_enabled` authorizes Pix.
-- Mock the outside boleto registry, Pix, calendar, and OTP locally. The registry returns the updated amount for a payment date, refuses the request, or fails.
+- Default all flags to deny. `ap_payment_execution_enabled` controls batch and individual execution. `ap_scheduled_payments_enabled` controls scheduling. Retain `ap_pix_rail_enabled` for historical analysis and denial tests only.
+- Mock the outside boleto registry, calendar, and OTP locally. The registry returns the updated amount for a payment date, refuses the request, or fails.
 
 ### Outside Boleto Registry & Batch Recovery
 
 | Mock request | Input and result |
 | --- | --- |
-| `POST /mock-registry/boletos/quote` | Send the boleto and payment date. Return `principal_centavos + fine_centavos + (days_late * daily_interest_centavos)` or a refusal or failure. |
+| `POST /mock-registry/boletos/quote` | Send the boleto and payment date. Return principal plus the registry’s one-time fine and daily interest only for calendar days after the first provider business day on or after the printed due date (REQ-006), or a refusal or failure. |
 | `POST /mock-registry/boletos/pay` | Send the boleto, payment date, approved amount and per-boleto idempotency key. Return the payment result or error for that boleto. |
 | `GET /mock-registry/boletos/status/{idempotency_key}` | Look up the original payment result by key. Resolve uncertain outcomes before retrying. |
 
@@ -48,14 +48,14 @@
 
 ## Contradictions
 
-- **Rail boundary**: Current MVP follows the single-company weekly boleto run in `.omp/AGENTS.md`. Reject Pix at batch ingestion and execution. Individual bill entry retains partner-gated Pix outside batches.
+- **Rail boundary**: Only `boleto de cobrança` is payable in the single-company workspace. Reject Pix and utilities at individual and batch ingestion and execution regardless of flags.
 - **Resolved — Provisional CSV columns vs. Current MVP UI**: Stakeholder notes describe `DDA`, `mobile`, and `two_approvers` in future CSVs. Current MVP UI covers web, typed/upload entry, and 0 or 1 approver. The provisional relational model retains those fields read-only.
 - **Resolved — Full commercial pack vs. concise memo rule**: `.omp/AGENTS.md` favors concise business-case memos. Stakeholder explicitly requested a full commercial documentation pack for Current MVP with clear `EVIDENCE GAP:` markers.
 
 ## Blocking Questions (One-Way Doors)
 
 - **Reversible Decisions (`TWO-WAY DOOR` — Closed for Mock)**:
-  - Swappable local mocks for boleto quotes, Pix settlement, provider calendar, and 5-digit OTP.
+  - Swappable local mocks for boleto quotes and settlement, provider calendar, and 5-digit OTP.
   - English UI copy and provisional 7-CSV adapter schema for local simulation.
 - **Open Live-Execution Gates (`ONE-WAY DOOR` — Required Before Any Live Money Movement)**:
   - **External Vendor Contracts**: Finance and Legal must approve CIP SLAs, clearing fees, and settlement liability before live disbursements.
