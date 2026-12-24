@@ -262,13 +262,13 @@ def create_app(dsn: str | None = None) -> Flask:
             if not member:
                 session.clear()
                 abort(403)
-            start = error = None
+            start = error = submitted_date = None
             if writing:
-                start, error = weekly.review(conn, _COMPANY, user)
+                start, error, submitted_date = weekly.review(conn, _COMPANY, user)
                 if error is None:
                     return redirect(f"/weekly?week_start={start}", code=303)
             try:
-                values = weekly.page(conn, _COMPANY, user, start, error)
+                values = weekly.page(conn, _COMPANY, user, start, error, submitted_date)
             except DecisionError as exc:
                 return str(exc), exc.status
             return render_template(

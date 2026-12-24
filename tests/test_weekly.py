@@ -5,6 +5,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from flask import template_rendered
 from flask.testing import FlaskClient
 from psycopg import Connection
 
@@ -120,6 +121,21 @@ def _review(client: FlaskClient, form: dict) -> str:
     return page.text
 
 
+def _rejected_review(
+    client: FlaskClient, form: dict, error: str, selected: set[str]
+) -> str:
+    rendered = {}
+
+    def capture(sender, context, **extra):
+        rendered.update(context)
+
+    with template_rendered.connected_to(capture, client.application):
+        response = client.post(REVIEW, data=form)
+    assert response.status_code == 409 and error in response.text
+    assert set(rendered["selected"]) == selected
+    return response.text
+
+
 @pytest.mark.preflight
 @pytest.mark.parametrize("rule", ["one_approver", "none"])
 def test_review_only_preserves_individual_draft_and_records_each_quote(
@@ -189,18 +205,31 @@ def test_review_only_preserves_individual_draft_and_records_each_quote(
     ]
 
 
-@pytest.mark.parametrize("error", ["ALREADY_PAID_ELSEWHERE", "REGISTRY_TIMEOUT"])
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        ("ALREADY_PAID_ELSEWHERE", "paid at another bank"),
+        ("REGISTRY_TIMEOUT", "did not respond"),
+    ],
+)
 def test_partial_review_requires_fresh_quotes_after_removal_or_recovery(
-    client: FlaskClient, db: Connection, error: str
+    client: FlaskClient, db: Connection, error: str, message: str
 ) -> None:
     db.execute(
         """INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
-                  VALUES ('clara-demo', 'bill-1', %s)""",
+                  VALUES ('clara-demo', 'bill-2', %s)""",
         (error,),
     )
     db.commit()
-    html = _review(client, _form())
+    original = _form()
+    html = _review(client, original)
     prior = _field(html, "prior_batch_id")
+    for page in (html, _review(client, original)):
+        assert _field(page, "prior_batch_id") == prior
+        assert "Review incomplete" in page and "Total" not in page
+        assert "R$ 102,10" in page
+        assert "Fine R$ 2,00" in page and "Interest R$ 0,09" in page
+        assert message in page
     assert db.execute("""
         SELECT status, total_centavos, reviewed_terms_hash FROM payment_batches
     """).fetchall() == [("DRAFT", None, None)]
@@ -208,16 +237,16 @@ def test_partial_review_requires_fresh_quotes_after_removal_or_recovery(
         SELECT q.bill_id, q.quote_centavos, a.accepted, a.rejection_code
         FROM registry_quotes q JOIN boundary_audit_logs a ON a.audit_id = q.quote_id::text
         WHERE q.batch_id = a.batch_id ORDER BY q.bill_id
-    """).fetchall() == [("bill-1", None, False, error), ("bill-2", 9790, True, None)]
+    """).fetchall() == [("bill-1", 10210, True, None), ("bill-2", None, False, error)]
     assert db.execute("""
         SELECT payload->>'bill_id' FROM outbox_events WHERE event_name = 'ap_registry_quote_fetched'
-    """).fetchall() == [("bill-2",)]
+    """).fetchall() == [("bill-1",)]
     db.execute("DELETE FROM mock_quote_failures")
     db.commit()
     form = _form(prior_batch_id=prior, request_id=_field(html, "request_id"))
     if error == "ALREADY_PAID_ELSEWHERE":
-        assert client.post(REVIEW, data=form).status_code == 409
-        form = _form(prior_batch_id=prior, bill_id=["bill-2"])
+        _rejected_review(client, form, "BILL_UNAVAILABLE", {"bill-1"})
+        form = _form(prior_batch_id=prior, bill_id=["bill-1"])
     assert not db.execute(
         "SELECT 1 FROM payment_batches WHERE total_centavos IS NOT NULL"
     ).fetchone()
@@ -233,11 +262,31 @@ def test_partial_review_requires_fresh_quotes_after_removal_or_recovery(
         (
             current,
             "DRAFT",
-            9790 if error == "ALREADY_PAID_ELSEWHERE" else 20000,
+            10210 if error == "ALREADY_PAID_ELSEWHERE" else 20000,
             True,
             form["bill_id"],
         ),
     ]
+
+
+def test_external_settlement_invalidates_successful_review_and_replay(
+    client: FlaskClient, db: Connection
+) -> None:
+    form = _form()
+    assert "R$ 200,00" in _review(client, form)
+    db.execute("""INSERT INTO bill_external_settlements
+        VALUES ('s', 'clara-demo', 'bill-2', 'other_bank', 'registry_quote', now(), now())""")
+    db.commit()
+    denied = _rejected_review(client, form, "STALE_REVIEW", {"bill-1"})
+    stale = client.get(PAGE)
+    assert stale.status_code == 200 and "out of date" in stale.text
+    for page in (denied, stale.text):
+        assert "R$ 200,00" not in page and "Review saved" not in page
+    assert db.execute("SELECT count(*) FROM registry_quotes").fetchone() == (2,)
+    assert db.execute("""
+        SELECT accepted, rejection_code FROM boundary_audit_logs
+        WHERE action = 'batch_review' ORDER BY accepted
+    """).fetchall() == [(False, "STALE_REVIEW"), (True, None)]
 
 
 def test_concurrent_replay_conflicting_reuse_and_stale_page(
@@ -260,15 +309,35 @@ def test_concurrent_replay_conflicting_reuse_and_stale_page(
     for change, error in (
         ({"bill_id": ["bill-1"]}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
         ({"requested_date": "2026-12-25"}, "IDEMPOTENCY_PAYLOAD_CONFLICT"),
-        ({"request_id": str(uuid4())}, "STALE_REVIEW"),
     ):
         response = client.post(REVIEW, data={**form, **change})
         assert response.status_code == 409 and error in response.text
+    _rejected_review(
+        client, _form(bill_id=["bill-1"]), "STALE_REVIEW", {"bill-1", "bill-2"}
+    )
     assert db.execute("SELECT status FROM payment_batches").fetchall() == [("DRAFT",)]
     assert db.execute(
         "SELECT bill_id FROM registry_quotes ORDER BY bill_id"
     ).fetchall() == [("bill-1",), ("bill-2",)]
     assert not db.execute("SELECT 1 FROM payments").fetchone()
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_review_errors_preserve_only_eligible_edits(
+    client: FlaskClient, db: Connection, saved: bool
+) -> None:
+    prior = _field(_review(client, _form()), "prior_batch_id") if saved else ""
+    db.execute("DELETE FROM provider_calendar WHERE business_date = '2026-12-26'")
+    db.commit()
+    form = _form(prior_batch_id=prior, requested_date="2026-12-26", bill_id=["bill-2"])
+    html = _rejected_review(client, form, "CALENDAR_UNAVAILABLE", {"bill-2"})
+    assert _field(html, "requested_date") == form["requested_date"]
+    assert "R$ 200,00" not in html
+    unavailable = _form(prior_batch_id=prior, bill_id=["bill-2", "missing"])
+    _rejected_review(client, unavailable, "BILL_UNAVAILABLE", {"bill-2"})
+    assert db.execute("SELECT count(*) FROM registry_quotes").fetchone() == (
+        2 if saved else 0,
+    )
 
 
 def test_calendar_gap_preserves_review_then_reprices_after_cutoff(

@@ -21,7 +21,7 @@ _ERRORS = {
     "NO_BILLS_SELECTED": "Select at least one eligible boleto to review.",
     "DUPLICATE_BILL": "Select each boleto only once.",
     "BILL_UNAVAILABLE": "A selected boleto is no longer available for this week. Check the list and review again.",
-    "STALE_REVIEW": "This selection changed in another window. Check the latest review before continuing.",
+    "STALE_REVIEW": "The selection or its terms changed. Check the latest review before continuing.",
     "IDEMPOTENCY_PAYLOAD_CONFLICT": "This request was already used for another selection. Review the current list again.",
 }
 
@@ -140,6 +140,7 @@ def _save(conn, company, user, start, requested, audit):
         (company, user, key, start),
     ).fetchall()
     current = ""
+    replay = False
     for batch_id, request_id, saved, status in rows:
         if request_id == key:
             if payload != saved:
@@ -147,9 +148,10 @@ def _save(conn, company, user, start, requested, audit):
             if status != "DRAFT":
                 raise DecisionError("STALE_REVIEW")
             audit["batch_id"] = batch_id
-            return
+            replay = True
+            break
         current = batch_id
-    if current != prior:
+    if not replay and current != prior:
         raise DecisionError("STALE_REVIEW")
     conn.execute(
         """SELECT payment_id FROM payments WHERE company_id=%s AND bill_id=ANY(%s)
@@ -157,6 +159,16 @@ def _save(conn, company, user, start, requested, audit):
         (company, ids),
     )
     choices = {row["bill_id"]: row for row in week_bills(conn, company, user, start)}
+    audit["at"] = now = decision_time()
+    if replay:
+        # Reuse the immutable quotes, but never acknowledge a stale result as current.
+        snapshot = _saved(conn, company, user, start, now, choices)
+        if not snapshot or snapshot["stale"]:
+            raise DecisionError("STALE_REVIEW")
+        audit.update(
+            effective=snapshot["effective_settlement_date"], version=snapshot["version"]
+        )
+        return
     for bid in ids:
         if bid not in choices:
             raise DecisionError("BILL_UNAVAILABLE")
@@ -171,7 +183,6 @@ def _save(conn, company, user, start, requested, audit):
                 )
                 else "BILL_UNAVAILABLE"
             )
-    audit["at"] = now = decision_time()
     if requested < now.date():
         raise DecisionError("INVALID_SETTLEMENT_DATE", 400)
     try:
@@ -284,10 +295,10 @@ def review(conn, company, user):
         str(error) if error else None,
         **audit,
     )
-    return start, error
+    return start, error, audit.get("requested")
 
 
-def _saved(conn, company, user, start, now, eligible):
+def _saved(conn, company, user, start, now, choices):
     with conn.cursor(row_factory=dict_row) as cur:
         batch = cur.execute(
             """SELECT batch_id, requested_date, effective_settlement_date,
@@ -308,9 +319,9 @@ def _saved(conn, company, user, start, now, eligible):
         ).fetchall()
     requested = batch["requested_date"]
     try:
-        effective, _ = calendar.resolve(conn, requested, now)
+        effective, version = calendar.resolve(conn, requested, now)
     except ValueError:
-        effective = None
+        effective = version = None
     stale = (
         len(rows) != batch["item_count"]
         or requested < now.date()
@@ -323,10 +334,13 @@ def _saved(conn, company, user, start, now, eligible):
         bid = q["bill_id"]
         q["message"] = _MESSAGES.get(q["rejection_code"])
         quotes[bid] = q
-        if bid not in eligible:
+        bill = choices.get(bid)
+        # This refusal itself excludes the bill. Its siblings' prices are still useful.
+        if bill and bill["error"] == q["rejection_code"] == "ALREADY_PAID_ELSEWHERE":
+            continue
+        if not bill or bill["error"]:
             stale = True
         elif not stale and not q["rejection_code"]:
-            bill = eligible[bid]
             stale = (
                 q["fault"] is not None
                 or q["payee_document"] != bill["payee_document"]
@@ -340,13 +354,13 @@ def _saved(conn, company, user, start, now, eligible):
                     None,
                 )
             )
-    batch.update(stale=stale, quotes=quotes)
+    batch.update(stale=stale, quotes=quotes, version=version)
     if stale:
         batch["total_centavos"] = None
     return batch
 
 
-def page(conn, company, user, start=None, error=None):
+def page(conn, company, user, start, error, submitted_date):
     now = decision_time()
     today = now.date()
     if request.method != "POST":
@@ -360,9 +374,16 @@ def page(conn, company, user, start=None, error=None):
     if start is None:
         start = week_start(today)
     bills = week_bills(conn, company, user, start)
-    eligible = {b["bill_id"]: b for b in bills if not b["error"]}
-    saved = _saved(conn, company, user, start, now, eligible)
+    choices = {b["bill_id"]: b for b in bills}
+    saved = _saved(conn, company, user, start, now, choices)
     code = str(error) if error else None
+    if error and code != "STALE_REVIEW":
+        selection = set(request.form.getlist("bill_id"))
+        requested = submitted_date
+    else:
+        selection = saved["quotes"] if saved else ()
+        requested = saved["requested_date"] if saved else None
+    eligible = [b for b in bills if not b["error"]]
     return {
         "weekly": True,
         "today": today,
@@ -371,11 +392,11 @@ def page(conn, company, user, start=None, error=None):
         "previous_week": start - _WEEK if start >= date.min + _WEEK else None,
         "next_week": start + _WEEK if start <= _LAST_START - _WEEK else None,
         "request_id": str(uuid4()),
-        "requested_date": max(today, saved["requested_date"]) if saved else today,
-        "eligible": list(eligible.values()),
+        "requested_date": max(today, requested) if requested else today,
+        "eligible": eligible,
         "excluded": [b for b in bills if b["error"]],
         "review": saved,
-        "selected": eligible.keys() & saved["quotes"].keys() if saved else set(),
+        "selected": {b["bill_id"] for b in eligible if b["bill_id"] in selection},
         "error_code": code,
         "error": _ERRORS.get(code) or _MESSAGES.get(code),
     }
