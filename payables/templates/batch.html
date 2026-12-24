@@ -8,8 +8,14 @@
     <ol id="batch-items" aria-labelledby="batch-count"></ol>
     <p id="batch-effect" class="notice" hidden></p>
     <button type="button" class="control" id="check-batch" hidden>Check status</button>
-    {% if role == 'operator' and not weekly %}
-      <button type="button" class="control" id="cancel-batch" hidden>Cancel batch</button>
+    {% if role == 'operator' %}
+      <div id="batch-retry-review" hidden>
+        <p class="notice" id="batch-retry-help">Review fresh quotes for eligible failed items only. No payments will be sent automatically.</p>
+        <button type="button" class="primary" id="retry-failed-items" aria-describedby="batch-retry-help">Retry Failed Items</button>
+      </div>
+      {% if not weekly %}
+        <button type="button" class="control" id="cancel-batch" hidden>Cancel batch</button>
+      {% endif %}
     {% elif role == 'approver' %}
       <section id="batch-decision" hidden>
         <button type="button" class="primary" id="approve-batch">Approve batch</button>
