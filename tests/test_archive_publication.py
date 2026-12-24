@@ -31,6 +31,52 @@ def archive(tmp_path):
     return command, manifest, tmp_path / "docs/ai-sessions"
 
 
+def test_retiring_last_session_requires_empty_manifest_and_flag(tmp_path, archive):
+    command, manifest, out = archive
+    page = out / "first.html"
+    index = out / "index.html"
+    published = page.read_bytes(), index.read_bytes()
+    (out / ".gitkeep").touch()
+    (out / "notes.txt").write_text("Unrelated notes")
+
+    retire = [*command, "--retire-all"]
+    assert subprocess.run(retire, cwd=tmp_path, check=False).returncode != 0
+    assert (page.read_bytes(), index.read_bytes()) == published
+
+    manifest.write_text("")
+    assert subprocess.run(command, cwd=tmp_path, check=False).returncode != 0
+    assert (page.read_bytes(), index.read_bytes()) == published
+
+    subprocess.run(retire, cwd=tmp_path, check=True)
+    retired = index.read_text()
+    assert "AI Session History" in retired
+    assert not re.search(r"""href=["'][^"']+\.html["']""", retired)
+    assert not page.exists()
+    assert (out / ".gitkeep").is_file()
+    assert (out / "notes.txt").read_text() == "Unrelated notes"
+
+
+def test_previous_export_requires_source_to_republish(tmp_path, archive):
+    command, _, out = archive
+    page = out / "first.html"
+    index = out / "index.html"
+    before = index.read_bytes()
+    current = "<!-- clara-payables: public session export v2 -->"
+    previous = "<!-- clara-payables: public session export -->"
+    clean = page.read_text()
+    assert current in clean
+    page.write_text(clean.replace(current, previous) + "<p>synthetic private value</p>")
+
+    source = tmp_path / ".omp-sessions/first.jsonl"
+    saved = source.rename(tmp_path / "first.jsonl")
+    assert subprocess.run(command, cwd=tmp_path, check=False).returncode != 0
+    assert index.read_bytes() == before
+
+    saved.rename(source)
+    subprocess.run(command, cwd=tmp_path, check=True)
+    assert page.read_text() == clean
+
+
 def test_legacy_orphan_blocks_publication(tmp_path, archive):
     command, manifest, out = archive
     (out / "orphan.html").write_text('<script id="session-data">e30=</script>')

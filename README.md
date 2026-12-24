@@ -650,8 +650,11 @@ time, not tool arguments, results, hidden context or raw session files.
 `./scripts/omp-export-sessions.sh` publishes only the primary conversations
 listed in `scripts/public-sessions.txt` (one reviewed filename per line,
 without `.jsonl`). Do not list worker sessions. A missing local source keeps
-its archived page. Removing a name from the list retires that page on refresh.
-Move any old embedded viewer files to private storage before exporting.
+its archived page only if it uses the current sanitizer. Restore the original
+source to regenerate an outdated page. Removing a name retires that page on
+refresh. To withdraw the last page, empty the list and run
+`./scripts/omp-export-sessions.sh --retire-all`. Move any old embedded viewer
+files to private storage before exporting.
 
 Inspect the pages before sharing. Pattern-based redaction cannot recognize
 every sensitive detail. Never commit `.omp-sessions/` or pilot data.

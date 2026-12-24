@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # The OMP viewer embeds the full session as base64. Never publish that payload.
-exec python3 - "$ROOT" <<'PY'
+exec python3 - "$ROOT" "$@" <<'PY'
 import fcntl
 import json
 import re
@@ -11,6 +11,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 root = Path(sys.argv[1])
@@ -20,8 +21,8 @@ lock = (root / "scripts/omp-export-sessions.sh").open("rb")
 fcntl.flock(lock, fcntl.LOCK_EX)
 sessions = root / ".omp-sessions"
 selection = (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines()
-if not selection:
-    sys.exit("No public sessions selected; existing export unchanged.")
+if (selection and sys.argv[2:]) or (not selection and sys.argv[2:] != ["--retire-all"]):
+    sys.exit("Use --retire-all only with an empty selection to withdraw the full archive.")
 if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
     sys.exit("Use local session and export directories, not links.")
 
@@ -30,16 +31,16 @@ private = re.compile(r"""(?ix)
     -----BEGIN[^\n]*PRIVATE[ ]KEY-----.*?(?:-----END[^\n]*PRIVATE[ ]KEY-----|\Z)
     | (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
     | (?:postgres(?:ql)?://|/private/var/|/tmp/|https?://[^\s/]+@)\S+
-    | (?<![a-z0-9])(?:sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
-    | \b(?:Bearer|Basic)\s+\S+
-    | \b[\w-]*(?:API[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD)["'`*_]*\s*[:=][`*_]*\s*
-      (?:(?:Bearer|Basic)\s+)?(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}]+)
+    | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
+    | \b(?:Bearer|Basic)\s+[^\r\n]+
+    | \b[\w-]*(?:API[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)["'`*_]*\s*[:=]\s*[^\r\n]+
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
     | [a-z0-9/+_=-]{100,}
 """, re.DOTALL)
 # Some providers put a private block inside an otherwise ordinary text part.
 internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system(?:-reminder)?|developer|irc)\b", re.I)
-marker = '<!-- clara-payables: public session export -->'
+old_marker = '<!-- clara-payables: public session export -->'
+marker = '<!-- clara-payables: public session export v2 -->'
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -53,7 +54,20 @@ notice = ("Selected sessions · São Paulo time. Public dialogue and tool names 
 
 
 def redact(text):
-    public = private.sub("[redacted]", text.replace(str(Path.home()), "~"))
+    # Normalize escaped delimiters before matching, then consume whole credential
+    # lines. A Markdown word or scheme is never a safe end for a credential.
+    value = text
+    for _ in range(4):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    else:
+        return "[redacted]"
+    value = re.sub(r"\\[nrt]", " ", value).replace(str(Path.home()), "~")
+    if internal.search(value):
+        return "[redacted]"
+    public = private.sub("[redacted]", value)
     if private.search(public):
         sys.exit("Sensitive pattern remains; existing export unchanged.")
     return escape(public)
@@ -118,7 +132,7 @@ with TemporaryDirectory(dir=out) as tmp:
     links = []
     names = {"index.html"}
     # Unmarked viewer pages can embed an entire private session. Never silently retain one.
-    archived = set()
+    archived = {}
     for old in out.iterdir():
         if old.suffix.lower() not in (".html", ".htm"):
             continue
@@ -127,9 +141,11 @@ with TemporaryDirectory(dir=out) as tmp:
         if old.name == "index.html":
             continue
         with old.open("rb") as stream:
-            if not stream.read(1024).startswith((header + " " + marker).encode()):
-                sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
-        archived.add(old.name)
+            prefix = stream.read(1024)
+        current = prefix.startswith((header + " " + marker).encode())
+        if not current and not prefix.startswith((header + " " + old_marker).encode()):
+            sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
+        archived[old.name] = current
     for stem in selection:
         name = stem + ".html"
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem)
@@ -141,8 +157,8 @@ with TemporaryDirectory(dir=out) as tmp:
             sys.exit("Unsafe session source; existing export unchanged.")
         if source.is_file():
             render(source, stage / name)
-        elif name not in archived:
-            sys.exit("Selected session has no source or archive; existing export unchanged.")
+        elif not archived.get(name):
+            sys.exit("Missing or outdated archive. Restore the selected source and regenerate before publication.")
         links.append(f'<li><a href="{name}">{stem}</a></li>')
     index = stage / "index.html"
     index.write_text(header + "<h1>AI Session History</h1>" + notice + "<ul>"

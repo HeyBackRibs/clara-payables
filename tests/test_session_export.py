@@ -30,6 +30,14 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "password=private-password-012345\n"
         f"access_token: Bearer {bearer}\n"
         f"TOKEN=Basic {basic}\n"
+        f"**TOKEN**: **Bearer {bearer}**\n"
+        f"**TOKEN**: **Basic {basic}**\n"
+        "PASSWORD=`private-first private-second`\n"
+        "TOKEN=`private-left,private-right`\n"
+        f"Bearer%20ghp_{'G' * 36}\n"
+        f"value%3Dghp_{'H' * 36}\n"
+        f"line\\nghp_{'J' * 36}\n"
+        f"use%20sk-{'K' * 32}\n"
         "**Password:** `private-value`\n"
         "**Password**: `private-value`\n"
         f"See task-breakdown.md using sk-{'X' * 32}\n"
@@ -126,6 +134,10 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "github_pat_",
         bearer.lower(),
         basic.lower(),
+        "g" * 36,
+        "h" * 36,
+        "j" * 36,
+        "k" * 32,
         "x" * 32,
         key_body.lower(),
         "<script",
