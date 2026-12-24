@@ -656,8 +656,9 @@ refresh. To withdraw the last page, empty the list and run
 `./scripts/omp-export-sessions.sh --retire-all`. Move any old embedded viewer
 files to private storage before exporting.
 
-Inspect the pages before sharing. Pattern-based redaction cannot recognize
-every sensitive detail. Never commit `.omp-sessions/` or pilot data.
+Messages with credential markers are withheld in full. Inspect the pages
+before sharing: pattern-based redaction cannot recognize every sensitive
+detail. Never commit `.omp-sessions/` or pilot data.
 
 ## Checks
 

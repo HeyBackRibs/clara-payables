@@ -27,25 +27,25 @@ if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
     sys.exit("Use local session and export directories, not links.")
 
 zone = ZoneInfo("America/Sao_Paulo")
-pem = re.compile(r"-----BEGIN[^\n]*PRIVATE KEY-----.*?(?:-----END[^\n]*PRIVATE KEY-----|\Z)", re.I | re.S)
-credential_url = re.compile(r"(?:postgres(?:ql)?://|https?://[^\s/]+@)\S+", re.I)
-assignment = re.compile(r"""(?ix)
-    (?:\b[\w-]*(?:(?:API|PRIVATE|ACCESS)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)["'`*_]*\s*[:=]
-       | \b(?:Bearer|Basic)\s)
-    [\s*_]* (?: (?P<quote>```|~~~|"{3}|'{3}|["'`]) (?:\\.|(?!(?P=quote)).)* (?:(?P=quote)|\Z) )?
-    [^\r\n]*
-""", re.DOTALL)
+# A secret may span lines, Markdown fences or multiple text parts. Withhold
+# the entire message on a credential signal rather than guessing where it ends.
+sensitive = re.compile(r"""(?ix)
+    -----BEGIN[^\n]*PRIVATE[ ]KEY
+    | postgres(?:ql)?:// | https?://\S*(?:@|%(?:25)*40)
+    | \b(?:Bearer|Basic)\s
+    | \b[\w-]*(?:(?:API|PRIVATE|ACCESS|SECRET)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)
+      [\s"'`*_\]]*[:=]
+    | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
+""")
 private = re.compile(r"""(?ix)
     (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
     | (?:/private/var/|/tmp/)\S+
-    | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
-    | [a-z0-9/+_=-]{100,}
-""", re.DOTALL)
-# Some providers put a private block inside an otherwise ordinary text part.
-internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system(?:-reminder)?|developer|irc)\b", re.I)
-marker = '<!-- clara-payables: public session export v3 -->'
-previous = ('<!-- clara-payables: public session export -->', '<!-- clara-payables: public session export v2 -->')
+""")
+opaque = re.compile(r"https?://\S+|([a-z0-9/+_=-]{100,})", re.I)
+internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system|developer|irc)(?![a-z0-9])", re.I)
+marker = '<!-- clara-payables: public session export v4 -->'
+previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3"))
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -59,20 +59,14 @@ notice = ("Selected sessions · São Paulo time. Public dialogue and tool names 
 
 
 def redact(text):
-    # A label can hide a PEM header; decoding URL credentials can turn data
-    # into delimiters. Remove complete blocks and URLs before each decoding step.
     for _ in range(4):
-        if internal.search(text):
+        if internal.search(text) or sensitive.search(text):
             return "[redacted]"
-        value = pem.sub("[redacted]", text)
-        value = credential_url.sub("[redacted]", value)
-        value = assignment.sub("[redacted]", value)
-        value = private.sub("[redacted]", value.replace(str(Path.home()), "~"))
-        decoded = re.sub(r"\\[nrt]", " ", unquote(value))
-        if decoded == value:
-            if any(rule.search(value) for rule in (pem, credential_url, assignment, private)):
-                return "[redacted]"
-            return escape(value)
+        decoded = re.sub(r"\\[nrt]", " ", unquote(text))
+        if decoded == text:
+            public = private.sub("[redacted]", text.replace(str(Path.home()), "~"))
+            public = opaque.sub(lambda m: "[redacted]" if m[1] else m[0], public)
+            return escape(public)
         text = decoded
     return "[redacted]"
 
@@ -103,7 +97,7 @@ def render(source, target):
                 if isinstance(parts, str):
                     text = parts
                 else:
-                    text = "\n".join(p["text"] for p in parts if p["type"] == "text")
+                    text = "".join(p["text"] for p in parts if p["type"] == "text")
                     for p in parts:
                         if role == "assistant" and p["type"] == "toolCall":
                             name = p["name"]
@@ -131,16 +125,18 @@ def render(source, target):
 
 out.mkdir(parents=True, exist_ok=True)
 # Finish every input before replacing any page. Publish the index last.
-with TemporaryDirectory(dir=out) as tmp:
+with TemporaryDirectory(dir=sessions, prefix="export-") as tmp:
     stage = Path(tmp)
     links = []
     names = {"index.html"}
     # Unmarked viewer pages can embed an entire private session. Never silently retain one.
     archived = {}
     for old in out.iterdir():
+        if old.is_dir() or old.is_symlink():
+            sys.exit(f"Move unexpected directory or link {old.name!r} out of the archive before refreshing.")
         if old.suffix.lower() not in (".html", ".htm"):
             continue
-        if old.is_symlink() or not old.is_file():
+        if not old.is_file():
             sys.exit("Unsafe output path; existing export unchanged.")
         if old.name == "index.html":
             continue
@@ -153,7 +149,8 @@ with TemporaryDirectory(dir=out) as tmp:
     for stem in selection:
         name = stem + ".html"
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem)
-                or name.lower() in names or private.search(stem)):
+                or name.lower() in names or private.search(stem) or sensitive.search(stem)
+                or opaque.search(stem)):
             sys.exit("Unsafe session filename; existing export unchanged.")
         names.add(name.lower())
         source = sessions / (stem + ".jsonl")
@@ -171,10 +168,17 @@ with TemporaryDirectory(dir=out) as tmp:
         page = stage / (stem + ".html")
         if page.exists():
             page.replace(out / page.name)
+    # APFS can retain the old spelling when replacing a case-insensitive match.
+    selected = {stem.lower() + ".html": stem + ".html" for stem in selection}
+    for name in archived:
+        target = selected.get(name.lower())
+        old = out / name
+        if target and target != name and old.exists() and old.samefile(out / target):
+            old.rename(out / target)
     index.replace(out / index.name)
     # Only removal from the explicit list retires an archive, not a missing local log.
-    for name in archived:
-        if name.lower() not in names:
-            (out / name).unlink()
+    for old in out.iterdir():
+        if old.name in archived and old.name != selected.get(old.name.lower()):
+            old.unlink()
 print(f"Exported {len(selection)} public session(s) to {out}/index.html")
 PY

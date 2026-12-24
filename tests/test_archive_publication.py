@@ -56,13 +56,59 @@ def test_retiring_last_session_requires_empty_manifest_and_flag(tmp_path, archiv
     assert (out / "notes.txt").read_text() == "Unrelated notes"
 
 
+def test_abandoned_staging_directory_blocks_retirement(tmp_path, archive):
+    command, manifest, out = archive
+    abandoned = out / "tmpabcdefgh"
+    abandoned.mkdir()
+    private = abandoned / "private.html"
+    private.write_text("<p>synthetic private value</p>")
+    notes = out / "notes.txt"
+    notes.write_text("Unrelated notes")
+    files = [out / "index.html", out / "first.html", notes, private]
+    before = {path: path.read_bytes() for path in files}
+
+    manifest.write_text("")
+    retire = [*command, "--retire-all"]
+    result = subprocess.run(
+        retire, cwd=tmp_path, check=False, capture_output=True, text=True
+    )
+    assert result.returncode != 0
+    assert abandoned.name in result.stderr
+    assert {path: path.read_bytes() for path in files} == before
+
+    saved = abandoned.rename(tmp_path / "quarantine")
+    subprocess.run(retire, cwd=tmp_path, check=True)
+    assert not (out / "first.html").exists()
+    assert "first.html" not in (out / "index.html").read_text()
+    assert notes.read_text() == "Unrelated notes"
+    assert (saved / private.name).read_bytes() == before[private]
+
+
+def test_case_only_replacement_matches_index_on_disk(tmp_path, archive):
+    command, manifest, out = archive
+    source = tmp_path / ".omp-sessions/first.jsonl"
+    entry = json.loads(source.read_text())
+    entry["message"]["content"] = "Updated dialogue"
+    source.rename(source.with_name("First.jsonl")).write_text(json.dumps(entry) + "\n")
+    manifest.write_text("First\n")
+
+    subprocess.run(command, cwd=tmp_path, check=True)
+    index = (out / "index.html").read_text()
+    links = re.findall(r"""href=["']([^"']+\.html)["']""", index)
+    assert links == ["First.html"]
+    # A case-insensitive lookup can succeed even when the published spelling is wrong.
+    pages = {p.name for p in out.iterdir() if p.suffix == ".html"}
+    assert pages == {"index.html", *links}
+    assert "Updated dialogue" in (out / links[0]).read_text()
+
+
 def test_previous_export_requires_source_to_republish(tmp_path, archive):
     command, _, out = archive
     page = out / "first.html"
     index = out / "index.html"
     before = index.read_bytes()
-    current = "<!-- clara-payables: public session export v3 -->"
-    previous = "<!-- clara-payables: public session export v2 -->"
+    current = "<!-- clara-payables: public session export v4 -->"
+    previous = "<!-- clara-payables: public session export v3 -->"
     clean = page.read_text()
     assert current in clean
     page.write_text(clean.replace(current, previous) + "<p>synthetic private value</p>")

@@ -27,31 +27,40 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     pem = f"-----BEGIN {key_type}-----\n{key_body}\n-----END {key_type}-----"
     bearer = "Q7w2R9m3X8p4"
     basic = "VGVzdDpFeGFtcGxl"
+    public_url = (
+        "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/"
+        "managing-protected-branches/about-protected-branches"
+    )
     credentials = (
-        f"Authorization: Bearer private-bearer-{'B' * 24}\n"
-        "password=private-password-012345\n"
-        f"access_token: Bearer {bearer}\n"
-        f"TOKEN=Basic {basic}\n"
-        f"**TOKEN**: **Bearer {bearer}**\n"
-        f"**TOKEN**: **Basic {basic}**\n"
-        "PASSWORD=`private-first private-second`\n"
-        "TOKEN=`private-left,private-right`\n"
-        f"Bearer%20ghp_{'G' * 36}\n"
-        f"value%3Dghp_{'H' * 36}\n"
-        f"line\\nghp_{'J' * 36}\n"
-        f"use%20sk-{'K' * 32}\n"
-        "**Password:** `private-value`\n"
-        "**Password**: `private-value`\n"
-        f'CLIENT_SECRET="{pem}"\n'
-        f"PRIVATE_KEY:\n{pem}\n"
-        'PASSWORD="private-start\nprivate-middle\nprivate-end"\n'
-        "PRIVATE_KEY='private-top\nprivate-bottom'\n"
-        "CLIENT_SECRET:\n```\nprivate-fenced\nprivate-tail\n```\n"
-        "http://private-web:private-left%2Fprivate-right@127.0.0.1/\n"
-        "postgresql://private-db:private-one%20private-two%0Aprivate-three@db.test/db\n"
-        "https://private-nested:private-prefix%252Fprivate-suffix@example.test/\n"
-        f"See task-breakdown.md using sk-{'X' * 32}\n"
-        f"{pem}"
+        f"Authorization: Bearer private-bearer-{'B' * 24}",
+        "password=private-password-012345",
+        f"access_token: Bearer {bearer}",
+        f"TOKEN=Basic {basic}",
+        f"**TOKEN**: **Bearer {bearer}**",
+        f"**TOKEN**: **Basic {basic}**",
+        "PASSWORD=`private-first private-second`",
+        "TOKEN=`private-left,private-right`",
+        f"Bearer%20ghp_{'G' * 36}",
+        f"value%3Dghp_{'H' * 36}",
+        f"line\\nghp_{'J' * 36}",
+        f"use%20sk-{'K' * 32}",
+        "**Password:** `private-value`",
+        "**Password**: `private-value`",
+        f'CLIENT_SECRET="{pem}"',
+        f"PRIVATE_KEY:\n{pem}",
+        'PASSWORD="private-start\nprivate-middle\nprivate-end"',
+        "PRIVATE_KEY='private-top\nprivate-bottom'",
+        "CLIENT_SECRET:\n```\nprivate-fenced\nprivate-tail\n```",
+        "http://private-web:private-left%2Fprivate-right@127.0.0.1/",
+        "postgresql://private-db:private-one%20private-two%0Aprivate-three@db.test/db",
+        "https://private-nested:private-prefix%252Fprivate-suffix@example.test/",
+        f"Using sk-{'X' * 32}",
+        pem,
+        'TOKEN=private-first PASSWORD="private-start\nprivate-continuation\nprivate-end"',
+        "SECRET_KEY=private-secret",
+        'os.environ["TOKEN"] = "private-environment"',
+        "config['password'] = 'private-config'",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate-pgp\n-----END PGP PRIVATE KEY BLOCK-----",
     )
     entries = [
         {
@@ -68,11 +77,9 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             "details": {"args": "Original request"},
             "content": "private-injected-skill",
         },
-        message(
-            "user",
-            "Show <script>alert(1)</script> & notes /Users/private-user/file "
-            "%2FUsers%2Fprivate-encoded%2Ffile github_pat_" + "A" * 48,
-        ),
+        message("user", "Show <script>alert(1)</script> & notes"),
+        message("user", "/Users/private-user/file %2FUsers%2Fprivate-encoded%2Ffile"),
+        message("user", "github_pat_" + "A" * 48 + "\nprivate-pat-tail"),
         message(
             "assistant",
             [
@@ -105,10 +112,36 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             "assistant",
             [{"type": "text", "text": "Before <thinking>private-unclosed"}],
         ),
+        message("user", "<system_prompt>private-prompt</system_prompt>"),
+        message(
+            "user", '<SYSTEM_PROMPT source="test">\nprivate-uppercase\n</SYSTEM_PROMPT>'
+        ),
+        message(
+            "assistant",
+            [{"type": "text", "text": "Before <system_prompt>private-unclosed-prompt"}],
+        ),
         message("user", "PASSWORD:\n```\nprivate-open\nprivate-unclosed-tail"),
         message(
-            "assistant", [{"type": "text", "text": credentials + "\nFinal answer"}]
+            "assistant",
+            [
+                {"type": "text", "text": "private-prefix\nAuthorization: Bearer "},
+                {"type": "text", "text": "private-split-value\nprivate-split-tail"},
+            ],
         ),
+        *(
+            message(
+                "assistant",
+                [
+                    {
+                        "type": "text",
+                        "text": f"private-before\n{value}\nprivate-after-{i}",
+                    }
+                ],
+            )
+            for i, value in enumerate(credentials)
+        ),
+        message("user", f"See task-breakdown.md and {public_url}"),
+        message("assistant", [{"type": "text", "text": "Final answer"}]),
     ]
     source = sessions / "a.jsonl"
     source.write_text(
@@ -135,6 +168,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     assert "Answer &lt;done&gt; &amp; more" in transcript
     assert "Final answer" in transcript
     assert "task-breakdown.md" in transcript
+    assert public_url in transcript
     visible = re.sub(r"<[^>]*>", " ", transcript)
     tool = re.search(r"\bread\b", visible)
     assert tool and visible.index("Answer &lt;done&gt;") < tool.start()
