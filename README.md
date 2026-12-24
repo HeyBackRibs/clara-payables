@@ -577,6 +577,41 @@ ledger difference, an active rate breach, unresolved work or missing evidence.
 
 A restart does not resume paused schedules or authorize promotion.
 
+## Qualify the demo (Stage 0)
+
+Keep all flags off in the rehearsal workspace. Run `./scripts/verify.sh --full`
+against disposable databases and attach the successful Application CI run
+for the exact commit. The [four design contracts](docs/engineering/current-mvp-design.md#pre-implementation-verification-matrix)
+have separate evidence:
+
+| Contract | Evidence in `tests/` |
+| --- | --- |
+| State and authorization | `test_auth.py`, `test_authorization*.py`, `batches/test_approval.py`, `batches/test_reversal.py` |
+| Transactions and concurrency | `test_capture.py`, `test_execution_guards.py`, `batches/test_atomicity.py`, `batches/test_schedule.py` |
+| Ownership and recovery | `test_execution.py`, `batches/test_interruptions.py`, `batches/test_sweep*.py`, `batches/test_outcomes.py` |
+| Evidence and stops | `test_publisher.py`, `test_safety*.py`, `test_calendar_upgrade.py`, `batches/test_rollback_matrix.py` |
+
+The defaults-off Playwright checks in `e2e/test_payments.py` and
+`e2e/test_batches.py` cover the three roles, invalid rails, a wrong code,
+overdue charges and a cutoff rollover without sending. Enabled tests and
+the 42 rollback cases run separately. They do not enable the workspace or
+replace the Stage 2 drills.
+
+**Hold promotion without moderated results and Engineering Lead sign-off.**
+Product Design observes eight operators and four approvers with execution
+off. Ask each to identify the overdue total, check the rolled settlement
+date, use the correct confirmation code and explain a rejected utility bill.
+Score the whole journey once per participant. Any wrong-date approval takes
+precedence over all other outcomes. Keep the anonymized CSV outside the repo:
+
+- Header: `participant,role,outcome`. Use unique aliases such as `p01` (p + two digits).
+- `role`: `operator` or `approver`. `outcome`: `wrong_date`, `incomplete`,
+  `assisted` or `unassisted` (all tasks correct without help).
+- Run `uv run python scripts/qualify_usability.py /path/to/observations.csv`.
+  Require at least 11 of 12 unassisted and zero wrong-date approvals. Missing,
+  duplicate or invalid evidence blocks promotion. The calculator cannot verify
+  who took part or whether the release was approved.
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
