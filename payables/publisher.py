@@ -143,15 +143,8 @@ REJECTION_CODES = (
     "REGISTRY_TIMEOUT",
     *_VALIDATION.values(),
 )
-_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+UUID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _REFERENCE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
-
-
-def valid_reference(value):
-    return bool(
-        _UUID.fullmatch(value)
-        or (_REFERENCE.fullmatch(value) and not re.search(r"[0-9]{6}", value))
-    )
 
 
 def _field(key, value, payload):
@@ -196,9 +189,12 @@ def _field(key, value, payload):
     if not isinstance(value, str):
         return False
     if key.endswith("_user_id") or key in ("bill_id", "company_id"):
-        return valid_reference(value)
+        return bool(
+            UUID_PATTERN.fullmatch(value)
+            or (_REFERENCE.fullmatch(value) and not re.search(r"[0-9]{6}", value))
+        )
     if key.endswith("_id"):
-        return bool(_UUID.fullmatch(value))
+        return bool(UUID_PATTERN.fullmatch(value))
     if key.endswith(("_key", "_hash")):
         return bool(re.fullmatch(r"[a-f0-9]{64}", value))
     if key == "status":
@@ -351,11 +347,11 @@ def _valid(conn, event):
         _field(k, v, p) for k, v in p.items()
     ):
         return False
-    if batch is not None and not _UUID.fullmatch(batch):
+    if batch is not None and not UUID_PATTERN.fullmatch(batch):
         return False
     ref = event["business_key"].removeprefix(company + ":")
     if key in ("audit_id", "log_id"):
-        if not _UUID.fullmatch(ref):
+        if not UUID_PATTERN.fullmatch(ref):
             return False
     else:
         ref = ":".join(

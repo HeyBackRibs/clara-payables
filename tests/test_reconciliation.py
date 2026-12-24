@@ -5,6 +5,7 @@ from io import StringIO
 import pytest
 
 from payables.app import create_app
+from payables.reconciliation import _cell
 from payables.seed import DEMO_USERS, seed
 from tests import test_execution as execution
 
@@ -115,6 +116,12 @@ def test_export_payment_history(client, db, failure, status, outcome):
     _login(client)
     rows = list(csv.DictReader(StringIO(client.get(URL).text)))
     assert {row["payment_id"] for row in rows} == {pid}
+    assert {(r["log_id"], r["bill_id"], r["attempt_id"]) for r in rows} == set(
+        db.execute(
+            "SELECT log_id, bill_id, attempt_id FROM reconciliation_logs WHERE payment_id=%s",
+            (pid,),
+        )
+    )
     assert [
         (row["status"], row["provider_outcome"], row["rejection_code"]) for row in rows
     ] == [
@@ -122,6 +129,26 @@ def test_export_payment_history(client, db, failure, status, outcome):
         ("DISPATCH_STARTED", "", ""),
         (status, outcome, failure or ""),
     ]
+
+
+def _ref(value):
+    return "ref:" + sha256(value.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("bill_id", "bill-1"),
+        ("bill_id", "bill-2"),
+        ("bill_id", "dashboard-9"),
+        ("payment_id", "dashboard-3"),
+        ("attempt_id", "attempt-dashboard-3"),
+        ("log_id", "dashboard-claim"),
+    ],
+)
+def test_seeded_ids_are_only_public_in_their_own_fields(column, value):
+    assert _cell(column, value) == value
+    assert _cell("batch_id", value) == _ref(value)
 
 
 def test_export_preserves_each_observation_and_protects_text(client, db):
@@ -159,7 +186,7 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
         SELECT id, 'clara-demo', 'bill-2', '+2', '-1', 'second-key', 1, 9790, 0, 0,
             'private status', '00090000010000000000000000000018616670000010001',
             '  @São,"x"', '2026-12-24 15:00:30+00'
-        FROM (VALUES ('admin@clara.test'), ('00.000.000/0000-02'),
+        FROM (VALUES ('admin@clara.test'), ('00.000.000/0000-02'), ('CPF-123-456-789-09'),
                      ('00090000010000000000000000000018616670000010001'),
                      ('+55 (11) 99999-9999')) AS restricted(id);
     """)
@@ -174,18 +201,19 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
         ("UNKNOWN_TIMEOUT", "REGISTRY_TIMEOUT"),
         ("CONFIRMED_PAID", "PAID"),
         ("REVERSED", "REVERSED"),
-        *([("OTHER", "OTHER")] * 4),
+        *([("OTHER", "OTHER")] * 5),
         ("DEFINITIVE_FAILED", ""),
     ]
-    assert [r["log_id"] for r in rows[:4]] == ["y", "z", "b", "a"]
-    assert len({r["log_id"] for r in rows[4:]}) == 5
+    assert [r["log_id"] for r in rows[:4]] == [_ref(i) for i in ("y", "z", "b", "a")]
+    assert len({r["log_id"] for r in rows[4:]}) == 6
     assert all(r["log_id"].startswith("ref:") for r in rows[4:])
+    assert _ref("CPF-123-456-789-09") in {r["log_id"] for r in rows[4:]}
     assert rows[2] == {
-        "log_id": "b",
-        "batch_id": "batch",
+        "log_id": _ref("b"),
+        "batch_id": _ref("batch"),
         "bill_id": "bill-1",
-        "payment_id": "p",
-        "attempt_id": "attempt",
+        "payment_id": _ref("p"),
+        "attempt_id": _ref("attempt"),
         "attempt_number": "2",
         "idempotency_fingerprint": sha256(b"private-key").hexdigest(),
         "registry_quote_centavos": "10210",
@@ -203,8 +231,8 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
     failed = rows[-1]
     assert failed["batch_id"] == failed["registry_quote_centavos"] == ""
     assert failed["clearing_cogs_centavos"] == "9007199254740993"
-    assert {r["payment_id"] for r in rows[4:]} == {"ref:" + sha256(b"+2").hexdigest()}
-    assert failed["attempt_id"] == "ref:" + sha256(b"-1").hexdigest()
+    assert {r["payment_id"] for r in rows[4:]} == {_ref("+2")}
+    assert failed["attempt_id"] == _ref("-1")
     assert all(row["rejection_code"] == "OTHER" for row in rows[4:])
     for private in (
         "private-key",
@@ -213,6 +241,7 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
         "private status",
         "São",
         "00.000.000/0000-02",
+        "CPF-123-456-789-09",
         "99999-9999",
         "@clara.test",
         "demo-001",

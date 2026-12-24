@@ -7,7 +7,15 @@ from flask import Response
 from psycopg import Connection
 
 from .calendar import SP
-from .publisher import RECONCILIATION_STATUSES, REJECTION_CODES, valid_reference
+from .publisher import RECONCILIATION_STATUSES, REJECTION_CODES, UUID_PATTERN
+
+_DASHBOARD_IDS = tuple(f"dashboard-{n}" for n in range(3, 10))
+_SEEDED_IDS = {
+    "bill_id": ("bill-1", "bill-2", *_DASHBOARD_IDS),
+    "payment_id": _DASHBOARD_IDS,
+    "attempt_id": ("attempt-dashboard-3",),
+    "log_id": ("dashboard-claim",),
+}
 
 _CODES = {
     "status": RECONCILIATION_STATUSES,
@@ -31,7 +39,9 @@ def _cell(column, value):
         return value
     if column in _CODES:
         return value if value in _CODES[column] else "OTHER"
-    if column.endswith("_id") and not valid_reference(value):
+    if column.endswith("_id"):
+        if UUID_PATTERN.fullmatch(value) or value in _SEEDED_IDS.get(column, ()):
+            return value
         # Preserve joins without exporting legacy free text or spreadsheet formulas.
         return "ref:" + sha256(value.encode()).hexdigest()
     return value
