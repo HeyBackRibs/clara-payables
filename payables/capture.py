@@ -115,7 +115,7 @@ def _audit(
     version=None,
     batch_id=None,
 ):
-    if action == "batch_review":
+    if action in ("batch_review", "batch_retry"):
         boundary = "selection"
     elif action in ("lookup", "upload", "quote"):
         boundary = "validation"

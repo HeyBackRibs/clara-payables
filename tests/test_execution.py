@@ -404,7 +404,7 @@ def test_pay_refusal_releases_once(
     assert db.execute(
         "SELECT bill_id, paid_from, detected_source FROM bill_external_settlements"
     ).fetchall() == ([("bill-1", "other_bank", "registry_pay")] if external else [])
-    if external:
+    if external or failure == "EXPIRED_OR_CANCELED_BOLETO":
         _blocked(auto)
     elif failure == "PROVIDER_INTERNAL_ERROR":
         db.execute("DELETE FROM mock_payment_outcomes")

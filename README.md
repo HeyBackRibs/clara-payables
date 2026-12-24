@@ -87,6 +87,26 @@ even if execution is paused. A timeout keeps funds on hold. A definitive
 refusal releases only the affected funds. A changed price or date stops
 the remaining unsent payments without undoing earlier debits.
 
+### Retry failed items
+
+As the original operator, open a batch in **Payments** and choose
+**Retry Failed Items**. This creates a new review for today, not a send.
+Only confirmed unpaid failures with released funds and no replacement are
+eligible. Settled, reversed, externally paid, expired or canceled boletos
+and unresolved attempts stay out. A new price is required for each item.
+
+Review the selection, then submit and confirm again under the current policy.
+The original debits and results remain unchanged. Each new attempt has a
+fresh key and links to the failed payment. Reopening an unchanged retry returns
+its saved draft. A changed day or newly confirmed failure refreshes prices.
+Narrowing the selection keeps its source batch. If none of your selected
+items are still eligible, choose again in Weekly Payment Run rather than
+automatically adding anything you removed. To include other bills, select
+**Start a separate run** before Review. A different open review for the week
+is never overwritten by Retry Failed Items. After a submitted replacement
+is rejected or canceled, use a regular weekly review with fresh consent.
+The replacement owns the link to the failed attempt even if it never sent.
+
 ### Recover after an interruption
 
 Run `uv run python -m payables recover` on startup and periodically (for

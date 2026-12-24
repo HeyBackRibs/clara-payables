@@ -8,6 +8,7 @@
   const error = dialog.querySelector('[role="alert"]');
   const details = find('batch-details');
   const refresh = find('refresh-batch');
+  const retryReview = find('batch-retry-review');
   const confirm = find('confirm-batch');
   const code = confirm?.elements.code;
   const reassign = find('reassign-batch');
@@ -124,6 +125,7 @@
     }
     effect.hidden = !effect.textContent;
     find('check-batch').hidden = !['PROCESSING', 'SETTLED', 'PARTIALLY_SETTLED'].includes(batch.status);
+    if (retryReview) retryReview.hidden = !batch.can_retry;
     if (find('cancel-batch')) find('cancel-batch').hidden = !pending;
     if (reject) {
       find('batch-decision').hidden = !pending || !!challenge;
@@ -197,6 +199,10 @@
     run(async () => {
       try {
         const batch = await request(`${path}/${operation}`, data);
+        if (operation === 'retry') {
+          location.assign(`/weekly?week_start=${encodeURIComponent(batch.week_start)}`);
+          return;
+        }
         clearCode();
         destination = batch.status === 'PENDING_APPROVAL' ? '/?tab=pending' : '/?tab=overview';
         const focus = await show(batch);
@@ -232,6 +238,7 @@
   });
   find('reset-batch')?.addEventListener('click', () => decide('reset'));
   find('check-batch').addEventListener('click', () => decide('reconcile'));
+  find('retry-failed-items')?.addEventListener('click', () => decide('retry'));
 
   function dismiss() {
     run(async () => {

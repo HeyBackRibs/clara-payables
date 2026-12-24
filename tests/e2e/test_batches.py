@@ -145,6 +145,10 @@ def test_approver_release_then_late_settlement_with_execution_off(site, db):
     _balance(page, "R$ 0,00")
     member.click()
     _results(dialog, "Settled", "Paid", "R$ 200,00")
+    _assert_single_debits(db)
+
+
+def _assert_single_debits(db):
     debits = db.execute("""
         SELECT p.bill_id, l.amount_centavos FROM ledger_entries l
         JOIN payments p USING (company_id, payment_id)
@@ -159,6 +163,44 @@ def test_automatic_approval_releases_only_refused_members_funds(site, db):
     dialog = _submit(site, db, "INVALID_PAYEE_DATA")
     expect(dialog.get_by_role("heading", name="Partially settled")).to_be_visible()
     dialog.get_by_role("button", name="Close").click()
-    _balance(site.page, "R$ 102,10")
-    site.page.get_by_role("button", name="View batch for Embalagens Demo").click()
+    page = site.page
+    _balance(page, "R$ 102,10")
+    page.get_by_role("button", name="View batch for Embalagens Demo").click()
     _results(dialog, "Partially settled", "Failed · Invalid payee data", "R$ 97,90")
+
+    db.execute("DELETE FROM mock_payment_outcomes WHERE bill_id='bill-1'")
+    db.execute(
+        "UPDATE companies SET approval_rule='one_approver', approver_user_id='demo-002'"
+    )
+    db.commit()
+    site.now += timedelta(minutes=1)
+    dialog.get_by_role("button", name="Retry Failed Items").click()
+    page.wait_for_url("**/weekly?week_start=2026-12-21")
+    expect(page.get_by_text("1 selected", exact=True)).to_be_visible()
+    expect(page.get_by_role("checkbox", name="Papelaria Demo")).to_be_checked()
+    expect(page.get_by_text("Total R$ 102,10")).to_be_visible()
+    assert db.execute(
+        "SELECT bill_id, quote_centavos FROM registry_quotes WHERE quoted_at_sp >= %s",
+        (site.now,),
+    ).fetchall() == [("bill-1", 10210)]
+
+    page.get_by_role("button", name="Submit Batch").click()
+    expect(dialog.get_by_text("approver@clara.test", exact=True)).to_be_visible()
+    _confirm(dialog)
+    expect(dialog.get_by_role("heading", name="Pending approval")).to_be_visible()
+    dialog.get_by_role("button", name="Close").click()
+    page.wait_for_url("**/?tab=pending")
+    _balance(page, "R$ 102,10")
+
+    site.login("approver")
+    page.get_by_role("button", name="Pending Approval").click()
+    page.get_by_role("button", name="View batch for Papelaria Demo").click()
+    dialog.get_by_role("button", name="Approve batch").click()
+    _confirm(dialog)
+    expect(dialog.get_by_role("heading", name="Settled", exact=True)).to_be_visible()
+    expect(dialog.get_by_role("listitem")).to_have_count(1)
+    expect(dialog.get_by_role("listitem")).to_contain_text("Papelaria Demo")
+    dialog.get_by_role("button", name="Close").click()
+    page.wait_for_url("**/?tab=overview")
+    _balance(page, "R$ 0,00")
+    _assert_single_debits(db)
