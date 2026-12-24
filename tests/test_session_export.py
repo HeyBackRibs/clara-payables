@@ -19,7 +19,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     (tmp_path / script.parent).mkdir()
     shutil.copyfile(Path(__file__).resolve().parents[1] / script, tmp_path / script)
     manifest = tmp_path / script.parent / "public-sessions.txt"
-    manifest.write_text("a\n")
+    manifest.write_text("a deadbeef\n")
     sessions = tmp_path / ".omp-sessions"
     sessions.mkdir()
     key_type = "PRIVATE KEY"
@@ -31,6 +31,8 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/"
         "managing-protected-branches/about-protected-branches"
     )
+    clean_text = r"See https://example.test/a%2Fb?q=two%20words and literal \n here"
+    aggregate = "Internal survey: 417 of 593 respondents chose apricot."
     credentials = (
         f"Authorization: Bearer private-bearer-{'B' * 24}",
         "password=private-password-012345",
@@ -54,6 +56,12 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "http://private-web:private-left%2Fprivate-right@127.0.0.1/",
         "postgresql://private-db:private-one%20private-two%0Aprivate-three@db.test/db",
         "https://private-nested:private-prefix%252Fprivate-suffix@example.test/",
+        "custom+transport://private-account:private-pass@host.test/",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ." + "S" * 43,
+        "xoxb-" + "1" * 12 + "-" + "2" * 12 + "-" + "L" * 24,
+        "https://hooks.slack.com/services/T12345678/B12345678/" + "W" * 24,
+        "https://example.test/path?ref=" + "aB3z" * 16,
+        "https://example.test/path#" + "xY7q" * 16,
         f"Using sk-{'X' * 32}",
         pem,
         'TOKEN=private-first PASSWORD="private-start\nprivate-continuation\nprivate-end"',
@@ -78,6 +86,8 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             "content": "private-injected-skill",
         },
         message("user", "Show <script>alert(1)</script> & notes"),
+        message("user", clean_text),
+        message("user", aggregate) | {"id": "deadbeef"},
         message("user", "/Users/private-user/file %2FUsers%2Fprivate-encoded%2Ffile"),
         message("user", "github_pat_" + "A" * 48 + "\nprivate-pat-tail"),
         message(
@@ -128,6 +138,13 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
                 {"type": "text", "text": "private-split-value\nprivate-split-tail"},
             ],
         ),
+        message(
+            "assistant",
+            [
+                {"type": "text", "text": "private-adjacent"},
+                {"type": "text", "text": "ghp_" + "Z" * 36},
+            ],
+        ),
         *(
             message(
                 "assistant",
@@ -146,7 +163,10 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     source = sessions / "a.jsonl"
     source.write_text(
         "".join(
-            json.dumps(entry | {"timestamp": f"2026-01-01T00:00:{i:02d}.000Z"}) + "\n"
+            json.dumps(
+                entry | {"timestamp": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}.000Z"}
+            )
+            + "\n"
             for i, entry in enumerate(entries)
         )
     )
@@ -169,6 +189,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     assert "Final answer" in transcript
     assert "task-breakdown.md" in transcript
     assert public_url in transcript
+    assert clean_text in transcript
     visible = re.sub(r"<[^>]*>", " ", transcript)
     tool = re.search(r"\bread\b", visible)
     assert tool and visible.index("Answer &lt;done&gt;") < tool.start()
@@ -178,6 +199,13 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     published = "\n".join((raw, decoded, unquote(decoded))).lower()
     for marker in (
         "private-",
+        aggregate.lower(),
+        "s" * 43,
+        "l" * 24,
+        "w" * 24,
+        "ab3z" * 16,
+        "xy7q" * 16,
+        "z" * 36,
         "/users/",
         "github_pat_",
         bearer.lower(),
@@ -196,7 +224,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     source.write_text(
         source.read_text().replace("Final answer", "Unpublished revision")
     )
-    manifest.write_text("a\nb\n")
+    manifest.write_text("a deadbeef\nb deadbeef\n")
     second = sessions / "b.jsonl"
     second.write_text('{"type":"session"\n')
     assert subprocess.run(command, check=False, cwd=tmp_path).returncode != 0
@@ -215,6 +243,9 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     second_page = output / second_href
     assert "Second request" in second_page.read_text()
     assert "Original request" in (output / href).read_text()
+    assert "Unpublished revision" in (output / href).read_text()
+    for page in output.glob("*.html"):
+        assert aggregate not in unquote(unescape(page.read_text()))
 
     (output / ".gitkeep").touch()
     (output / "note.txt").write_text("Keep this note")
@@ -225,7 +256,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     assert (output / href).read_bytes() == archive
     assert "Second request" in second_page.read_text()
 
-    manifest.write_text("a\n")
+    manifest.write_text("a deadbeef\n")
     subprocess.run(command, cwd=tmp_path, check=True)
     assert not second_page.exists()
     assert links.findall(index.read_text()) == [href]

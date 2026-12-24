@@ -31,6 +31,58 @@ def archive(tmp_path):
     return command, manifest, tmp_path / "docs/ai-sessions"
 
 
+def test_refresh_and_retire_without_sessions_directory(tmp_path, archive):
+    command, manifest, out = archive
+    page = out / "first.html"
+    index = out / "index.html"
+    published = page.read_bytes(), index.read_bytes()
+    sessions = tmp_path / ".omp-sessions"
+    shutil.rmtree(sessions)
+
+    subprocess.run(command, cwd=tmp_path, check=True)
+    assert (page.read_bytes(), index.read_bytes()) == published
+    assert not sessions.exists()
+
+    manifest.write_text("")
+    subprocess.run([*command, "--retire-all"], cwd=tmp_path, check=True)
+    assert not page.exists()
+    assert "first.html" not in index.read_text()
+
+
+def test_reviewed_cutoff_and_exclusions_survive_refresh(tmp_path, archive):
+    command, manifest, out = archive
+    source = tmp_path / ".omp-sessions/first.jsonl"
+    original = json.loads(source.read_text())
+    source.write_text(
+        "".join(
+            json.dumps(
+                {**original, "id": key, "message": {"role": "user", "content": body}}
+            )
+            + "\n"
+            for key, body in (
+                ("abc12345", "Restricted results"),
+                ("1234abcd", "Reviewed conclusion"),
+                ("feedabcd", "Unreviewed update"),
+            )
+        )
+    )
+    manifest.write_text("first @1234abcd abc12345\n")
+    subprocess.run(command, cwd=tmp_path, check=True)
+    page = out / "first.html"
+    published = page.read_text()
+    assert "Reviewed conclusion" in published
+    assert (
+        "Restricted results" not in published and "Unreviewed update" not in published
+    )
+    for policy in ("first @bbbbbbbb abc12345", "first @1234abcd bbbbbbbb"):
+        manifest.write_text(policy + "\n")
+        assert subprocess.run(command, cwd=tmp_path, check=False).returncode != 0
+        assert page.read_text() == published
+    source.unlink()
+    assert subprocess.run(command, cwd=tmp_path, check=False).returncode != 0
+    assert page.read_text() == published
+
+
 def test_retiring_last_session_requires_empty_manifest_and_flag(tmp_path, archive):
     command, manifest, out = archive
     page = out / "first.html"
@@ -107,8 +159,8 @@ def test_previous_export_requires_source_to_republish(tmp_path, archive):
     page = out / "first.html"
     index = out / "index.html"
     before = index.read_bytes()
-    current = "<!-- clara-payables: public session export v4 -->"
-    previous = "<!-- clara-payables: public session export v3 -->"
+    current = "<!-- clara-payables: public session export v5 -->"
+    previous = "<!-- clara-payables: public session export v4 -->"
     clean = page.read_text()
     assert current in clean
     page.write_text(clean.replace(current, previous) + "<p>synthetic private value</p>")

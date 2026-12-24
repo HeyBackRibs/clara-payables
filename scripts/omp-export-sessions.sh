@@ -8,6 +8,7 @@ import json
 import re
 import sys
 from datetime import datetime
+from hashlib import sha256
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +21,15 @@ out = root / "docs/ai-sessions"
 lock = (root / "scripts/omp-export-sessions.sh").open("rb")
 fcntl.flock(lock, fcntl.LOCK_EX)
 sessions = root / ".omp-sessions"
-selection = (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines()
+selection = {}
+for line in (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines():
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?: @[0-9a-f]{8})?(?: [0-9a-f]{8})*", line):
+        sys.exit("Invalid session selection.")
+    stem, *ids = line.split()
+    if stem in selection:
+        sys.exit("Duplicate selected session.")
+    through = ids.pop(0)[1:] if ids and ids[0].startswith("@") else None
+    selection[stem] = through, set(ids), sha256(line.encode()).hexdigest()
 if (selection and sys.argv[2:]) or (not selection and sys.argv[2:] != ["--retire-all"]):
     sys.exit("Use --retire-all only with an empty selection to withdraw the full archive.")
 if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
@@ -31,7 +40,9 @@ zone = ZoneInfo("America/Sao_Paulo")
 # the entire message on a credential signal rather than guessing where it ends.
 sensitive = re.compile(r"""(?ix)
     -----BEGIN[^\n]*PRIVATE[ ]KEY
-    | postgres(?:ql)?:// | https?://\S*(?:@|%(?:25)*40)
+    | postgres(?:ql)?:// | [a-z][\w+.-]*://\S*(?:@|%(?:25)*40)
+    | \b(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|xox[abprs]-|hooks\.slack\.com/)
+    | https?://[^\s?#]*[?#]\S*[\w+/=-]{48,}
     | \b(?:Bearer|Basic)\s
     | \b[\w-]*(?:(?:API|PRIVATE|ACCESS|SECRET)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)
       [\s"'`*_\]]*[:=]
@@ -42,10 +53,10 @@ private = re.compile(r"""(?ix)
     | (?:/private/var/|/tmp/)\S+
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
 """)
-opaque = re.compile(r"https?://\S+|([a-z0-9/+_=-]{100,})", re.I)
+opaque = re.compile(r"https?://[^\s?#]+|([a-z0-9/+_=-]{100,})", re.I)
 internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system|developer|irc)(?![a-z0-9])", re.I)
-marker = '<!-- clara-payables: public session export v4 -->'
-previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3"))
+marker = '<!-- clara-payables: public session export v5 -->'
+previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3", " v4"))
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -59,23 +70,25 @@ notice = ("Selected sessions · São Paulo time. Public dialogue and tool names 
 
 
 def redact(text):
+    # Decode only for inspection. Public links and code must keep their spelling.
+    value = text
     for _ in range(4):
-        if internal.search(text) or sensitive.search(text):
+        if internal.search(value) or sensitive.search(value) or private.search(value):
             return "[redacted]"
-        decoded = re.sub(r"\\[nrt]", " ", unquote(text))
-        if decoded == text:
-            public = private.sub("[redacted]", text.replace(str(Path.home()), "~"))
-            public = opaque.sub(lambda m: "[redacted]" if m[1] else m[0], public)
-            return escape(public)
-        text = decoded
+        if any(m[1] for m in opaque.finditer(value)):
+            return "[redacted]"
+        decoded = re.sub(r"\\[nrt]", " ", unquote(value))
+        if decoded == value:
+            return escape(text)
+        value = decoded
     return "[redacted]"
 
 
-def render(source, target):
+def render(source, target, through, excludes, policy):
     tools = []
     messages = 0
     with source.open(encoding="utf-8") as lines, target.open("w", encoding="utf-8") as page:
-        print(header, marker, '<a href="index.html">All sessions</a>', f'<h1>{source.stem}</h1>', notice, file=page)
+        print(header, marker, f'<!-- {policy} -->', '<a href="index.html">All sessions</a>', f'<h1>{source.stem}</h1>', notice, file=page)
 
         def flush_tools():
             if tools:
@@ -83,8 +96,13 @@ def render(source, target):
                       ", ".join(tools), "</details>", file=page)
                 tools.clear()
 
+        omitted = set()
+        reached = False
         for line in lines:
             entry = json.loads(line)
+            if entry.get("id") in excludes:
+                omitted.add(entry["id"])
+                continue
             calls = []
             if entry["type"] == "custom_message" and entry.get("customType") == "skill-prompt":
                 role, text = "user", entry["details"]["args"]
@@ -97,7 +115,10 @@ def render(source, target):
                 if isinstance(parts, str):
                     text = parts
                 else:
-                    text = "".join(p["text"] for p in parts if p["type"] == "text")
+                    spans = [p["text"] for p in parts if p["type"] == "text"]
+                    text = "\n".join(spans)
+                    if len(spans) > 1 and redact("".join(spans)) == "[redacted]":
+                        text = "[redacted]"
                     for p in parts:
                         if role == "assistant" and p["type"] == "toolCall":
                             name = p["name"]
@@ -117,6 +138,11 @@ def render(source, target):
             print(f'<section id="entry-{messages}"><hr><strong>{role.capitalize()}</strong>',
                   f'<time>{stamp:%Y-%m-%d %H:%M:%S}</time>',
                   f'<p>{redact(text)}</p></section>', file=page)
+            if through and entry.get("id") == through:
+                reached = True
+                break
+        if (through and not reached) or omitted != excludes:
+            sys.exit("Missing reviewed message IDs; existing export unchanged.")
         flush_tools()
         if not messages:
             sys.exit("No public dialogue in a session; existing export unchanged.")
@@ -124,8 +150,8 @@ def render(source, target):
 
 
 out.mkdir(parents=True, exist_ok=True)
-# Finish every input before replacing any page. Publish the index last.
-with TemporaryDirectory(dir=sessions, prefix="export-") as tmp:
+# A checkout without local sessions only ever stages the index.
+with TemporaryDirectory(dir=sessions if sessions.is_dir() else root, prefix=".export-") as tmp:
     stage = Path(tmp)
     links = []
     names = {"index.html"}
@@ -145,20 +171,20 @@ with TemporaryDirectory(dir=sessions, prefix="export-") as tmp:
         current = prefix.startswith((header + " " + marker).encode())
         if not current and not any(prefix.startswith((header + " " + old).encode()) for old in previous):
             sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
-        archived[old.name] = current
-    for stem in selection:
+        archived[old.name] = prefix
+    for stem, (through, excludes, policy) in selection.items():
         name = stem + ".html"
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem)
                 or name.lower() in names or private.search(stem) or sensitive.search(stem)
-                or opaque.search(stem)):
+                or any(m[1] for m in opaque.finditer(stem))):
             sys.exit("Unsafe session filename; existing export unchanged.")
         names.add(name.lower())
         source = sessions / (stem + ".jsonl")
         if source.is_symlink() or (source.exists() and not source.is_file()):
             sys.exit("Unsafe session source; existing export unchanged.")
         if source.is_file():
-            render(source, stage / name)
-        elif not archived.get(name):
+            render(source, stage / name, through, excludes, policy)
+        elif not archived.get(name,b"").startswith(f"{header} {marker} <!-- {policy} -->".encode()):
             sys.exit("Missing or outdated archive. Restore the selected source and regenerate before publication.")
         links.append(f'<li><a href="{name}">{stem}</a></li>')
     index = stage / "index.html"

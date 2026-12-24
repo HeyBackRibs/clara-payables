@@ -648,9 +648,12 @@ browser. It contains the public build dialogue and tool names in São Paulo
 time, not tool arguments, results, hidden context or raw session files.
 
 `./scripts/omp-export-sessions.sh` publishes only the primary conversations
-listed in `scripts/public-sessions.txt` (one reviewed filename per line,
-without `.jsonl`). Do not list worker sessions. A missing local source keeps
-its archived page only if it uses the current sanitizer. Restore the original
+listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
+filename without `.jsonl`. An optional `@messageID` ends the snapshot at
+that message. Subsequent space-separated message IDs are exclusions. The
+build snapshot omits pilot findings and stops at the integrated test report.
+Do not list worker sessions. A missing local source keeps its archived page
+only if the sanitizer and selection are unchanged. Restore the original
 source to regenerate an outdated page. Removing a name retires that page on
 refresh. To withdraw the last page, empty the list and run
 `./scripts/omp-export-sessions.sh --retire-all`. Move any old embedded viewer
