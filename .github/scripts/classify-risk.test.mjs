@@ -25,6 +25,9 @@ test('each file reports its tier and rule, and the highest tier decides the PR',
     '.omp/rules/payables-invariants.md': 'R3 governance', '.env.local': 'R3 governance', 'scripts/verify.sh': 'R3 governance',
     'pyproject.toml': 'R3 governance', 'uv.lock': 'R3 governance',
     'docs/AGENTS.md': 'R3 agent-instructions', 'CLAUDE.md': 'R3 agent-instructions', 'docs/CODEOWNERS': 'R3 agent-instructions',
+    'AGENTS.override.md': 'R3 agent-instructions', 'payables/AGENTS.override.md': 'R3 agent-instructions',
+    'docs/CLAUDE.local.md': 'R3 agent-instructions', 'artifacts/current-mvp/prd.md': 'R0 documentation',
+    'NOTES.md': 'R3 unlisted', 'payables/prompt.md': 'R3 application',
     'web/new.ts': 'R3 unlisted', 'Dockerfile': 'R3 unlisted', 'package.json': 'R3 unlisted',
   };
   const { risk, files } = classify(Object.keys(expected).map(path => file(path)));
@@ -56,6 +59,8 @@ test('implementation scope, not risk, determines complexity', () => {
   check([file('README.md', 399)], 'R0', 'trivial', 'trivial');
   check([file('README.md', 400)], 'R0', 'fast-standard', 'fast-standard');
   check([file('uv.lock', 2000), file('tests/test_ledger.py', 1000)], 'R3', 'fast-standard', 'complex');
+  check([file('.github/notes.md', 150)], 'R3', 'trivial', 'complex');
+  check([file('package-lock.json', 1000)], 'R3', 'fast-standard', 'complex');
 });
 
 test('audit, findings and overrides raise the route, never the measured complexity', () => {

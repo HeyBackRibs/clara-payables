@@ -38,8 +38,9 @@ const approvedR2 = [];
 // The first match decides. Never infer safety from file contents: anything unlisted is R3.
 const rules = [
   ['governance', 'R3', path => /(^|\/)\./.test(path)],
-  ['agent-instructions', 'R3', path => /(^|\/)(agents|claude|gemini)\.md$|(^|\/)codeowners$/i.test(path)],
-  ['documentation', 'R0', path => /\.md$/.test(path)],
+  // Includes variants that tools load, such as AGENTS.override.md and CLAUDE.local.md.
+  ['agent-instructions', 'R3', path => /(^|\/)(agents|claude|gemini|skill)([._-][^/]*)?\.md$|(^|\/)codeowners$/i.test(path)],
+  ['documentation', 'R0', path => /(^|\/)README\.md$|^(docs|artifacts)\/.+\.md$/.test(path)],
   ['governance', 'R3', path => /^scripts\/|^(pyproject\.toml|uv\.lock)$/.test(path)],
   ['database', 'R3', path => /^(sql|fixtures|data)\/|\.sql$/.test(path)],
   ['styling', 'R1', path => /\.css$/.test(path)],
@@ -49,6 +50,9 @@ const rules = [
   ['unlisted', 'R3', () => true],
 ];
 
+// Prose, tests and generated lockfiles don't measure implementation scope, whatever their risk.
+const outsideScope = /\.md$|^tests\/|\.test\.|\.lock$|(^|\/)(package-lock|npm-shrinkwrap)\.json$|-lock\.yaml$/;
+
 export function classify(changes, { labels = [], audit = false, unresolved = false } = {}) {
   if (!Array.isArray(changes) || !changes.length) throw new Error('Empty change manifest');
   let total = 0, implementation = 0, count = 0;
@@ -57,7 +61,7 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
     const { path, lines, binary } = change;
     const [rule, tier] = binary ? ['binary', 'R3'] : rules.find(([, , matches]) => matches(path));
     total += lines;
-    if (tier !== 'R0' && !/^tests\/|\.test\.|\.lock$/.test(path)) {
+    if (!outsideScope.test(path)) {
       implementation += lines;
       count++;
     }
