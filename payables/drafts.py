@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from datetime import date
 from uuid import uuid4
 
-from psycopg import Connection, Cursor
+from psycopg import Connection, Cursor, sql
 from psycopg.rows import dict_row
 
 from . import boletos
@@ -60,6 +60,35 @@ def _check_encoded_terms(code: str, terms: dict, *, stored: bool) -> None:
         )
 
 
+# Only the payment being reviewed may pass the active-claim check.
+_PAYMENT_BLOCK = sql.SQL("""
+    CASE
+      WHEN p.settled_at_sp IS NOT NULL OR EXISTS (
+          SELECT FROM public.ledger_entries l
+          WHERE l.company_id = p.company_id AND l.payment_id = p.payment_id
+            AND l.entry_type = 'DEBIT'
+      ) THEN 'SETTLED'
+      WHEN p.status = 'FAILED' AND p.rejection_code = 'ALREADY_PAID_ELSEWHERE'
+        THEN 'EXTERNAL'
+      WHEN p.status = 'FAILED' AND (
+          p.dispatch_state IS DISTINCT FROM 'TERMINAL' OR NOT EXISTS (
+              SELECT FROM public.reconciliation_logs r
+              JOIN public.ledger_entries l USING (company_id, payment_id)
+              WHERE r.company_id = p.company_id AND r.attempt_id = p.attempt_id
+                AND r.payment_id = p.payment_id AND r.status = 'DEFINITIVE_FAILED'
+                AND l.entry_type = 'RELEASE'
+          )
+      ) THEN 'UNRESOLVED'
+      WHEN p.payment_id IS DISTINCT FROM %s AND (
+          p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
+                       'RETRY_SCHEDULED', 'PAID', 'REVERSED')
+          OR p.dispatch_state IN ('RESERVED_UNSENT', 'DISPATCHING', 'DISPATCH_SENT_UNKNOWN')
+          OR (p.status = 'DRAFT' AND p.submitted_at_sp IS NOT NULL)
+      ) THEN 'ACTIVE'
+    END
+""")
+
+
 def available_bill(
     cur: Cursor, company: str, code: str, *, reviewing: str | None = None
 ) -> dict | None:
@@ -85,34 +114,21 @@ def available_bill(
         identity,
     ).fetchall()
     if cur.execute(
-        """SELECT 1 FROM public.payments p
-           WHERE p.company_id = %s AND p.bill_id = %s
-             AND ((p.payment_id IS DISTINCT FROM %s AND
-                   (p.status IN ('PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING',
-                                 'RETRY_SCHEDULED', 'PAID', 'REVERSED')
-                    OR p.dispatch_state IN ('RESERVED_UNSENT', 'DISPATCHING', 'DISPATCH_SENT_UNKNOWN')
-                    OR (p.status = 'DRAFT' AND p.submitted_at_sp IS NOT NULL)))
-                  OR p.settled_at_sp IS NOT NULL
-                  OR (p.status = 'FAILED' AND (
-                        p.dispatch_state IS DISTINCT FROM 'TERMINAL'
-                        OR p.rejection_code = 'ALREADY_PAID_ELSEWHERE'
-                        OR NOT EXISTS (
-                            SELECT FROM public.reconciliation_logs r
-                            JOIN public.ledger_entries l USING (company_id, payment_id)
-                            WHERE r.attempt_id = p.attempt_id AND r.payment_id = p.payment_id
-                              AND r.status = 'DEFINITIVE_FAILED' AND l.entry_type = 'RELEASE'
-                        )))
-                  OR EXISTS (SELECT FROM public.ledger_entries l
-                             WHERE l.company_id = p.company_id AND l.payment_id = p.payment_id
-                               AND l.entry_type = 'DEBIT'))
+        sql.SQL("""SELECT 1 FROM public.payments p
+           WHERE p.company_id = %s AND p.bill_id = %s AND ({}) IS NOT NULL
            UNION ALL
            SELECT 1 FROM public.bill_external_settlements
            WHERE company_id = %s AND bill_id = %s
-           LIMIT 1""",
+           LIMIT 1""").format(_PAYMENT_BLOCK),
         (*identity, reviewing, *identity),
     ).fetchone():
         raise DraftError("BILL_UNAVAILABLE")
 
+    bill["supersedes_payment_id"] = _predecessor(payments, reviewing)
+    return bill
+
+
+def _predecessor(payments: list[dict], reviewing: str | None) -> str | None:
     # A canceled or rejected replacement still owns its unique predecessor link.
     predecessors = {}
     reviewed_parent = None
@@ -130,8 +146,7 @@ def available_bill(
     predecessor = tips.pop() if tips else None
     if reviewing is not None and reviewed_parent != predecessor:
         raise DraftError("BILL_UNAVAILABLE")
-    bill["supersedes_payment_id"] = predecessor
-    return bill
+    return predecessor
 
 
 def _owned(
