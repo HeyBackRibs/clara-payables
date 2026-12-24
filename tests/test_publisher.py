@@ -76,6 +76,7 @@ def test_disallowed_fields_values_and_keys_stay_in_restricted_outbox(db):
         ("ap_dashboard_viewed", None, {**base, "otp": "123456"}),
         ("ap_dashboard_viewed", None, {**base, "user_role": "private@test.invalid"}),
         ("ap_dashboard_viewed", None, {**base, "pending_count": True}),
+        ("ap_dashboard_viewed", None, {**base, "pending_count": int("1" * 47)}),
         ("ap_dashboard_viewed", None, {**base, "active_tab": ["private note"]}),
         ("ap_dashboard_viewed", "private note", base),
         ("ap_dashboard_viewed", None, {"active_tab": "drafts"}),
@@ -97,11 +98,11 @@ def test_disallowed_fields_values_and_keys_stay_in_restricted_outbox(db):
         )
     dashboard.record_view(db, COMPANY, "admin", "drafts", 0)
     db.commit()
-    assert publish() == 9
+    assert publish() == 10
     assert db.execute("SELECT payload FROM report_events").fetchall() == [(base,)]
     assert (
         db.execute("SELECT to_jsonb(q) - 'event_id' FROM event_quarantine q").fetchall()
-        == [({"reason": "INVALID_EVENT"},)] * 8
+        == [({"reason": "INVALID_EVENT"},)] * 9
     )
 
 

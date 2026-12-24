@@ -193,7 +193,7 @@ def report(conn, through: date, *, workspace=False, evidence=None):
     entitlements = evidence.get("entitlements", [])
     metrics = adoption(companies, bills, payments, start, through, now, entitlements)
     result["economics"] = economics(
-        companies, metrics.pop("settled"), start, through, evidence
+        companies, metrics.pop("settled"), start, through, evidence, payments=payments
     )
     result["adoption"] = metrics
     result["groups"] = {}

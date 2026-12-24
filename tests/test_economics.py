@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -8,6 +8,14 @@ _START = date(2026, 1, 1)
 _END = date(2026, 3, 31)
 _UNKNOWN = "INSUFFICIENT_DATA"
 _COGS = "variable_rail_and_registry_cogs_brl"
+_PAYMENT = {
+    "company_id": "a",
+    "payment_id": "p",
+    "amount_centavos": 1000,
+    "status": "PAID",
+    "paid_from": "clara_conta",
+    "settled_at_sp": datetime.fromisoformat("2026-01-01T15:00:00-03:00"),
+}
 _SETTLED = [
     ("boleto", 100_000, 100_500),
     ("pix", 200_000, 200_000),
@@ -15,8 +23,8 @@ _SETTLED = [
 ]
 
 
-def _report(evidence, settled=_SETTLED):
-    return economics({"a", "b"}, settled, _START, _END, evidence)
+def _report(evidence, settled=_SETTLED, payments=None):
+    return economics({"a", "b"}, settled, _START, _END, evidence, payments=payments)
 
 
 @pytest.fixture
@@ -145,6 +153,40 @@ def test_unreconciled_day_invalidates_float_not_expenses(evidence, change):
     result = _report(evidence)
     assert result["avg_float_balance_brl"] == result["net_contribution_brl"] == _UNKNOWN
     assert result[_COGS] == "3.00"
+
+
+def test_paid_payment_cannot_reconcile_to_a_release_even_if_closes_agree(evidence):
+    evidence["ledger"].pop(0)  # No reversal.
+    settled = [("pix", 1000, 1000)]
+
+    def reconcile(kind, balance):
+        evidence["ledger"][0]["entry_type"] = kind
+        for row in evidence["snapshots"]:
+            if row["company_id"] == "a" and row["at_sp"] >= "2026-01-02":
+                row.update(posted_centavos=balance, available_centavos=balance)
+        assert _report(evidence, settled)["reconciled_company_days"] == 180
+        return _report(evidence, settled, [_PAYMENT])
+
+    assert reconcile("DEBIT", 99_000)["reconciled_company_days"] == 180
+    result = reconcile("RELEASE", 100_000)
+    assert result["reconciled_company_days"] == _UNKNOWN
+    assert result["avg_float_balance_brl"] == _UNKNOWN
+    assert result["implied_float_days"] == result["net_contribution_brl"] == _UNKNOWN
+    assert result["gross_settled_volume_brl"] == result["settled_tpv_brl"] == "10.00"
+    assert result[_COGS] == "3.00"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"status": "PAID"}, {"paid_from": "other_bank"}, {"amount_centavos": 999}],
+)
+def test_reversal_must_match_the_same_company_payment(evidence, change):
+    payment = dict(_PAYMENT, status="REVERSED")
+    other = dict(payment, company_id="b", **change)
+    result = _report(evidence, payments=[payment, other])
+    assert result["reconciled_company_days"] == 180
+    result = _report(evidence, payments=[dict(payment, **change)])
+    assert result["reconciled_company_days"] == _UNKNOWN
 
 
 def test_zero_closes_before_first_funding_count_in_the_average(evidence):

@@ -7,7 +7,7 @@ from datetime import date, datetime
 from psycopg.rows import dict_row
 
 from .balances import balance
-from .boletos import EXTENSIONS
+from .boletos import EXTENSIONS, MAX_BYTES
 from .calendar import SP
 from .db import connect
 
@@ -119,13 +119,22 @@ def _field(key, value, payload):
     if key in _ENUMS:
         return value in _ENUMS[key]
     if key.endswith("_centavos"):
-        return type(value) is int or (key.endswith("_cogs_centavos") and value is None)
+        return (type(value) is int and -(2**63) <= value < 2**63) or (
+            key.endswith("_cogs_centavos") and value is None
+        )
     if key.endswith("_count") or key in (
         "file_size_bytes",
         "approval_latency_ms",
         "attempt_number",
     ):
-        return type(value) is int and value >= (1 if key == "attempt_number" else 0)
+        # A refused upload may report a known content length above the read cap.
+        if type(value) is not int or not 0 <= value < 2**63:
+            return False
+        if key == "file_size_bytes" and payload.get("extraction_status") == "success":
+            return value <= MAX_BYTES
+        if key == "attempt_number":
+            return 1 <= value < 2**31
+        return True
     if key in ("cutoff_rolled", "is_scheduled", "file_size_is_lower_bound"):
         return type(value) is bool
     if key == "pix_entitlement_verified_at_dispatch":
@@ -349,7 +358,7 @@ def _valid(conn, event):
         return False
 
     # Bind immutable observations by source row, never by status or payment alone.
-    at = event["occurred_at_sp"]
+    at = event["occurred_at_sp"].astimezone(SP)
     args = {**p, "company": company, "batch": batch, "at": at}
     if key == "audit_id":
         return (

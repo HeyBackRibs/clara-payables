@@ -116,7 +116,7 @@ def _approvals(requests, outcomes, calendar, cancellation_coverage):
 
 
 def funnel(companies, events, calendar, sources, start, end, as_of, cancellations):
-    starts, uploads, submitted = {}, {}, {}
+    starts, uploads, upload_events, submitted = {}, {}, {}, {}
     seen, payments, requests, outcomes, decisions = {}, {}, {}, {}, {}
     payment_decisions = []
     missing_start = missing_submission = missing_upload = False
@@ -140,6 +140,8 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _unique(starts, (company, _identity(payload, "draft_id")), at)
         elif name == "ap_bill_uploaded":
             draft = company, _identity(payload, "draft_id")
+            cost = company, _identity(payload, "cost_event_id")
+            _unique(upload_events, cost, (at, batch, payload))
             if at is None:
                 missing_upload = True
             elif draft not in uploads or at < uploads[draft]:
@@ -168,7 +170,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _unique(requests, key, (at, rule))
             if at is None:
                 missing_submission = True
-                missing_approval_submission |= rule != "two_approvers"
+                missing_approval_submission |= rule == "one_approver"
                 continue
             if draft not in submitted or at < submitted[draft][0]:
                 submitted[draft] = at, {bill}
@@ -214,7 +216,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             _identity(row, "batch_id"),
         ):
             raise ValueError("Cancellation does not match submitted payment")
-        if requests[key][1] == "two_approvers":
+        if requests[key][1] != "one_approver":
             continue
         if payment in decisions:
             _, decision, decided = decisions[payment]

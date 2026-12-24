@@ -56,7 +56,7 @@ def _expenses(companies, rows, start, end):
     return sum(charge[-1] for charge in charges.values()), len(charges)
 
 
-def _float_days(companies, evidence, start, end):
+def _float_days(companies, evidence, start, end, payments):
     closes = {}
     for company, at, row in _rows(companies, evidence.get("snapshots"), "at_sp"):
         if not start <= at.date() <= end:
@@ -142,6 +142,23 @@ def _float_days(companies, evidence, start, end):
         ):
             raise ValueError
         total += prefund
+
+    # Compare final outcomes, not posting times: confirmation can arrive later.
+    outcomes = {"PAID": "DEBIT", "REVERSED": "REVERSAL", "FAILED": "RELEASE"}
+    for row in payments or ():
+        state = states.get((row["company_id"], row["payment_id"]))
+        if state is None:
+            continue
+        amount = row["amount_centavos"]
+        if row["paid_from"] != "clara_conta" or not _amount(amount):
+            raise ValueError
+        expected = outcomes.get(row["status"], "HOLD")
+        settled = row["settled_at_sp"]
+        if settled is not None and settled.astimezone(_SP).date() > end:
+            expected = "HOLD"
+        if state != (expected, amount):
+            raise ValueError
+
     return total if companies and len(closes) == len(companies) * 90 else None, len(
         closes
     )
@@ -154,7 +171,13 @@ def _ratio(value, divisor):
 
 
 def economics(
-    companies: set[str], settled, start: date, end: date, evidence: dict
+    companies: set[str],
+    settled,
+    start: date,
+    end: date,
+    evidence: dict,
+    *,
+    payments=None,
 ) -> dict:
     count = len(settled) if settled is not None else None
     tpv = gross_volume = mix = None
@@ -177,7 +200,7 @@ def economics(
     except (TypeError, ValueError, OverflowError):
         costs, charges = None, _UNKNOWN
     try:
-        days, coverage = _float_days(companies, evidence, start, end)
+        days, coverage = _float_days(companies, evidence, start, end, payments)
     except (TypeError, ValueError, OverflowError):
         days, coverage = None, _UNKNOWN
 

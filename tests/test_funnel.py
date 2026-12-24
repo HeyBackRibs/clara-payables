@@ -129,19 +129,39 @@ def test_two_approvers_convert_without_affecting_one_approver_metrics():
         assert (first["pending"], first["rejected"], first["canceled"]) == (1, 0, 0)
 
 
-def test_missing_historical_times_do_not_hide_measured_pending_requests():
-    events = [submit("pending"), submit("a", rule="two_approvers", at=None)]
+@pytest.mark.parametrize("rule", ["two_approvers", "none"])
+def test_missing_historical_times_do_not_hide_measured_pending_requests(rule):
+    events = [
+        submit("pending"),
+        submit("measured"),
+        event("payment_approved", "2026-01-09T16:00-03:00", payment_id="measured"),
+        submit("a", rule=rule, at=None),
+    ]
     canceled = {"company_id": "co", "payment_id": "a", "canceled_at_sp": None}
-    first = report(events, cancellations=[canceled])[0]
-    assert first["conversion_pct"] == UNKNOWN
-    assert (first["pending"], first["canceled"]) == (1, 0)
+    for ordered in (events, events[::-1]):
+        first = report(ordered, cancellations=[canceled])[0]
+        assert first["conversion_pct"] == UNKNOWN
+        assert first["median_hours"] == "1.00"
+        assert (first["pending"], first["canceled"]) == (1, 0)
+
+
+def test_upload_cost_cannot_be_assigned_to_two_drafts_in_any_event_order():
+    at = "2026-01-09T15:00-03:00"
+    starts = [event("payment_draft_started", at, draft_id=d) for d in ("a", "b")]
+    upload = event("bill_uploaded", at, draft_id="a", cost_event_id="1")
+    replay = event("bill_uploaded", at, draft_id="a", cost_event_id="1")
+    conflict = event("bill_uploaded", at, draft_id="b", cost_event_id="1")
+    assert report([*starts, upload, replay])[0]["uploaded"] == 1
+    for events in ([*starts, upload, conflict], [conflict, upload, *starts]):
+        with pytest.raises(ValueError, match="Conflicting workflow evidence"):
+            report(events)
 
 
 def test_earliest_upload_must_not_precede_start_in_any_event_order():
     at = "2026-01-09T15:00-03:00"
     start = event("payment_draft_started", at, draft_id="a")
-    upload = event("bill_uploaded", at, draft_id="a")
-    early = event("bill_uploaded", "2026-01-09T17:59Z", draft_id="a")
+    upload = event("bill_uploaded", at, draft_id="a", cost_event_id="1")
+    early = event("bill_uploaded", "2026-01-09T17:59Z", draft_id="a", cost_event_id="2")
     assert report([upload, start])[0]["uploaded"] == 1
     for events in ([early, upload, start], [start, upload, early]):
         with pytest.raises(ValueError, match="Upload precedes draft"):
@@ -267,6 +287,8 @@ def test_absent_ids_cannot_link_unrelated_starts_uploads_or_decisions():
         report([event("payment_draft_started", at), submission])
     with pytest.raises(ValueError, match="draft_id"):
         report([event("bill_uploaded", at)])
+    with pytest.raises(ValueError, match="cost_event_id"):
+        report([event("bill_uploaded", at, draft_id="a")])
     submission = submit("b")
     del submission["payload"]["payment_id"]
     with pytest.raises(ValueError, match="payment_id"):
