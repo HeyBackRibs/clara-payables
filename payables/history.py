@@ -7,6 +7,8 @@ from pathlib import Path
 from psycopg import Connection, DataError, IntegrityError, sql
 from psycopg.types.json import Jsonb
 
+from payables import pilot_csv
+
 # Key columns first; only these fixed names ever reach SQL identifiers.
 _COLUMNS = {
     "companies": "company_id document_cnpj segment size user_count approval_rule pays_by_file_other_bank",
@@ -37,6 +39,10 @@ def _csv_lines(file: Iterator[str]) -> Iterator[str]:
 
 
 def _centavos(value: str | None, source: str, number: int, column: str) -> int:
+    if column.endswith("_brl"):
+        if not value or not re.fullmatch(r"[0-9]+\.[0-9]{2}", value):
+            raise ValueError(f"{source}.csv row {number}: invalid {column}")
+        value = value.replace(".", "")
     if value and re.fullmatch(r"[0-9]+", value):
         digits = value.lstrip("0") or "0"
         if len(digits) <= 19 and (amount := int(digits)) < 2**63:
@@ -44,8 +50,12 @@ def _centavos(value: str | None, source: str, number: int, column: str) -> int:
     raise ValueError(f"{source}.csv row {number}: invalid {column}")
 
 
-def _parse(column: str, value: str | None) -> object:
+def _parse(column: str, value: str | None, pilot: bool) -> object:
     if not value or not value.strip():
+        if not pilot and column in {"entry_channel", "is_scheduled"}:
+            raise ValueError
+        if pilot and column == "pix_available":
+            raise ValueError
         return None
     if column == "paid_from" and value.lower() == "clara":
         return "clara_conta"
@@ -53,17 +63,26 @@ def _parse(column: str, value: str | None) -> object:
         return "dda"
     if column in {"type", "rail"} and value.lower() == "pix":
         return "pix"
-    if column in {"is_business_day", "is_scheduled", "pays_by_file_other_bank"}:
+    if column in {
+        "is_business_day",
+        "is_scheduled",
+        "pays_by_file_other_bank",
+        "pix_available",
+    }:
+        if pilot:
+            if value not in {"yes", "no"}:
+                raise ValueError
+            return value == "yes"
         if value.lower() not in {"true", "false", "1", "0"}:
             raise ValueError
         return value.lower() in {"true", "1"}
-    if column in {"user_count", "installment_number"}:
+    if column in {"user_count", "installment_number", "installments"}:
         if not re.fullmatch(r"[0-9]+", value):
             raise ValueError
         return int(value)
     if column.endswith("_date"):
         return date.fromisoformat(value)
-    if column.endswith("_at_sp"):
+    if column.endswith("_at_sp") and not pilot:
         timestamp = datetime.fromisoformat(value)
         if timestamp.tzinfo is None:
             raise ValueError
@@ -73,7 +92,7 @@ def _parse(column: str, value: str | None) -> object:
         if local_time.tzinfo is not None:
             raise ValueError
         return local_time
-    return value
+    return pilot_csv.parse(column, value) if pilot else value
 
 
 _Parents = dict[str, set[tuple[object, ...]]]
@@ -98,13 +117,23 @@ def _parents_accepted(
 
 
 def _load(
-    conn: Connection, source: str, reader: csv.DictReader, parents: _Parents
+    conn: Connection,
+    source: str,
+    reader: csv.DictReader,
+    parents: _Parents,
+    invoice_owners: dict[str, str | None],
 ) -> dict[str, int]:
     columns = _COLUMNS[source].split()
     headers = reader.fieldnames or []
+    mapping = pilot_csv.FIELDS[source]
+    pilot = set(headers) == set(mapping.values())
     missing = set(columns) - _OPTIONAL_HEADERS - set(headers)
-    if missing or len(set(headers)) != len(headers) or "" in headers:
+    if (missing and not pilot) or len(set(headers)) != len(headers) or "" in headers:
         raise ValueError(f"{source}.csv: missing or ambiguous headers")
+    if pilot:
+        columns = list(mapping)
+        if source == "installments":
+            columns.insert(0, "company_id")
 
     key_size = 1 if source in {"companies", "provider_calendar"} else 2
     table = sql.Identifier("history", source)
@@ -127,15 +156,26 @@ def _load(
     }
     seen = set()
     ambiguous = set()
-    for number, row in enumerate(reader, start=2):
-        amounts = {name: _centavos(row[name], source, number, name) for name in money}
+    unscoped_installments = set()
+    for number, raw in enumerate(reader, start=2):
+        row = raw
+        if pilot:
+            row = {name: raw[header] for name, header in mapping.items()}
+            if source == "installments":
+                row["company_id"] = invoice_owners.get(row["invoice_id"])
+                if not row["company_id"]:
+                    unscoped_installments.add(row["installment_id"])
+        amounts = {
+            name: _centavos(row[name], source, number, mapping[name] if pilot else name)
+            for name in money
+        }
         amount = amounts.get("amount_centavos", amounts.get("total_centavos", 0))
         reason = None
         try:
-            if None in row or None in row.values():
+            if None in raw or None in raw.values():
                 raise ValueError
             values = tuple(
-                amounts[name] if name in amounts else _parse(name, row.get(name))
+                amounts[name] if name in amounts else _parse(name, row.get(name), pilot)
                 for name in columns
             )
             key = values[:key_size]
@@ -167,13 +207,13 @@ def _load(
             if source in parents and reason != "duplicate_key":
                 # Parent IDs are text and may be known even when another field failed parsing.
                 rejected_key = tuple(row[name] for name in columns[:key_size])
-                if all(rejected_key):
+                if all(rejected_key) or source == "invoices":
                     ambiguous.add(rejected_key)
             conn.execute(
                 """INSERT INTO history.quarantine (source, row_number, reason, amount_centavos, payload, payload_hash)
                    SELECT %s, %s, %s, %s, body, sha256(convert_to(body::text, 'UTF8'))
                    FROM (SELECT %s::jsonb AS body) AS raw ON CONFLICT DO NOTHING""",
-                (source, number, reason, amount, Jsonb(row)),
+                (source, number, reason, amount, Jsonb(raw)),
             )
         for group in ("source", "quarantined" if reason else "accepted"):
             counts[f"{group}_rows"] += 1
@@ -181,6 +221,17 @@ def _load(
     if source in parents:
         # A later matching replay still counts, but cannot resolve a conflicting input.
         seen.difference_update(ambiguous)
+        if source == "invoices":
+            # A tenantless installment must not select between two possible owners.
+            for company, invoice in seen:
+                if invoice in invoice_owners:
+                    invoice_owners[invoice] = None
+                else:
+                    invoice_owners[invoice] = company
+            for _, invoice in ambiguous:
+                invoice_owners[invoice] = None
+        if unscoped_installments:
+            seen = {key for key in seen if key[1] not in unscoped_installments}
         parents[source] = seen
     return counts
 
@@ -189,6 +240,7 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
     # Serialize offline snapshots and start the caller's transaction before any savepoint.
     conn.execute("LOCK TABLE history.companies IN SHARE ROW EXCLUSIVE MODE")
     report = {}
+    invoice_owners: dict[str, str | None] = {}
     parents: _Parents = {
         name: set() for name in ("companies", "invoices", "installments", "bills")
     }
@@ -200,7 +252,9 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
                     encoding="utf-8-sig", newline=""
                 ) as file:
                     reader = csv.DictReader(_csv_lines(file), strict=True)
-                    report[source] = _load(conn, source, reader, parents)
+                    report[source] = _load(
+                        conn, source, reader, parents, invoice_owners
+                    )
             except (OSError, UnicodeError, csv.Error) as error:
                 raise ValueError(f"Cannot read {source}.csv") from error
         conn.execute("SET LOCAL history.importing = 'off'")
