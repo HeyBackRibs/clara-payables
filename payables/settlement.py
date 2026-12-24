@@ -40,6 +40,7 @@ def attempted(conn, p, now):
         },
         p["attempt_id"],
         at=now,
+        batch_id=p["batch_id"],
     )
 
 
@@ -115,6 +116,7 @@ def _logged(conn, p, now, observation):
         },
         log_id,
         at=now,
+        batch_id=p["batch_id"],
     )
 
 
@@ -125,9 +127,10 @@ def observe(
     _logged(conn, p, now, observation)
 
 
-def _post(conn, p, now, kind):
+def _post(conn, p, now, kind, available=None):
     entry_id = str(uuid4())
-    available = balance(conn, p["company_id"])["available_balance_centavos"]
+    if available is None:
+        available = balance(conn, p["company_id"])["available_balance_centavos"]
     # A debit replaces the existing hold; only a release or reversal restores funds.
     if kind != "DEBIT":
         available += p["amount_centavos"]
@@ -171,6 +174,7 @@ def _reverse(conn, p, now):
         },
         entry_id,
         at=now,
+        batch_id=p["batch_id"],
     )
     return {"payment_id": pid, "status": "REVERSED"}
 
@@ -191,6 +195,7 @@ def _unknown(conn, p, now, outcome):
                 {**_attempt(p), "idempotency_key": _key(p)},
                 p["attempt_id"],
                 at=now,
+                batch_id=p["batch_id"],
             )
     provider = (
         "PROVIDER_INTERNAL_ERROR" if outcome == "AMBIGUOUS_PROVIDER_ERROR" else outcome
@@ -199,7 +204,7 @@ def _unknown(conn, p, now, outcome):
     return {"payment_id": pid, "status": "PROCESSING"}
 
 
-def resolve(conn, p, now, outcome, *, settled=None, quote=None):
+def resolve(conn, p, now, outcome, *, settled=None, quote=None, available=None):
     if outcome == "REVERSED":
         return _reverse(conn, p, now)
 
@@ -240,7 +245,7 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None):
            WHERE company_id=%s AND payment_id=%s AND status='PROCESSING'""",
         (status, error, settled, company, pid),
     )
-    _post(conn, p, now, "DEBIT" if paid else "RELEASE")
+    _post(conn, p, now, "DEBIT" if paid else "RELEASE", available)
     _logged(conn, p, now, observation)
 
     result = {"payment_id": pid, "status": status}
@@ -269,5 +274,57 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None):
         payload.update(
             rejection_code=error, external_paid_from="other_bank" if external else None
         )
-    _event(conn, company, event, payload, p["attempt_id"], at=now)
+    _event(
+        conn, company, event, payload, p["attempt_id"], at=now, batch_id=p["batch_id"]
+    )
     return result
+
+
+def complete_batch(conn, batch, now):
+    """The caller holds the batch and its members through the completion event."""
+    if not batch or batch["status"] != "PROCESSING":
+        return
+    company, bid = batch["company_id"], batch["batch_id"]
+    if conn.execute(
+        """SELECT 1 FROM payments WHERE company_id=%s AND batch_id=%s
+           AND status IN ('PROCESSING','RETRY_SCHEDULED') LIMIT 1""",
+        (company, bid),
+    ).fetchone():
+        return
+    # A reversal compensates a debit; it never erases the original settlement.
+    paid, failed, total = conn.execute(
+        """SELECT count(p.settled_at_sp), count(*) - count(p.settled_at_sp),
+                  coalesce(sum(l.amount_centavos), 0)::bigint
+           FROM payments p LEFT JOIN ledger_entries l
+             ON l.company_id=p.company_id AND l.payment_id=p.payment_id AND l.entry_type='DEBIT'
+           WHERE p.company_id=%s AND p.batch_id=%s AND NOT EXISTS (
+               SELECT FROM payments s WHERE s.company_id=p.company_id AND s.batch_id=p.batch_id
+                 AND s.supersedes_payment_id=p.payment_id
+           )""",
+        (company, bid),
+    ).fetchone()
+    if paid + failed != batch["item_count"]:
+        return
+    status = "SETTLED" if not failed else "PARTIALLY_SETTLED" if paid else "FAILED"
+    updated = conn.execute(
+        """UPDATE payment_batches SET completed_at_sp=%s, status=%s,
+                  paid_count=%s, failed_count=%s, paid_centavos=%s
+           WHERE company_id=%s AND batch_id=%s AND status='PROCESSING' AND completed_at_sp IS NULL""",
+        (now, status, paid, failed, total, company, bid),
+    )
+    if updated.rowcount:
+        _event(
+            conn,
+            company,
+            "ap_batch_completed",
+            {
+                "batch_id": bid,
+                "status": status,
+                "paid_count": paid,
+                "failed_count": failed,
+                "paid_centavos": total,
+            },
+            bid,
+            at=now,
+            batch_id=bid,
+        )

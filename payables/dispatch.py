@@ -3,15 +3,17 @@
 from datetime import datetime
 from urllib.parse import quote
 
-from . import authorization, reservation, settlement
+from . import authorization, balances, batches, reservation, settlement
 from .capture import _audit
 from .db import connect, lock_flags
 from .decisions import DecisionError, decision_time
 
 
-def lock(conn, company, pid):
+def lock(conn, company, pid, *, batch_id=None):
     execution_enabled, _ = lock_flags(conn, company)
-    p = authorization.payment(conn, company, pid)
+    batch = batches.lock_batch(conn, company, batch_id) if batch_id else None
+    p = authorization.payment(conn, company, pid, batch_id=batch_id)
+    p["batch"] = batch
     p["execution_enabled"] = execution_enabled
     return p
 
@@ -28,6 +30,7 @@ def audit(conn, p, action, now, error=None, **dates):
         error,
         at=now,
         requested=p["requested"],
+        batch_id=p["batch_id"],
         **dates,
     )
 
@@ -39,7 +42,7 @@ def result(p):
     return response
 
 
-def fence(conn, p, now, reason, changed_quote=None):
+def fence(conn, p, now, reason, changed_quote=None, *, available=None):
     # Compete with acceptance on the same durable key. Absence alone proves nothing.
     inserted = conn.execute(
         """INSERT INTO adapter_acceptance (company_id, idempotency_key, decision, decided_at_sp)
@@ -48,7 +51,62 @@ def fence(conn, p, now, reason, changed_quote=None):
     )
     if not inserted.rowcount:
         return result(p)
-    return settlement.resolve(conn, p, now, reason, quote=changed_quote)
+    return settlement.resolve(
+        conn, p, now, reason, quote=changed_quote, available=available
+    )
+
+
+def _stop_batch(conn, batch, now, reason):
+    company, bid = batch["company_id"], batch["batch_id"]
+    if reason == "AMOUNT_CHANGED":
+        conn.execute(
+            """UPDATE payment_batches SET authorization_invalidated_at_sp=%s
+               WHERE company_id=%s AND batch_id=%s AND authorization_invalidated_at_sp IS NULL""",
+            (now, company, bid),
+        )
+    # Still compete on the adapter key, even for a live DISPATCHING owner.
+    remaining = conn.execute(
+        """SELECT payment_id FROM payments WHERE company_id=%s AND batch_id=%s
+           AND dispatch_state IN ('RESERVED_UNSENT','DISPATCHING')
+           AND attempted_at_sp IS NULL ORDER BY bill_id""",
+        (company, bid),
+    )
+    if not remaining.rowcount:
+        return
+    # The company lock protects the running balance throughout the sweep.
+    available = balances.balance(conn, company)["available_balance_centavos"]
+    for (pid,) in remaining:
+        member = authorization.payment(conn, company, pid, batch_id=bid)
+        audit(conn, member, "dispatch", now, reason, effective=member["settlement"])
+        if fence(conn, member, now, reason, available=available)["status"] == "FAILED":
+            available += member["amount_centavos"]
+
+
+def finish(conn, p, now, outcome):
+    batch = p["batch"]
+    if not batch or batch["status"] != "PROCESSING":
+        return
+    if outcome == "AMOUNT_CHANGED" or batch["authorization_invalidated_at_sp"]:
+        _stop_batch(conn, batch, now, "AMOUNT_CHANGED")
+    elif not p["execution_enabled"]:
+        _stop_batch(conn, batch, now, "EXECUTION_PAUSED_BY_FLAG")
+    settlement.complete_batch(conn, batch, now)
+
+
+def committed_payload(p):
+    # Reconcile the original instruction even if the live bill changed after handoff.
+    if p["batch_id"] and p["canonical_payment_code"] != p["reviewed_code"]:
+        return {**p, "canonical_payment_code": p["reviewed_code"]}
+    return p
+
+
+def _check_time(conn, p, action, bill, now, dates):
+    expired = now >= p["dispatch_lease_expires_at_sp"]
+    # Batch rollover invalidates every member, even when this owner's lease also expired.
+    if not expired or p["batch_id"]:
+        authorization.check_terms(conn, p, action, bill, now, dates)
+    if expired:
+        raise DecisionError("DISPATCH_FENCED_UNSENT")
 
 
 def check(conn, p, action):
@@ -56,8 +114,16 @@ def check(conn, p, action):
     dates = {"effective": p["settlement"]}
     changed = None
     try:
+        batch = p["batch"]
+        if batch and batch["authorization_invalidated_at_sp"]:
+            raise DecisionError("AMOUNT_CHANGED")
         if not p["execution_enabled"]:
             raise DecisionError("EXECUTION_PAUSED_BY_FLAG")
+        if batch and (
+            batch["status"] != "PROCESSING"
+            or not batches.valid_binding(conn, batch, before_send=True)
+        ):
+            raise DecisionError("AMOUNT_CHANGED")
         if (
             not p["authorized_at_sp"]
             or p["scheduled"]
@@ -70,9 +136,7 @@ def check(conn, p, action):
         # Our own HOLD is already included in the balance and daily usage.
         reservation.funds(conn, p["company_id"], 0, p["settlement"])
         now = decision_time()
-        if now >= p["dispatch_lease_expires_at_sp"]:
-            raise DecisionError("DISPATCH_FENCED_UNSENT")
-        authorization.check_terms(conn, p, action, bill, now, dates)
+        _check_time(conn, p, action, bill, now, dates)
         fresh = authorization.requote(
             conn,
             p,
@@ -86,19 +150,29 @@ def check(conn, p, action):
             raise DecisionError("AMOUNT_CHANGED")
         # Quote persistence can wait on locks. Neither the lease nor the cutoff stops.
         now = decision_time()
-        if now >= p["dispatch_lease_expires_at_sp"]:
-            raise DecisionError("DISPATCH_FENCED_UNSENT")
-        authorization.check_terms(conn, p, action, bill, now, dates)
+        _check_time(conn, p, action, bill, now, dates)
     except DecisionError as exc:
         now = decision_time()
-        reason = "AMOUNT_CHANGED" if str(exc) == "TERMS_CHANGED" else str(exc)
+        reason = str(exc)
+        if reason == "TERMS_CHANGED" or (
+            batch
+            and reason
+            in (
+                "BILL_RECONCILIATION_REQUIRED",
+                "LATE_TERMS_UNKNOWN",
+                "QUOTE_OUT_OF_RANGE",
+            )
+        ):
+            reason = "AMOUNT_CHANGED"
         audit(conn, p, action, now, reason, **dates)
-        return None, fence(conn, p, now, reason, changed)
+        stopped = fence(conn, p, now, reason, changed)
+        finish(conn, p, now, reason)
+        return None, stopped
     return now, dates
 
 
-def start(conn, company, claim):
-    p = lock(conn, company, claim.payment_id)
+def start(conn, company, claim, *, batch_id=None):
+    p = lock(conn, company, claim.payment_id, batch_id=batch_id)
     if (
         p["dispatch_state"] != "RESERVED_UNSENT"
         or p["dispatch_owner_id"] != claim.owner
@@ -120,32 +194,49 @@ def start(conn, company, claim):
     return reservation.payload(p), None
 
 
-def _apply(conn, company, pid, key, response):
-    p = lock(conn, company, pid)
-    if p["status"] not in ("PROCESSING", "PAID") or p["idempotency_key"] != key:
+def _apply(conn, company, pid, key, response, batch_id):
+    p = lock(conn, company, pid, batch_id=batch_id)
+    if p["idempotency_key"] != key:
         return result(p)
     now = decision_time()
+    resolved = _record(conn, p, key, response, now)
+    finish(conn, p, now, resolved.get("rejection_code"))
+    return resolved
+
+
+def _record(conn, p, key, response, now):
+    if p["status"] not in ("PROCESSING", "PAID"):
+        return result(p)
+    company = p["company_id"]
     decision = conn.execute(
         """SELECT decision, mock_request FROM adapter_acceptance
            WHERE company_id=%s AND idempotency_key=%s""",
         (company, key),
     ).fetchone()
     if not decision:
-        if not p["execution_enabled"] or now >= p["dispatch_lease_expires_at_sp"]:
-            reason = (
-                "DISPATCH_FENCED_UNSENT"
-                if p["execution_enabled"]
-                else "EXECUTION_PAUSED_BY_FLAG"
-            )
-            audit(conn, p, "dispatch", now, reason, effective=p["settlement"])
-            return fence(conn, p, now, reason)
-        return result(p)
+        dates = {"effective": p["settlement"]}
+        if p["batch"] and p["batch"]["authorization_invalidated_at_sp"]:
+            reason = "AMOUNT_CHANGED"
+        elif not p["execution_enabled"]:
+            reason = "EXECUTION_PAUSED_BY_FLAG"
+        elif now >= p["dispatch_lease_expires_at_sp"]:
+            reason = "DISPATCH_FENCED_UNSENT"
+            if p["batch"]:
+                try:
+                    batches.check_calendar(conn, p["batch"], now, dates)
+                except DecisionError as exc:
+                    reason = str(exc)
+        else:
+            return result(p)
+        audit(conn, p, "dispatch", now, reason, **dates)
+        return fence(conn, p, now, reason)
     if decision[0] != "ACCEPTED" or response.status_code == 404:
         return result(p)
     body = response.get_json(silent=True) or {}
+    original = committed_payload(p)
     if (
-        decision[1].get("payload") != reservation.payload(p)
-        or p["payload_hash"] != reservation.fingerprint(p)
+        decision[1].get("payload") != reservation.payload(original)
+        or p["payload_hash"] != reservation.fingerprint(original)
         or (response.status_code == 200 and body.get("idempotency_key") != key)
     ):
         audit(
@@ -177,9 +268,9 @@ def _apply(conn, company, pid, key, response):
     return resolved
 
 
-def send(dsn, registry, company, claim):
+def send(dsn, registry, company, claim, *, batch_id=None):
     with connect(dsn) as conn:
-        payload, stopped = start(conn, company, claim)
+        payload, stopped = start(conn, company, claim, batch_id=batch_id)
     if stopped:
         return stopped
     response = registry.post(
@@ -189,11 +280,16 @@ def send(dsn, registry, company, claim):
     )
     with connect(dsn) as conn:
         return _apply(
-            conn, company, claim.payment_id, payload["idempotency_key"], response
+            conn,
+            company,
+            claim.payment_id,
+            payload["idempotency_key"],
+            response,
+            batch_id,
         )
 
 
-def reconcile(dsn, registry, company, pid, key):
+def reconcile(dsn, registry, company, pid, key, *, batch_id=None):
     response = registry.get(f"/mock-registry/boletos/status/{quote(key, safe='')}")
     with connect(dsn) as conn:
-        return _apply(conn, company, pid, key, response)
+        return _apply(conn, company, pid, key, response, batch_id)

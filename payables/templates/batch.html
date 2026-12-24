@@ -1,0 +1,46 @@
+{% from 'approvals.html' import panel with context %}
+{% call panel('batch-dialog', 'Payment batch') %}
+  <button type="button" class="control" id="refresh-batch" hidden>Reload batch</button>
+  <section id="batch-details" hidden>
+    <h3 id="batch-status" tabindex="-1"></h3>
+    <dl id="batch-terms"></dl>
+    <h3 id="batch-count"></h3>
+    <ol id="batch-items" aria-labelledby="batch-count"></ol>
+    <p id="batch-effect" class="notice" hidden></p>
+    <button type="button" class="control" id="check-batch" hidden>Check status</button>
+    {% if role == 'operator' and not weekly %}
+      <button type="button" class="control" id="cancel-batch" hidden>Cancel batch</button>
+    {% elif role == 'approver' %}
+      <section id="batch-decision" hidden>
+        <button type="button" class="primary" id="approve-batch">Approve batch</button>
+        <form id="reject-batch" method="post">
+          <label>Rejection reason
+            <select name="reason" required>
+              <option value="">Choose a reason</option>
+              <option value="INCORRECT_AMOUNT">Incorrect amount</option>
+              <option value="WRONG_PAYEE">Wrong payee</option>
+              <option value="DUPLICATE">Duplicate</option>
+              <option value="OTHER">Other</option>
+            </select>
+          </label>
+          <button class="control">Reject batch</button>
+        </form>
+      </section>
+    {% elif role == 'admin' %}
+      <button type="button" class="control" id="reset-batch" hidden>Reset code lock</button>
+      <form id="reassign-batch" method="post" hidden>
+        <label>New approver<select name="approver_user_id" required></select></label>
+        <p>Reassigning invalidates the current approver’s code for this batch.</p>
+        <button class="primary">Reassign batch</button>
+      </form>
+    {% endif %}
+    {% if weekly or role == 'approver' %}
+      <form id="confirm-batch" method="post" autocomplete="off" hidden>
+        <p id="batch-helper">Mock code: <strong id="batch-mock-code"></strong> · Valid for 120 seconds. Three failed attempts lock the batch for 15 minutes or until an admin resets it.</p>
+        <label>5-digit code<input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required aria-describedby="batch-helper"></label>
+        <button class="primary">Confirm</button>
+      </form>
+      <button type="button" class="control" id="retry-batch" hidden>Get a new code</button>
+    {% endif %}
+  </section>
+{% endcall %}

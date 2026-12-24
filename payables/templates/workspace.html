@@ -24,9 +24,11 @@
   {% else %}
     <script defer src="/static/dashboard.js"></script>
   {% endif %}
-  {% if not account and not weekly %}
+  {% if not account %}
     <link rel="stylesheet" href="/static/approvals.css">
-    <script defer src="/static/approvals.js"></script>
+    <link rel="stylesheet" href="/static/batch.css">
+    <script defer src="/static/batch.js"></script>
+    {% if not weekly %}<script defer src="/static/approvals.js"></script>{% endif %}
   {% endif %}
   {% if role == 'operator' and not account and not weekly %}
     <link rel="stylesheet" href="/static/capture.css">
@@ -167,16 +169,19 @@
             {% set designated = role == 'approver' and row.designated_approver_id == session.user_id and row.requester_user_id != session.user_id %}
             {% set executed = row.has_quote and row.status in ('PROCESSING', 'PAID', 'FAILED', 'REVERSED') %}
             {% set reviewable = not row.batch_id and row.rail == 'boleto' and (executed or row.status in ('PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'REJECTED')) and (owner or designated or role == 'admin') %}
-            <tr {% if reviewable %}data-payment="{{ row.payment_id }}"{% endif %}>
+            {% set batch_member = row.batch_id and row.has_quote and row.status != 'DRAFT' and row.rail == 'boleto' and (owner or designated or role == 'admin') %}
+            <tr {% if batch_member %}data-batch="{{ row.batch_id }}"{% elif reviewable %}data-payment="{{ row.payment_id }}"{% endif %}>
               <td class="payee">
                 {% if owner and row.status == 'DRAFT' and row.draft_id and not row.batch_id %}
                   <button type="button" class="open-draft" data-draft="{{ row.draft_id }}" aria-haspopup="dialog" aria-label="Open draft for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
+                {% elif batch_member %}
+                  <button type="button" class="open-approval" aria-haspopup="dialog" aria-label="View batch for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
                 {% elif reviewable %}
                   <button type="button" class="open-approval" aria-haspopup="dialog" aria-label="View payment for {{ row.payee_name or 'unlisted payee' }}">{{ row.payee_name or 'Payee not listed' }}</button>
                 {% else %}
                   <strong>{{ row.payee_name or 'Payee not listed' }}</strong>
                 {% endif %}
-                <span>{{ row.payee_document|document }}</span>
+                <span>{{ row.payee_document|document }}{% if batch_member %} · Batch{% endif %}</span>
               </td>
               <td class="numeric" data-label="Amount"><strong>{{ row.amount_centavos|brl }}</strong></td>
               <td data-label="Rail">{{ row.rail|capitalize }}</td>
@@ -198,6 +203,7 @@
       {% include 'approvals.html' %}
     {% endif %}
     {% endif %}
+    {% if not account %}{% include 'batch.html' %}{% endif %}
     <footer>Local demo only. No real payments.</footer>
   </main>
 </body>

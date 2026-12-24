@@ -87,7 +87,8 @@
     for (const change of result.history) {
       const item = document.createElement('li');
       const time = new Date(change.changed_at_sp).toLocaleString('en-GB', { timeZone: 'America/Sao_Paulo' });
-      const target = change.reassigned_payment_id ? `Payment ${change.reassigned_payment_id}` : 'Policy';
+      const target = change.reassigned_batch_id ? `Batch ${change.reassigned_batch_id}` :
+        change.reassigned_payment_id ? `Payment ${change.reassigned_payment_id}` : 'Policy';
       item.textContent = `${time} (São Paulo) · ${change.changed_by || 'System'} · ${target}: ${describe(change.old_rule, change.old_approver)} → ${describe(change.new_rule, change.new_approver)}`;
       history.append(item);
     }
@@ -111,6 +112,21 @@
       }));
       item.append(`${entry.payee_name || 'Payee not listed'} · ${entry.payment_id} `, reset);
       list.append(item);
+    }
+    const batches = find('locked-batches');
+    batches.hidden = !result.locked_batches.length;
+    const batchList = batches.querySelector('ul');
+    batchList.replaceChildren();
+    for (const entry of result.locked_batches) {
+      const item = document.createElement('li');
+      const view = document.createElement('button');
+      view.type = 'button';
+      view.className = 'control';
+      view.dataset.batch = entry.batch_id;
+      view.setAttribute('aria-haspopup', 'dialog');
+      view.textContent = 'View batch';
+      item.append(`${entry.requester_email} · ${entry.batch_id} `, view);
+      batchList.append(item);
     }
   }
 

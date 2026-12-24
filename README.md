@@ -56,8 +56,36 @@ uses the next provider business day. Missing calendar dates block review.
 The latest review for each operator and week reopens with that week. Review
 again after changing the selection or date. A new review replaces the previous
 draft and fetches every selected quote again. A refusal or missing quote
-prevents a batch total; correct or remove the item and review again. No
-submission, approval, reservation or payment occurs, even with execution on.
+prevents a batch total; correct or remove the item and review again. Review
+alone never submits a batch, reserves funds or sends a payment.
+
+## Submit a weekly batch
+
+Use a disposable workspace and the [mock execution flags](#simulate-pay-now).
+With either flag off, you can still review but cannot submit or release a
+batch. A future payment date is a preview only. For immediate payment, select
+today in São Paulo. Review a fresh selection, choose **Submit Batch**, check
+every boleto and the total, and enter the five-digit mock code.
+
+- With automatic approval, the operator's confirmation releases the batch.
+- With one approver, no funds move until the designated approver opens a
+  batch member in **Pending Approval**, chooses **Approve batch** and enters
+  a separate code. The approver can instead reject the whole request. The
+  requester can cancel before release. An admin can reassign pending work
+  or reset a code lock. A changed selection or reassignment invalidates old codes.
+
+Reopening the week checks availability without creating new quotes.
+If the registry cannot quote a selected boleto, the saved total and
+**Submit Batch** are hidden until the selection is available again.
+**Submit Batch** checks all prices before issuing a code. If the registry
+refuses a boleto or cannot quote it, review the selection again.
+Each confirmation checks the current registry prices. Release requires the
+entire balance and daily limit. If either falls short, no member is reserved
+or sent. After release, open a batch member in **Overview** to see each
+result. **Check status** resolves outstanding payments by their original keys
+even if execution is paused. A timeout keeps funds on hold. A definitive
+refusal releases only the affected funds. A changed price or date stops
+the remaining unsent payments without undoing earlier debits.
 
 ## Capture a boleto
 
@@ -186,7 +214,8 @@ UPDATE companies SET ap_scheduled_payments_enabled = true WHERE company_id = 'cl
 ### Simulate Pay Now
 
 On a **disposable** demo database only, enable both flags before requesting
-a confirmation code. This does not enable scheduling, batches or Pix.
+a confirmation code. These flags enable **both** individual and weekly
+immediate payments in the local mock. They do not enable scheduling or Pix.
 
 ```sql
 BEGIN;

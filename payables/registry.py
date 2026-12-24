@@ -6,6 +6,18 @@ from uuid import uuid4
 from psycopg import Connection
 
 
+def quotes_available(conn: Connection, company: str, bill_ids: list[str]) -> bool:
+    """Read-only mock availability for a saved selection, never a price or authorization."""
+    return (
+        conn.execute(
+            """SELECT 1 FROM public.mock_quote_failures
+           WHERE company_id=%s AND bill_id=ANY(%s) LIMIT 1""",
+            (company, bill_ids),
+        ).fetchone()
+        is None
+    )
+
+
 def price(bill: dict, settlement: date):
     """Recalculate terms without making or recording a registry call."""
     late = max(0, (settlement - bill["due_date"]).days)
@@ -48,8 +60,8 @@ def quote(
            (quote_id, company_id, bill_id, payment_id, quoted_at_sp, requested_date,
             settlement_date, is_scheduled, rail, payee_document, due_date, principal_centavos,
             daily_interest_centavos, fine_centavos, interest_centavos, quote_centavos, rejection_code,
-            batch_id, draft_id)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            batch_id, draft_id, is_recheck)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (
             quote_id,
             *identity,
@@ -68,6 +80,7 @@ def quote(
             error,
             batch_id,
             draft["draft_id"] if batch_id is not None else None,
+            draft.get("is_recheck", False),
         ),
     )
     if error == "ALREADY_PAID_ELSEWHERE":
