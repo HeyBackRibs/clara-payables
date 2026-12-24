@@ -331,7 +331,7 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.get("/batches/<batch_id>", defaults={"operation": "view"})
     @app.post(
-        "/batches/<batch_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile):operation>"
+        "/batches/<batch_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile,retry):operation>"
     )
     def batch(batch_id: str, operation: str) -> ResponseReturnValue:
         if session.get("company_id") != _COMPANY:

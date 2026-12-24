@@ -70,6 +70,8 @@ _PAYMENT_BLOCK = sql.SQL("""
       ) THEN 'SETTLED'
       WHEN p.status = 'FAILED' AND p.rejection_code = 'ALREADY_PAID_ELSEWHERE'
         THEN 'EXTERNAL'
+      WHEN p.status = 'FAILED' AND p.rejection_code = 'EXPIRED_OR_CANCELED_BOLETO'
+        THEN 'EXPIRED'
       WHEN p.status = 'FAILED' AND (
           p.dispatch_state IS DISTINCT FROM 'TERMINAL' OR NOT EXISTS (
               SELECT FROM public.reconciliation_logs r

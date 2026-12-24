@@ -26,6 +26,8 @@ _ERRORS = {
     **_MESSAGES,
     **approvals._ERRORS,
     "BATCH_NOT_FOUND": "Batch not found.",
+    "NO_RETRYABLE_ITEMS": "No confirmed unpaid items are available to retry.",
+    "REVIEW_IN_PROGRESS": "You already have a review for this week. Open Weekly Payment Run to finish it.",
     "REVIEW_REQUIRED": "Review every boleto again before submitting this batch.",
     "AMOUNT_CHANGED": "Batch terms changed. Cancel any pending request and review again.",
     "SCHEDULING_DISABLED": "Only immediate batches can be submitted. Review for today in São Paulo.",
@@ -176,6 +178,9 @@ def _view(conn, b, enabled):
         "requester_email": requester,
         "approver_email": approver,
         "execution_enabled": enabled,
+        "can_retry": session["role"] == "operator"
+        and session["user_id"] == b["requester_user_id"]
+        and bool(weekly.retry_candidates(conn, b)),
         "locked": bool(locked and locked > decision_time()),
         "invalidated": bool(b["authorization_invalidated_at_sp"]),
         "total_centavos": str(b["total_centavos"]) if b["total_centavos"] else None,
@@ -265,6 +270,21 @@ def _eligible(conn, b, rows, action):
             except ValueError as exc:
                 raise DecisionError(str(exc)) from exc
             if not bill or bill["bill_id"] != q["bill_id"]:
+                raise DecisionError("BILL_UNAVAILABLE")
+            if (
+                b["retry_of_batch_id"]
+                and not cur.execute(
+                    """SELECT 1 FROM payments WHERE company_id=%s AND batch_id=%s AND bill_id=%s
+                   AND payment_id=%s AND status='FAILED'
+                   AND rejection_code NOT IN ('ALREADY_PAID_ELSEWHERE','EXPIRED_OR_CANCELED_BOLETO')""",
+                    (
+                        company,
+                        b["retry_of_batch_id"],
+                        q["bill_id"],
+                        bill["supersedes_payment_id"],
+                    ),
+                ).fetchone()
+            ):
                 raise DecisionError("BILL_UNAVAILABLE")
             if not 0 <= (bill["due_date"] - b["week_start"]).days < 7:
                 raise DecisionError("AMOUNT_CHANGED")
@@ -646,7 +666,13 @@ def _command(conn, b, user, op, form, enabled, audit):
     if op == "view":
         return None
     action = form.get("action") if op in ("code", "confirm") else op
-    fields = {"action"} if op == "code" else approvals._FIELDS[op]
+    fields = (
+        {"action"}
+        if op == "code"
+        else set()
+        if op == "retry"
+        else approvals._FIELDS[op]
+    )
     if form.keys() & {
         "amount_centavos",
         "total_centavos",
@@ -664,12 +690,14 @@ def _command(conn, b, user, op, form, enabled, audit):
         or (op in ("code", "confirm") and action not in ("submit", "approve"))
     ):
         raise DecisionError("INVALID_FORM", 400)
-    if (action in ("submit", "cancel") and not owner) or (
+    if (action in ("submit", "cancel", "retry") and not owner) or (
         action in ("approve", "reject") and not designated
     ):
         raise DecisionError("FORBIDDEN", 403)
     if op in ("reassign", "reset") and role != "admin":
         raise DecisionError("FORBIDDEN", 403)
+    if op == "retry":
+        return weekly.retry(conn, b, audit)
     if op in ("code", "confirm"):
         return _authorize(conn, b, user, action, form, enabled, audit)
     if op == "reset":
@@ -762,7 +790,7 @@ def handle(conn, company, bid, op):
             error,
             **audit,
         )
-    if error or isinstance(result, list):
+    if error or op == "retry" or isinstance(result, list):
         return result
     if op not in ("view", "code"):
         b = lock_batch(conn, company, bid)

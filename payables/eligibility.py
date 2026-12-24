@@ -69,6 +69,11 @@ def _exclusion(bill: dict, payments: list[dict]) -> tuple[str | None, str | None
     for p in payments:
         if p["blocked"] == "SETTLED" or p["status"] in ("PAID", "REVERSED"):
             return "BILL_UNAVAILABLE", "Previously paid or reversed."
+        if p["blocked"] == "EXPIRED":
+            return (
+                "BILL_UNAVAILABLE",
+                "This boleto expired or was canceled. Request a new one.",
+            )
         if p["blocked"] == "UNRESOLVED":
             return "BILL_UNAVAILABLE", "The previous payment outcome is unconfirmed."
         if p["blocked"]:

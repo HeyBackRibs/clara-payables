@@ -183,6 +183,36 @@ def _save(conn, company, user, start, requested, audit):
                 )
                 else "BILL_UNAVAILABLE"
             )
+    _create(
+        conn,
+        company,
+        user,
+        start,
+        requested,
+        audit,
+        choices,
+        ids,
+        key,
+        payload,
+        current,
+    )
+
+
+def _create(
+    conn,
+    company,
+    user,
+    start,
+    requested,
+    audit,
+    choices,
+    ids,
+    key,
+    payload,
+    current=None,
+    retry_of=None,
+):
+    now = audit["at"]
     if requested < now.date():
         raise DecisionError("INVALID_SETTLEMENT_DATE", 400)
     try:
@@ -200,8 +230,8 @@ def _save(conn, company, user, start, requested, audit):
     conn.execute(
         """INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key,
          request_id, payload_hash, week_start, requested_date, effective_settlement_date,
-         requester_user_id, status, item_count, total_centavos)
-         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL)""",
+         requester_user_id, status, item_count, total_centavos, retry_of_batch_id)
+         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL,%s)""",
         (
             company,
             batch,
@@ -213,6 +243,7 @@ def _save(conn, company, user, start, requested, audit):
             effective,
             user,
             len(ids),
+            retry_of,
         ),
     )
     _event(
@@ -262,6 +293,79 @@ def _save(conn, company, user, start, requested, audit):
                         WHERE company_id=%s AND batch_id=%s""",
             (total, digest, company, batch),
         )
+
+
+def retry_candidates(conn, batch):
+    """Only the last proven failure on a still-available bill can be replaced."""
+    if batch["status"] not in ("FAILED", "PARTIALLY_SETTLED", "PROCESSING"):
+        return {}
+    company, user, start = (
+        batch["company_id"],
+        batch["requester_user_id"],
+        batch["week_start"],
+    )
+    failed = {
+        row[0]
+        for row in conn.execute(
+            """SELECT p.bill_id FROM payments p
+           WHERE p.company_id=%s AND p.batch_id=%s AND p.status='FAILED'
+             AND p.rejection_code NOT IN ('ALREADY_PAID_ELSEWHERE','EXPIRED_OR_CANCELED_BOLETO')
+             AND NOT EXISTS (SELECT FROM payments s WHERE s.company_id=p.company_id
+                              AND s.supersedes_payment_id=p.payment_id)""",
+            (company, batch["batch_id"]),
+        )
+    }
+    if not failed:
+        return {}
+    # The shared weekly checks include terminal proof, RELEASE, prior debits,
+    # external settlement, canonical duplicates and all outstanding claims.
+    return {
+        row["bill_id"]: row
+        for row in week_bills(conn, company, user, start)
+        if row["bill_id"] in failed and not row["error"] and not row["draft_id"]
+    }
+
+
+def retry(conn, batch, audit):
+    company, user, start = (
+        batch["company_id"],
+        batch["requester_user_id"],
+        batch["week_start"],
+    )
+    source = batch["batch_id"]
+    choices = retry_candidates(conn, batch)
+    if not choices:
+        raise DecisionError("NO_RETRYABLE_ITEMS")
+    current = conn.execute(
+        """SELECT batch_id, retry_of_batch_id FROM payment_batches
+           WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
+             AND request_id IS NOT NULL AND status='DRAFT'""",
+        (company, user, start),
+    ).fetchone()
+    if current:
+        if current[1] != source:
+            raise DecisionError("REVIEW_IN_PROGRESS")
+        bid = current[0]
+    else:
+        audit["at"] = now = decision_time()
+        audit["requested"] = now.date()
+        ids = sorted(choices)
+        payload = _digest([company, user, source, now.date().isoformat(), ids])
+        _create(
+            conn,
+            company,
+            user,
+            start,
+            now.date(),
+            audit,
+            choices,
+            ids,
+            uuid4(),
+            payload,
+            retry_of=source,
+        )
+        bid = audit["batch_id"]
+    return {"batch_id": bid, "status": "DRAFT", "week_start": start.isoformat()}
 
 
 def review(conn, company, user):
