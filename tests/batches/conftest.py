@@ -2,10 +2,12 @@ from datetime import datetime
 from uuid import uuid4
 
 import pytest
-from flask import request, request_started
+from flask import request, request_started, session
 
+from payables import batches
 from payables.app import create_app
 from payables.calendar import SP
+from payables.db import connect
 from payables.seed import DEMO_USERS, seed
 
 
@@ -110,3 +112,33 @@ def run(db, database_url):
     """)
     db.commit()
     return Run(db, database_url)
+
+
+@pytest.fixture
+def other_operator(run, db):
+    db.execute("""INSERT INTO users (company_id,user_id,email,role,password_hash)
+        SELECT company_id,'operator-2','operator2@clara.test',role,password_hash
+        FROM users WHERE user_id='demo-001'""")
+    db.commit()
+    client = run.login("operator", run.app.test_client())
+    with client.session_transaction() as state:
+        state.update(user_id="operator-2", email="operator2@clara.test")
+    return client
+
+
+@pytest.fixture
+def reserved(run, database_url):
+    # Interrupt the HTTP handler after commit, before transferring send permission.
+    def reserve(bid, form):
+        with run.client.session_transaction() as state:
+            identity = dict(state)
+        with run.app.test_request_context(
+            method="POST", data={**form, "csrf_token": identity["csrf_token"]}
+        ):
+            session.update(identity)
+            with connect(database_url) as conn:
+                claims = batches.handle(conn, "clara-demo", bid, "confirm")
+        assert isinstance(claims, list), claims
+        return claims
+
+    return reserve

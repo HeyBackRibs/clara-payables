@@ -32,6 +32,7 @@
     <div class="notice {{ 'paid' if review.total_centavos is not none else 'pending_approval' }}" role="status" data-result>
       {% if review.total_centavos is not none %}
         <strong>Review saved</strong>
+        <span>Quotes will be checked again before you receive a code.</span>
         <span class="review-total">Total <strong>{{ review.total_centavos|brl }}</strong></span>
         <button class="primary" id="submit-batch" type="button" aria-haspopup="dialog" data-batch="{{ review.batch_id }}" {% if not execution_enabled or requested_date != today %}disabled{% endif %}>Submit Batch</button>
         {% if requested_date != today %}<span>Only batches with today’s payment date in São Paulo can be submitted.</span>{% endif %}

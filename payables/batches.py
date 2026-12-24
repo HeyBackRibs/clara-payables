@@ -96,7 +96,7 @@ def _binding(b):
     )
 
 
-def valid_binding(conn, b):
+def valid_binding(conn, b, *, before_send=False):
     if (
         not b["submitted_at_sp"]
         or not b["authorized_terms_hash"]
@@ -104,7 +104,8 @@ def valid_binding(conn, b):
         or b["payload_hash"] != _binding(b)
     ):
         return False
-    # The original quote set is sealed at review. Every member must retain its own binding.
+    # lock_batch holds every bill through the handoff. A later member's change
+    # stops the first send too, but can never prevent replay or reconciliation.
     count, matching = conn.execute(
         """SELECT count(*), bool_and((
             p.review_quote_id IS NOT DISTINCT FROM q.quote_id AND q.quote_centavos = p.amount_centavos
@@ -114,12 +115,22 @@ def valid_binding(conn, b):
             AND p.approved_by_user_id IS NOT DISTINCT FROM b.approved_by_user_id
             AND p.approved_at_sp IS NOT DISTINCT FROM b.approved_at_sp
             AND p.requested_date=b.requested_date AND p.effective_settlement_date=b.effective_settlement_date
-            AND p.draft_id=q.draft_id) IS TRUE)
+            AND p.draft_id=q.draft_id
+            AND (NOT %s OR p.attempted_at_sp IS NOT NULL OR p.dispatch_state='TERMINAL' OR (
+                live.type=q.rail AND NOT live.is_historical_import
+                AND live.payee_document=q.payee_document AND live.due_date=q.due_date
+                AND live.amount_centavos=q.principal_centavos
+                AND live.daily_interest_centavos=q.daily_interest_centavos
+                AND (q.settlement_date<=q.due_date OR (
+                    coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
+                    AND live.fine_centavos=q.fine_centavos))
+            ))) IS TRUE)
         FROM payments p JOIN payment_batches b USING (company_id,batch_id)
+        JOIN bills live USING (company_id,bill_id)
         LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.batch_id=p.batch_id
              AND q.bill_id=p.bill_id AND NOT q.is_recheck
         WHERE p.company_id=%s AND p.batch_id=%s""",
-        (b["company_id"], b["batch_id"]),
+        (before_send, b["company_id"], b["batch_id"]),
     ).fetchone()
     return count == b["item_count"] and matching
 
@@ -177,7 +188,7 @@ def _view(conn, b, enabled):
     }
 
 
-def _calendar(conn, b, now, audit):
+def check_calendar(conn, b, now, audit):
     requested = b["requested_date"]
     if requested > now.date():
         raise DecisionError("SCHEDULING_DISABLED")
@@ -475,7 +486,7 @@ def _authorize(conn, b, user, action, form, enabled, audit):
     rows = _members(conn, b)
     _eligible(conn, b, rows, action)
     audit["at"] = now = decision_time()
-    _calendar(conn, b, now, audit)
+    check_calendar(conn, b, now, audit)
     intent = weekly._digest([_binding(b), b["approver"], action])
     # Bill edits invalidate old codes. Record a changed price instead of quoting
     # stale terms to the user or silently treating an edit as a bad code.
@@ -489,9 +500,12 @@ def _authorize(conn, b, user, action, form, enabled, audit):
         )
         for q in rows
     )
-    if changed:
+    if changed or (not confirming and action == "submit"):
         _recheck(conn, b, rows, user, now, audit["version"])
-        raise DecisionError("AMOUNT_CHANGED")
+        if changed:
+            raise DecisionError("AMOUNT_CHANGED")
+        audit["at"] = now = decision_time()
+        check_calendar(conn, b, now, audit)
     if not confirming:
         return otp.issue(
             conn, company, bid, user, action, None, intent, now, batch=True
@@ -516,23 +530,25 @@ def _authorize(conn, b, user, action, form, enabled, audit):
             )
             raise
     audit["at"] = now = decision_time()
-    _calendar(conn, b, now, audit)
+    check_calendar(conn, b, now, audit)
     if now >= expiry[0]:
         raise DecisionError("OTP_EXPIRED")
     if b["submitted_at_sp"] and now < b["submitted_at_sp"]:
         raise DecisionError("STALE_OTP")
-    # No writes to any member until every quote and aggregate check succeeded.
-    if action == "submit":
-        _submit(conn, b, rows, now)
-    conn.execute(
-        """INSERT INTO authorization_receipts
-            (challenge_id,code_digest,company_id,batch_id,user_id,action,decided_at_sp)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-        (challenge, proof, company, bid, user, action, now),
-    )
-    if final:
-        _audit(conn, company, user, None, "reserve", "boleto", None, None, **audit)
-        return _release(conn, b, rows, now, available)
+    # Retain OTP consumption and quote evidence if a later domain denial is
+    # caught by handle(), but never commit a partial reservation or receipt.
+    with conn.transaction():
+        if action == "submit":
+            _submit(conn, b, rows, now)
+        conn.execute(
+            """INSERT INTO authorization_receipts
+                (challenge_id,code_digest,company_id,batch_id,user_id,action,decided_at_sp)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (challenge, proof, company, bid, user, action, now),
+        )
+        if final:
+            _audit(conn, company, user, None, "reserve", "boleto", None, None, **audit)
+            return _release(conn, b, rows, now, available)
     return None
 
 
@@ -696,7 +712,24 @@ def handle(conn, company, bid, op):
         result = _command(conn, b, user, op, form, enabled, audit)
     except DecisionError as exc:
         error = str(exc)
-        if error == "AMOUNT_CHANGED" and op in ("code", "confirm"):
+        # Only observed registry responses can invalidate a saved quote.
+        stale = op in ("code", "confirm") and (
+            error == "AMOUNT_CHANGED"
+            or (
+                form.get("action") == "submit"
+                and error
+                in (
+                    "ALREADY_PAID_ELSEWHERE",
+                    "EXPIRED_OR_CANCELED_BOLETO",
+                    "INVALID_PAYEE_DATA",
+                    "REGISTRY_TIMEOUT",
+                    "PROVIDER_INTERNAL_ERROR",
+                    "LATE_TERMS_UNKNOWN",
+                    "QUOTE_OUT_OF_RANGE",
+                )
+            )
+        )
+        if stale:
             conn.execute(
                 """UPDATE payment_batches SET authorization_invalidated_at_sp=%s
                          WHERE company_id=%s AND batch_id=%s AND authorization_invalidated_at_sp IS NULL""",
@@ -709,7 +742,10 @@ def handle(conn, company, bid, op):
             "AMOUNT_CHANGED",
         ):
             otp.invalidate(conn, company, bid, user, form["challenge_id"], batch=True)
-        result = ({"error": error, "message": _ERRORS[error]}, exc.status)
+        denial = {"error": error, "message": _ERRORS[error]}
+        if stale and form.get("action") == "submit":
+            denial["review_required"] = True
+        result = (denial, exc.status)
     if op != "view":
         action = form.get("action")
         label = (

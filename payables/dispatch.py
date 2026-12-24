@@ -120,7 +120,8 @@ def check(conn, p, action):
         if not p["execution_enabled"]:
             raise DecisionError("EXECUTION_PAUSED_BY_FLAG")
         if batch and (
-            batch["status"] != "PROCESSING" or not batches.valid_binding(conn, batch)
+            batch["status"] != "PROCESSING"
+            or not batches.valid_binding(conn, batch, before_send=True)
         ):
             raise DecisionError("AMOUNT_CHANGED")
         if (
@@ -213,15 +214,21 @@ def _record(conn, p, key, response, now):
         (company, key),
     ).fetchone()
     if not decision:
+        dates = {"effective": p["settlement"]}
         if p["batch"] and p["batch"]["authorization_invalidated_at_sp"]:
             reason = "AMOUNT_CHANGED"
         elif not p["execution_enabled"]:
             reason = "EXECUTION_PAUSED_BY_FLAG"
         elif now >= p["dispatch_lease_expires_at_sp"]:
             reason = "DISPATCH_FENCED_UNSENT"
+            if p["batch"]:
+                try:
+                    batches.check_calendar(conn, p["batch"], now, dates)
+                except DecisionError as exc:
+                    reason = str(exc)
         else:
             return result(p)
-        audit(conn, p, "dispatch", now, reason, effective=p["settlement"])
+        audit(conn, p, "dispatch", now, reason, **dates)
         return fence(conn, p, now, reason)
     if decision[0] != "ACCEPTED" or response.status_code == 404:
         return result(p)

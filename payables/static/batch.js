@@ -33,6 +33,10 @@
       throw new Error('Reload the page and sign in again before continuing.');
     }
     const result = await response.json();
+    if (result.review_required && weekly) {
+      destination = `/weekly?week_start=${encodeURIComponent(weekly.elements.week_start.value)}`;
+      throw new Error(`${result.message} Review the batch again.`, { cause: 'REVIEW_REQUIRED' });
+    }
     if (!response.ok) throw new Error(result.message, { cause: result.error });
     return result;
   }

@@ -74,6 +74,9 @@ every boleto and the total, and enter the five-digit mock code.
   requester can cancel before release. An admin can reassign pending work
   or reset a code lock. A changed selection or reassignment invalidates old codes.
 
+Reopening the week shows the saved prices, not a live registry response.
+**Submit Batch** checks all prices before issuing a code. If the registry
+refuses a boleto or cannot quote it, review the selection again.
 Each confirmation checks the current registry prices. Release requires the
 entire balance and daily limit. If either falls short, no member is reserved
 or sent. After release, open a batch member in **Overview** to see each

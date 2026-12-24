@@ -37,6 +37,34 @@ def test_registry_recovery_does_not_complete_an_incomplete_review(run, db):
     _refused(db, response, "REVIEW_REQUIRED", [(bid, "DRAFT", False)])
 
 
+def test_refusal_before_code_invalidates_saved_review_without_issuing_otp(run, db):
+    bid = run.review()
+    db.execute("""INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
+                  VALUES ('clara-demo','bill-1','INVALID_PAYEE_DATA')""")
+    db.commit()
+    # Reading a saved snapshot must not call the registry or inspect its fault controls.
+    run.client.get("/weekly")
+    assert db.execute("SELECT count(*) FROM registry_quotes").fetchone() == (2,)
+    denied = run.post(f"/batches/{bid}/code", action="submit")
+    _refused(db, denied, "INVALID_PAYEE_DATA", [(bid, "DRAFT", True)])
+    assert denied.json["review_required"]
+    assert not db.execute("SELECT FROM payment_otp").fetchall()
+    assert db.execute("""SELECT bill_id, rejection_code FROM registry_quotes
+                     WHERE is_recheck ORDER BY bill_id""").fetchall() == [
+        ("bill-1", "INVALID_PAYEE_DATA"),
+        ("bill-2", None),
+    ]
+    page = run.client.get("/weekly")
+    assert page.status_code == 200 and "out of date" in page.text
+    assert "R$ 200,00" not in page.text and "Submit Batch" not in page.text
+    db.execute("DELETE FROM mock_quote_failures")
+    db.commit()
+    assert (
+        run.post(f"/batches/{bid}/code", action="submit").json["error"]
+        == "REVIEW_REQUIRED"
+    )
+
+
 def test_editing_members_supersedes_review_even_after_code_issued(run, db):
     bid = run.review()
     form = run.code(bid)

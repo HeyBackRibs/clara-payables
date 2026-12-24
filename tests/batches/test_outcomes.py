@@ -66,7 +66,8 @@ def test_changed_price_cannot_use_reviewed_amount(run, db, action):
     db.execute("UPDATE bills SET fine_centavos=201 WHERE bill_id='bill-1'")
     db.commit()
     _blocked(db, run.confirm(bid, form), "AMOUNT_CHANGED")
-    expected = [(False, 10210)]
+    # The requester checks the saved review before receiving a code.
+    expected = [(False, 10210), (True, 10210)]
     if action == "approve":
         expected.append((True, 10210))
     assert db.execute(
