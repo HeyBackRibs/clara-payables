@@ -108,6 +108,7 @@
         <p>Local rehearsal · {{ safety.as_of.strftime('%d/%m/%Y %H:%M:%S') }} São Paulo · <a href="/">Refresh</a></p>
         {% if safety.breaches %}<p role="alert">Stop evidence: {{ safety.breaches|join(', ')|replace('_',' ') }}. Check the master switch and reconcile outstanding payments.</p>{% endif %}
         {% if safety.incomplete %}<p>Insufficient evidence for promotion.</p>{% endif %}
+        {% if safety.rate_incident_recorded %}<p>This sample includes a rate incident. Use a fresh workspace for a new sample.</p>{% endif %}
         <dl>
           <dt>Master / company / scheduling</dt><dd>{{ 'On' if safety.enabled else 'Off' }} / {{ 'On' if safety.allowed else 'Off' }} / {{ 'On' if safety.scheduling else 'Off' }}</dd>
           <dt>Standard first payments</dt><dd>{{ safety.paid }} paid of {{ safety.first }}</dd>

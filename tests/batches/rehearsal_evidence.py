@@ -19,7 +19,7 @@ def _members(db, expected, events):
             p.requested_date = p.effective_settlement_date AND p.settled_at_sp::date = p.requested_date
         FROM payments p LEFT JOIN adapter_acceptance a USING (company_id,idempotency_key)""")
     for company, bid, bill, pid, attempt, amount, *state in rows:
-        assert company == _COMPANY and amount == expected[bid][bill]
+        assert company == _COMPANY and amount == sum(expected[bid][bill])
         assert state == [
             "PAID",
             "TERMINAL",
@@ -46,15 +46,12 @@ def _members(db, expected, events):
     }
 
     quotes = Counter()
-    for company, bid, bill, ref, recheck, amount, principal, matches in db.execute("""
-        SELECT q.company_id, q.batch_id, q.bill_id, q.quote_id::text, q.is_recheck,
-               q.quote_centavos, q.principal_centavos,
-               (q.fine_centavos,q.interest_centavos) = (review.fine_centavos,review.interest_centavos)
-        FROM registry_quotes q LEFT JOIN registry_quotes review
-          ON (q.company_id,q.batch_id,q.bill_id) = (review.company_id,review.batch_id,review.bill_id)
-         AND NOT review.is_recheck"""):
-        assert company == _COMPANY and amount == expected[bid][bill]
-        assert principal == 1 and matches
+    for company, bid, bill, ref, recheck, amount, *parts in db.execute("""
+        SELECT company_id, batch_id, bill_id, quote_id::text, is_recheck,
+               quote_centavos, principal_centavos, fine_centavos, interest_centavos
+        FROM registry_quotes"""):
+        assert company == _COMPANY and tuple(parts) == expected[bid][bill]
+        assert amount == sum(parts)
         quotes[bid, bill, recheck] += 1
         events.add((bid, "ap_registry_quote_fetched", ref))
     # Review, submit code, both confirmations, dispatch and adapter acceptance.
@@ -62,14 +59,15 @@ def _members(db, expected, events):
         assert (quotes[bid, bill, False], quotes[bid, bill, True]) == (1, 5)
 
     logs = Counter()
-    for bid, bill, pid, ref, status, amount, number, original in db.execute("""
+    for bid, bill, pid, ref, status, amount, number, original, *parts in db.execute("""
         SELECT r.batch_id, r.bill_id, r.payment_id, r.log_id, r.status, r.registry_quote_centavos,
-               r.attempt_number, (r.attempt_id,r.idempotency_key,r.principal_centavos,r.fine_centavos,r.interest_centavos)
-                   = (p.attempt_id,p.idempotency_key,q.principal_centavos,q.fine_centavos,q.interest_centavos)
+               r.attempt_number, (r.attempt_id,r.idempotency_key,r.batch_id,r.bill_id,false)
+                   = (p.attempt_id,p.idempotency_key,q.batch_id,q.bill_id,q.is_recheck),
+               r.principal_centavos, r.fine_centavos, r.interest_centavos
         FROM reconciliation_logs r JOIN payments p USING (company_id,payment_id)
         LEFT JOIN registry_quotes q ON q.quote_id=p.review_quote_id"""):
         assert pid == members[bid, bill] and original and number == 1
-        assert amount == expected[bid][bill]
+        assert tuple(parts) == expected[bid][bill] and amount == sum(parts)
         logs[pid, status] += 1
         events.add((bid, "ap_reconciliation_logged", ref))
     assert logs == Counter(
@@ -94,7 +92,7 @@ def _postings(db, expected, events):
         assert company == _COMPANY and start == _START + timedelta(weeks=week)
         assert start <= day < start + timedelta(days=7)
         bills = expected[bid]
-        total = sum(bills.values())
+        total = sum(map(sum, bills.values()))
         assert len(bills) == 2
         assert result == ["SETTLED", "one_approver", 2, 2, 0, total, total]
         events.update(
@@ -108,7 +106,8 @@ def _postings(db, expected, events):
         # Both reservations precede either debit, even with a frozen clock.
         ordered = sorted(bills.items())
         for kind in ("HOLD", "DEBIT"):
-            for bill, amount in ordered:
+            for bill, parts in ordered:
+                amount = sum(parts)
                 if kind == "HOLD":
                     available -= amount
                 else:
@@ -117,10 +116,9 @@ def _postings(db, expected, events):
                     (_COMPANY, members[bid, bill], kind, amount, available, day)
                 )
     assert (
-        db.execute("""SELECT company_id, payment_id, entry_type, l.amount_centavos,
-            available_balance_after_centavos, l.created_at_sp::date
-        FROM ledger_entries l LEFT JOIN payments p USING (company_id,payment_id)
-        ORDER BY l.created_at_sp, entry_type='DEBIT', p.bill_id""").fetchall()
+        db.execute("""SELECT company_id, payment_id, entry_type, amount_centavos,
+            available_balance_after_centavos, created_at_sp::date
+        FROM ledger_entries ORDER BY rehearsal_order""").fetchall()
         == ledger
     )
     return debits

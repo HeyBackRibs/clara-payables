@@ -18,6 +18,7 @@ def sample_gate(facts, minimum):
     first = facts["first"]
     if (
         facts["incident"] is not None
+        or facts["rate_incident_recorded"]
         or facts["incomplete"]
         or facts["duplicate_payout_count"]
         or facts["utility_bill_leakage_count"]

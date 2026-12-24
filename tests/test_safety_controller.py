@@ -10,7 +10,7 @@ from payables.calendar import SP
 from payables.decisions import DecisionError
 from payables.safety_rate import rates
 from payables.seed import DEMO_PASSWORD, DEMO_USERS, seed
-from tests.stop_cases import inject
+from tests.stop_cases import inject, send
 
 BREACH = datetime(2026, 12, 24, 12, tzinfo=SP)
 EXPIRED = BREACH + timedelta(minutes=61)
@@ -108,6 +108,24 @@ def test_restart_requires_clearance_and_preserves_each_stop(db, database_url):
         ("restart", EXPIRED),
         ("automatic", later),
     ]
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_restart_does_not_erase_a_breached_sample(db, database_url, manual):
+    if manual:
+        safety.stop(database_url, clock=lambda: BREACH, **ADMIN)
+    else:
+        safety.evaluate(database_url, clock=lambda: BREACH)
+    safety.restart(database_url, clock=lambda: EXPIRED, **ADMIN, **APPROVALS)
+    later = EXPIRED + timedelta(minutes=1)
+    for index in range(20, 60):
+        send(db, index, later)
+    db.commit()
+    report = safety.status(database_url, clock=lambda: later)
+    assert report["enabled"] and not report["breaches"] and report["incident"] is None
+    assert (report["paid"], report["resolved"], report["first"]) == (57, 60, 60)
+    assert not report["incomplete"] and report["rate_incident_recorded"]
+    assert report["sample_50"] == "HOLD"
 
 
 def test_open_incident_prevents_direct_master_reenable(db, database_url):

@@ -100,13 +100,8 @@ def test_rollback_matrix(
 
     run.now = breach + timedelta(seconds=297)
     result, _ = stop_and_probe(
-        run, db, database_url, reserved, breach, seconds, page=page
+        run, db, database_url, reserved, breach, seconds, page=page, stalled=stalled
     )
-    if stalled:
-        worker, resume = stalled
-        assert not worker.done()
-        resume.set()
-        assert worker.result(timeout=5)["superseded"]
     expected = [trigger]
     if trigger in ("duplicate", "cutoff"):
         expected.append("unauthorized")
@@ -121,7 +116,9 @@ def test_rollback_matrix(
     )
 
 
-def stop_and_probe(run, db, database_url, reserved, breach, seconds, *, page=None):
+def stop_and_probe(
+    run, db, database_url, reserved, breach, seconds, *, page=None, stalled=None
+):
     def clock():
         return run.now
 
@@ -150,6 +147,11 @@ def stop_and_probe(run, db, database_url, reserved, breach, seconds, *, page=Non
                 password=DEMO_PASSWORD,
                 clock=clock,
             )
+            if stalled:
+                worker, resume = stalled
+                assert not worker.done()
+                resume.set()
+                assert worker.result(timeout=5)["superseded"]
             assert result["path"] == "manual"
             manual = run.now
             assert db.execute(

@@ -140,6 +140,10 @@ def dashboard(conn, now, *, sla_seconds=None):
     evidence = set()
     facts = _facts(conn, now, sla_seconds, evidence=evidence)
     facts["incident"] = incident
+    facts["rate_incident_recorded"] = conn.execute(
+        """SELECT EXISTS (SELECT FROM safety_actions WHERE action IN ('automatic','manual','restart')
+                          AND 'rate'=ANY(reasons))"""
+    ).fetchone()[0]
     return {
         **facts,
         "sample_50": sample_gate(facts, 50),
@@ -420,6 +424,8 @@ def restart(
             product=product,
             engineering=engineering,
             regressions=True,
+            # Manual stops may predate the evaluator's first rate observation.
+            reasons=facts["breaches"],
             incident=last["seq"],
             remediation=remediation,
             cleared=sorted(evidence),

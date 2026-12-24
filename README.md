@@ -634,7 +634,8 @@ Pix is always denied, including when its historical flag is on.
 Admin → Payments → Payment safety and `safety status` show both sample
 thresholds for the current database. Use a fresh database for each stage.
 `PASS` requires at least 95% paid on the exact first-attempt counts, complete
-evidence and no failed guardrail. `HOLD` means no promotion. `ROLLBACK`
+evidence and no failed guardrail. A cleared rate incident still disqualifies
+that sample. `HOLD` means no promotion. `ROLLBACK`
 identifies a safety or rolling-rate breach. These read-only checks never
 switch flags. The drill timings use a controlled clock and simulated on-call
 actions, not a real pager. Keep promotion on hold without the separate

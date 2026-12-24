@@ -58,7 +58,7 @@ def _pay_week(run, first, count, rule):
             VALUES ('clara-demo',%s,'boleto','typed',%s,%s,%s,1,%s,1,'00000000000002','Demo',true)""",
             (bill, code, code, day - timedelta(days=late), fine),
         )
-        expected[bill] = 1 + (fine + 1 if late else 0)
+        expected[bill] = (1, fine if late else 0, late)
     run.policy(rule)
     bid = run.review(expected, requested=day.isoformat(), week=start.isoformat())
     form = run.code(bid)
@@ -82,10 +82,10 @@ def _pay_week(run, first, count, rule):
     )
     assert result["status"] == "SETTLED" and result["total_centavos"] == result[
         "paid_centavos"
-    ] == str(sum(expected.values()))
+    ] == str(sum(map(sum, expected.values())))
     assert sorted(
         (r["bill_id"], r["amount_centavos"], r["status"]) for r in result["items"]
-    ) == sorted((b, str(v), "PAID") for b, v in expected.items())
+    ) == sorted((b, str(sum(parts)), "PAID") for b, parts in expected.items())
     return bid, expected
 
 
@@ -96,7 +96,8 @@ def test_standard_sample(db, database_url, sends, volume):
     for first in range(1000, 1000 + volume, 25):
         rule = "none" if first % 2 == 0 else "one_approver"
         bid, bills = _pay_week(run, first, 25, rule)
-        for bill, amount in bills.items():
+        for bill, parts in bills.items():
+            amount = sum(parts)
             _member(db, bid, bill, amount, "PAID")
             requested.append(amount)
         run.now += timedelta(minutes=1)
@@ -116,6 +117,9 @@ def test_standard_sample(db, database_url, sends, volume):
 
 def test_thirteen_week_close(db, database_url, sends, cohort):
     test_history.reconcile_snapshot(db, cohort)
+    # Capture insert order before funding; this single worker posts with a frozen clock.
+    db.execute("""ALTER TABLE ledger_entries ADD COLUMN rehearsal_order
+                  bigint GENERATED ALWAYS AS IDENTITY""")
     run = _workspace(db, database_url, scheduling=True)
     # Extend the demo with the eleven additional provider decision dates only.
     with db.cursor().copy(
@@ -140,7 +144,9 @@ def test_thirteen_week_close(db, database_url, sends, cohort):
         run.now = run.now.replace(hour=23, minute=59)
         assert balances.snapshot(db, "clara-demo", run.now)
         db.commit()
-    assert sends == [amount for bills in expected.values() for amount in bills.values()]
+    assert sends == [
+        sum(cost) for bills in expected.values() for cost in bills.values()
+    ]
     delivered = reconcile_weeks(db, expected)
     facts = safety.status(clock=lambda: run.now)
     assert facts["paid"] == facts["first"] == 26 and sample_gate(facts, 26) == "PASS"

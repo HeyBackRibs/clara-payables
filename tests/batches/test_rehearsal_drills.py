@@ -52,23 +52,20 @@ def drill(run, db, database_url, reserved, sends):
         assert sends == [1, 10210, 9790]
         paid, resolved = (17, 20) if trigger == "rate" else (0, 0)
         page = manual = None
-        if stall:
-            worker, resume = stall()
-            page = _page(run, database_url, worker, breach, seconds)
+        stalled = stall() if stall else None
+        if stalled:
+            page = _page(run, database_url, stalled[0], breach, seconds)
             assert enabled(db)
 
         run.now = breach + timedelta(seconds=seconds - 3)
         result, confirmed = matrix.stop_and_probe(
-            run, db, database_url, reserved, breach, seconds, page=page
+            run, db, database_url, reserved, breach, seconds, page=page, stalled=stalled
         )
         assert result["breaches"] == [trigger] and result["breach_at_sp"] == breach
         assert set(confirmed) == {"member", "batch", "individual", "schedule", "retry"}
         effective = max(confirmed.values())
         assert result["master_off_at_sp"] < effective <= breach + timedelta(seconds=300)
-        if stall:
-            assert not worker.done()
-            resume.set()
-            assert worker.result(timeout=5)["superseded"]
+        if stalled:
             ((manual,),) = db.execute(
                 "SELECT at_sp FROM safety_actions WHERE action='manual' AND actor IS NOT NULL"
             ).fetchall()
@@ -84,7 +81,7 @@ def drill(run, db, database_url, reserved, sends):
         assert facts["utility_bill_leakage_count"] == int(trigger == "utility")
         assert not (facts["processing"] or facts["unresolved"])
         assert facts["ledger_delta_centavos"] == facts["duplicate_payout_count"] == 0
-        if stall:
+        if stalled:
             assert facts["rate_active"] and not facts["incomplete"]
             with pytest.raises(DecisionError, match="^RESTART_BLOCKED$"):
                 safety.restart(
