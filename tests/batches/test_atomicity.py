@@ -4,6 +4,7 @@ from functools import partial
 import pytest
 
 from payables.balances import balance
+from payables.seed import DEMO_USERS
 
 FIRST = "00090000010000000000000000000018616670000010001"
 VARIABLE = "00190000330000000000000000000000900000000000000"
@@ -148,6 +149,78 @@ def test_concurrent_final_approval_replays_once_and_rejects_new_terms(
         ("bill-1", "HOLD", 10210),
         ("bill-2", "DEBIT", 9790),
         ("bill-2", "HOLD", 9790),
+    ]
+
+
+@pytest.mark.parametrize("other_first", [False, True])
+def test_overlapping_batches_reserve_only_the_first_operators_bills(
+    run, db, other_operator, wait_for_blocked, sends, other_first
+):
+    # Both batches fit together, with the shared bill last in each review.
+    db.execute("UPDATE companies SET daily_limit_centavos=50000")
+    db.execute(
+        "INSERT INTO ledger_entries VALUES ('top-up','clara-demo',NULL,'FUNDING',30000,50000,%s)",
+        (run.now,),
+    )
+    db.execute(
+        """INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+               canonical_payment_code, due_date, amount_centavos, fine_centavos,
+               daily_interest_centavos, payee_document, payee_name)
+           VALUES ('clara-demo', 'bill-0', 'boleto', 'typed', %s, %s, '2026-12-24',
+                   100, 0, 0, '00000000000004', 'Paper')""",
+        (VARIABLE, VARIABLE),
+    )
+    run.policy("none")
+    operator = run.client
+    bid = run.review()
+    form = run.code(bid)
+    run.client = other_operator
+    other_bid = run.review(("bill-0", "bill-2"))
+    other_form = run.code(other_bid)
+    run.client = operator
+
+    first = partial(run.confirm, bid, form, operator)
+    second = partial(run.confirm, other_bid, other_form, other_operator)
+    if other_first:
+        first, second = second, first
+        expected, user, proof = other_bid, "operator-2", other_form
+        private, amount = "bill-0", 100
+    else:
+        expected, user, proof = bid, DEMO_USERS["operator"][0], form
+        private, amount = "bill-1", 10210
+
+    winner, denied = _compete(db, wait_for_blocked, first, second)
+    assert (winner.status_code, winner.json["status"]) == (200, "SETTLED")
+    assert (denied.status_code, denied.json["error"]) == (409, "BILL_UNAVAILABLE")
+    assert sends == [amount, 9790]
+    assert db.execute("""
+        SELECT batch_id, bill_id, status, decision FROM payments
+        LEFT JOIN adapter_acceptance USING (company_id, idempotency_key)
+        ORDER BY bill_id
+    """).fetchall() == [
+        (expected, private, "PAID", "ACCEPTED"),
+        (expected, "bill-2", "PAID", "ACCEPTED"),
+    ]
+    assert db.execute("""
+        SELECT bill_id, entry_type, l.amount_centavos FROM ledger_entries l
+        JOIN payments USING (company_id, payment_id) ORDER BY bill_id, entry_type
+    """).fetchall() == [
+        (private, "DEBIT", amount),
+        (private, "HOLD", amount),
+        ("bill-2", "DEBIT", 9790),
+        ("bill-2", "HOLD", 9790),
+    ]
+    assert db.execute("""
+        SELECT batch_id, user_id, action, challenge_id::text FROM authorization_receipts
+    """).fetchall() == [(expected, user, "submit", proof["challenge_id"])]
+    assert db.execute("""
+        SELECT batch_id, event_name FROM outbox_events
+        WHERE event_name IN ('ap_batch_approved', 'ap_batch_dispatched', 'ap_batch_completed')
+        ORDER BY event_name
+    """).fetchall() == [
+        (expected, "ap_batch_approved"),
+        (expected, "ap_batch_completed"),
+        (expected, "ap_batch_dispatched"),
     ]
 
 

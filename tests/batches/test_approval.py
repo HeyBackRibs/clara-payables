@@ -100,6 +100,47 @@ def test_one_decision_per_action_pays_both_bills_once(run, db, rule):
         assert all(key not in response.text for key in keys)
 
 
+@pytest.mark.parametrize("rule", ["none", "one_approver"])
+def test_other_operator_cannot_access_or_change_batch(run, db, other_operator, rule):
+    run.policy(rule)
+    bid = run.review()
+    path = f"/batches/{bid}"
+
+    def state():
+        return [
+            db.execute(query).fetchall()
+            for query in (
+                "SELECT status FROM payment_batches ORDER BY batch_id",
+                "SELECT status FROM payments ORDER BY payment_id",
+                "SELECT * FROM payment_otp ORDER BY batch_id",
+                "SELECT * FROM authorization_receipts ORDER BY action",
+                "SELECT * FROM ledger_entries ORDER BY payment_id, entry_type",
+            )
+        ]
+
+    def denied(form):
+        before = state()
+        assert other_operator.get(path).status_code == 403
+        code = run.post(f"{path}/code", other_operator, action=form["action"])
+        assert code.status_code == 403
+        assert run.confirm(bid, form, other_operator).status_code == 403
+        for op in ("cancel", "reconcile"):
+            assert run.post(f"{path}/{op}", other_operator).status_code == 403
+        assert state() == before
+
+    submit = run.code(bid)
+    denied(submit)
+    result = run.confirm(bid, submit)
+    if rule == "one_approver":
+        assert result.json["status"] == "PENDING_APPROVAL"
+        run.login("approver")
+        approval = run.code(bid, "approve")
+        denied(approval)
+        result = run.confirm(bid, approval)
+    assert result.json["status"] == "SETTLED"
+    denied(submit)
+
+
 def test_confirmation_requires_active_session_correct_actor_and_csrf(run, db):
     bid = run.review()
     path = f"/batches/{bid}"
