@@ -199,14 +199,15 @@ def test_mock_rolls_late_charge_start_not_printed_due_date(
     client: FlaskClient, db: Connection, closed_due: tuple[dict, int]
 ) -> None:
     form, due = closed_due
-    for day, effective, late, fine, interest, total in (
-        (due, 28, 0, "0", "0", "10001"),
-        (28, 28, 0, "0", "0", "10001"),
-        (29, 29, 1, "200", "3", "10204"),
+    # The new due day is inclusive through the provider cutoff (20:00 UTC).
+    for day, second, effective, late, fine, interest, total in (
+        (due, 0, 28, 0, "0", "0", "10001"),
+        (28, 0, 28, 0, "0", "0", "10001"),
+        (28, 1, 29, 1, "200", "3", "10204"),
+        (29, 0, 29, 1, "200", "3", "10204"),
     ):
-        client.application.config["QUOTE_CLOCK"] = lambda day=day: datetime(
-            2026, 12, day, 15, tzinfo=UTC
-        )
+        instant = datetime(2026, 12, day, 20, 0, second, tzinfo=UTC)
+        client.application.config["QUOTE_CLOCK"] = lambda instant=instant: instant
         response = client.post(QUOTE, data=form)
         assert response.status_code == 200
         quote = response.json
