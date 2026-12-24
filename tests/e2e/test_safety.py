@@ -16,6 +16,9 @@ def test_only_admin_sees_the_read_only_stop_panel(site, db):
     site.login("admin")
     panel = page.locator("details.safety")
     expect(panel.locator("summary")).to_contain_text("Execution enabled")
+    panel.locator("summary").click()
+    expect(panel).to_contain_text("HOLD / HOLD")
+    panel.locator("summary").click()
     inject(db, "utility", site.now)
     safety.evaluate(clock=lambda: site.now)
     panel.locator("summary").click()
@@ -23,6 +26,7 @@ def test_only_admin_sees_the_read_only_stop_panel(site, db):
     expect(panel.locator("summary")).to_contain_text("Execution paused")
     panel.locator("summary").click()
     expect(panel.get_by_role("alert")).to_contain_text("Stop evidence: utility")
+    expect(panel).to_contain_text("ROLLBACK / ROLLBACK")
     expect(
         panel.get_by_text("Master verified off within 5 minutes").locator(
             "xpath=following-sibling::dd[1]"

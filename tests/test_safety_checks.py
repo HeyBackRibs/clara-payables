@@ -66,6 +66,7 @@ def test_equality_holiday_roll_and_first_wrong_decision(db):
     remaining = set()
     result = checks(db, now, cleared={"cutoff:3"}, evidence=remaining)
     assert remaining == {"cutoff:4"}
+    assert result["cutoff_error_count"] == 2
     assert result["breaches"] == {"cutoff": late + timedelta(seconds=1)}
     assert result["cutoff_rollover_accuracy_pct"] == "60.00"
 

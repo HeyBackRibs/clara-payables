@@ -2,9 +2,9 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from payables import settlement
+from payables import safety, settlement
 from payables.calendar import SP
-from payables.safety_rate import _rolling, rates
+from payables.safety_rate import _rolling, rates, sample_gate
 from payables.seed import seed
 from tests.stop_cases import send
 
@@ -105,6 +105,45 @@ def live(db):
     return db
 
 
+def test_sample_gate_uses_exact_counts_and_eligible_volume(live):
+    assert sample_gate(safety.dashboard(live, NOW), 0) == "HOLD"
+    for i in range(19):
+        send(live, i, NOW)
+    send(live, 19, NOW, "INVALID_PAYEE_DATA")
+    facts = safety.dashboard(live, NOW)
+    assert sample_gate(facts, 20) == "PASS"
+    assert sample_gate(facts, 21) == "HOLD"
+    # 968/1019 also displays 95.00%, but is just short of the floor.
+    assert facts["success_pct"] == "95.00"
+    assert sample_gate(dict(facts, first=1019, resolved=1019, paid=968), 20) == "HOLD"
+    assert sample_gate(dict(facts, paid=18), 20) == "HOLD"
+    assert sample_gate(dict(facts, first=19, resolved=19, paid=17), 19) == "HOLD"
+
+
+def test_sample_gate_requires_clean_evidence_even_after_clearance(live):
+    send(live, 1, NOW)
+    facts = safety.dashboard(live, NOW)
+    assert sample_gate(facts, 1) == "PASS"
+    for field, value in {
+        "incident": 1,
+        "incomplete": True,
+        "duplicate_payout_count": 1,
+        "utility_bill_leakage_count": 1,
+        "batch_pix_count": 1,
+        "unauthorized_count": 1,
+        "ledger_delta_centavos": -1,
+        "cutoff_error_count": 1,
+        "cutoff_rollover_accuracy_pct": "INSUFFICIENT_DATA",
+        "unresolved": 1,
+        "processing": 1,
+        "resolved": 0,
+    }.items():
+        assert sample_gate({**facts, field: value}, 1) == "HOLD", field
+    breached = dict(facts, breaches=["utility"], incomplete=True)
+    assert sample_gate(breached, 50) == "ROLLBACK"
+    assert sample_gate(dict(facts, rate_active=True), 50) == "ROLLBACK"
+
+
 def test_actual_sends_exclude_unsent_and_faults_but_track_every_unknown(live):
     live.execute("""
         INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id,
@@ -156,6 +195,7 @@ def test_timeouts_count_for_stage_only_until_original_key_resolution(live):
     assert report["oldest_seconds"] is None
     assert report["rolling_resolved"] == 20 and report["rolling_paid"] == 17
     assert report["rate_breach"] == NOW + 3 * SECOND
+    assert sample_gate(safety.dashboard(live, NOW + 4 * SECOND), 20) == "ROLLBACK"
 
 
 def test_late_paid_then_reversed_stays_resolved(live):

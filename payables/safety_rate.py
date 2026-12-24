@@ -11,6 +11,32 @@ def _below_floor(paid, resolved):
     return resolved >= 20 and 100 * paid < 90 * resolved
 
 
+def sample_gate(facts, minimum):
+    """Assess one engineering sample from safety.dashboard, not stage sign-off."""
+    if facts["breaches"] or facts["rate_active"]:
+        return "ROLLBACK"
+    first = facts["first"]
+    if (
+        facts["incident"] is not None
+        or facts["incomplete"]
+        or facts["duplicate_payout_count"]
+        or facts["utility_bill_leakage_count"]
+        or facts["batch_pix_count"]
+        or facts["unauthorized_count"]
+        or facts["ledger_delta_centavos"]
+        or facts["cutoff_error_count"]
+        or facts["cutoff_rollover_accuracy_pct"] != "100.00"
+        or facts["unresolved"]
+        or facts["processing"]
+        or facts["resolved"] != first
+        or not first
+        or first < minimum
+        or 100 * facts["paid"] < 95 * first
+    ):
+        return "HOLD"
+    return "PASS"
+
+
 def _rolling(outcomes, now, since):
     # A dispatch belongs to every window ending in [sent, sent + 1h).
     # Its contribution becomes known only at resolution, then changes on reversal.

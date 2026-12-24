@@ -102,6 +102,7 @@ def stage_zero(site, db, registry_sends):
         "utility_bill_leakage_count": 0,
         "batch_pix_count": 0,
         "unauthorized_count": 0,
+        "cutoff_error_count": 0,
         "cutoff_rollover_accuracy_pct": "100.00",
         "ledger_delta_centavos": 0,
     }
