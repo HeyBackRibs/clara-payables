@@ -31,6 +31,7 @@ def payment(conn, company, payment_id, *, batch_id=None):
                       coalesce(q.due_date, b.due_date) AS due_date,
                       coalesce(q.principal_centavos, b.amount_centavos) AS principal,
                       q.fine_centavos AS fine, q.interest_centavos AS interest,
+                      q.daily_interest_centavos AS daily,
                       coalesce(q.quote_centavos, p.amount_centavos) AS total,
                       coalesce(q.requested_date, p.requested_date) AS requested,
                       coalesce(q.settlement_date, p.effective_settlement_date) AS settlement,
@@ -247,7 +248,8 @@ def matching_quote(p, result):
         result["quote_centavos"],
         result["fine_centavos"],
         result["interest_centavos"],
-    ) == (p["total"], p["fine"], p["interest"])
+        result["daily_interest_centavos"],
+    ) == (p["total"], p["fine"], p["interest"], p["daily"])
 
 
 def _record(conn, p, action, digest, now):

@@ -77,9 +77,13 @@ def _reserve(conn):
         FROM bills JOIN (VALUES ('holiday',9,10210),('saturday',6,10207))
             AS old(bill_id,interest,total) USING (bill_id)
     """)
+    return _release_batch(conn, NOW)
+
+
+def _release_batch(conn, now):
     batch = batches.lock_batch(conn, COMPANY, "legacy")
     rows = batches._members(conn, batch)
-    total, digest = weekly.reviewed_terms(rows, NOW.date())
+    total, digest = weekly.reviewed_terms(rows, now.date())
     conn.execute(
         """UPDATE payment_batches SET total_centavos=%s, reviewed_terms_hash=%s
            WHERE batch_id='legacy'""",
@@ -87,13 +91,105 @@ def _reserve(conn):
     )
     batch = batches.lock_batch(conn, COMPANY, "legacy")
     batches._eligible(conn, batch, rows, "submit")
-    batches._submit(conn, batch, rows, NOW)
-    batches._approve(conn, batch, rows, NOW)
+    batches._submit(conn, batch, rows, now)
+    batches._approve(conn, batch, rows, now)
     members = [
         authorization.payment(conn, COMPANY, q["pid"], batch_id="legacy") for q in rows
     ]
-    available = reservation.funds(conn, COMPANY, total, NOW.date())
-    return batches.release(conn, batch, members, NOW, available)
+    available = reservation.funds(conn, COMPANY, total, now.date())
+    return batches.release(conn, batch, members, now, available)
+
+
+def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(legacy, sends):
+    conn, dsn = legacy
+    run = Run(conn, dsn)
+    run.policy("none")
+    now = run.now
+    for code, amount, due in (
+        ("00190000330000000000000000000000116700000001999", "19,99", "2026-12-24"),
+        ("00190000330000000000000000000000900000000000000", "19,99", "2026-12-24"),
+        ("00190000330000000000000000000000116710000010001", "100,01", "2026-12-25"),
+    ):
+        draft = run.post("/drafts").json["draft_id"]
+        run.post(f"/drafts/{draft}/lookup", payment_code=code)
+        saved = run.post(
+            f"/drafts/{draft}/save",
+            payment_code=code,
+            amount=amount,
+            due_date=due,
+            payee_name="Gráfica Ipê",
+            payee_document="00000000000004",
+        )
+        assert saved.status_code == 200, saved.text
+
+    # Before 032 an on-time review recorded the typed bill's placeholder rates.
+    with conn.transaction():
+        conn.execute("""
+            UPDATE global_flags SET ap_payment_execution_enabled=true;
+            UPDATE companies SET ap_payment_execution_enabled=true;
+            INSERT INTO payment_batches (company_id,batch_id,batch_idempotency_key,request_id,
+                payload_hash,week_start,requested_date,effective_settlement_date,requester_user_id,
+                status,item_count,total_centavos)
+            VALUES ('clara-demo','legacy','batch-key',gen_random_uuid(),'review','2026-12-21',
+                '2026-12-24','2026-12-24','demo-001','DRAFT',2,NULL);
+            INSERT INTO registry_quotes (quote_id,company_id,bill_id,payment_id,batch_id,draft_id,
+                quoted_at_sp,requested_date,settlement_date,is_scheduled,rail,payee_document,due_date,
+                principal_centavos,fine_centavos,daily_interest_centavos,interest_centavos,quote_centavos)
+            SELECT gen_random_uuid(),company_id,bill_id,
+                CASE WHEN b.amount_centavos=10001 THEN payment_id END,
+                CASE WHEN b.amount_centavos=1999 THEN 'legacy' END,
+                CASE WHEN b.amount_centavos=1999 THEN draft_id END,
+                '2026-12-24 11:59 America/Sao_Paulo','2026-12-24','2026-12-24',false,
+                b.type,b.payee_document,b.due_date,b.amount_centavos,0,b.daily_interest_centavos,
+                0,b.amount_centavos
+            FROM payments JOIN bills b USING (company_id,bill_id) WHERE NOT b.late_terms_verified;
+        """)
+        (pid,) = conn.execute("""
+            UPDATE payments p SET review_quote_id=q.quote_id FROM registry_quotes q
+            WHERE p.payment_id=q.payment_id RETURNING p.payment_id
+        """).fetchone()
+        p = dispatch.lock(conn, COMPANY, pid)
+        bill = authorization._lock_review(conn, p, "submit")
+        digest = authorization.check_terms(conn, p, "submit", bill, now, {})
+        authorization._record(conn, p, "submit", digest, now)
+        p = authorization.payment(conn, COMPANY, pid)
+        available = reservation.funds(conn, COMPANY, p["total"], now.date())
+        single = reservation.claim(conn, p, now, available)
+        first, second = _release_batch(conn, now)
+
+    with conn.transaction():
+        db.migrate(conn)
+        assert balances.balance(conn, COMPANY)["active_holds_centavos"] == 13999
+
+    run.now += timedelta(seconds=1)
+    registry = local_registry(dsn, COMPANY, run.app.config["QUOTE_CLOCK"])
+    with run.app.app_context():
+        for _ in range(2):
+            for claim, batch in ((single, None), (first, "legacy"), (second, "legacy")):
+                stopped = dispatch.send(dsn, registry, COMPANY, claim, batch_id=batch)
+                assert stopped["rejection_code"] == "AMOUNT_CHANGED"
+                assert not sends
+
+    assert conn.execute("""
+        SELECT q.quote_centavos,q.daily_interest_centavos,q.charge_from,
+               a.decision,p.attempted_at_sp,l.entry_type,l.amount_centavos
+        FROM payments p JOIN registry_quotes q ON q.quote_id=p.review_quote_id
+        JOIN adapter_acceptance a ON a.idempotency_key=p.idempotency_key
+        JOIN ledger_entries l ON l.payment_id=p.payment_id
+        ORDER BY q.quote_centavos,p.payment_id,l.entry_type
+    """).fetchall() == [
+        (amount, 0, None, "FENCED_UNSENT", None, kind, amount)
+        for amount in (1999, 1999, 10001)
+        for kind in ("HOLD", "RELEASE")
+    ]
+    assert conn.execute(
+        """SELECT daily_interest_centavos,interest_centavos,quote_centavos
+           FROM registry_quotes WHERE payment_id=%s AND charge_from IS NOT NULL""",
+        (pid,),
+    ).fetchall() == [(3, 0, 10001)]
+    assert conn.execute("""
+        SELECT authorization_invalidated_at_sp IS NOT NULL FROM payment_batches
+    """).fetchone() == (True,)
 
 
 def _accept_timeout(conn, dsn, first):

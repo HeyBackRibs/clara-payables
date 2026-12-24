@@ -222,6 +222,11 @@ after it. For example, a boleto due Friday 25 or Saturday 26 December
 that grace period, count all calendar days. Missing provider dates
 needed to establish lateness block the quote (`DUE_CALENDAR_UNAVAILABLE`).
 
+When upgrading, keep the original quote and key for accepted payments,
+including timeouts. Never send them again. Review unsent payments again
+if the mock replaces an old placeholder rate, even when the total stays
+the same. A changed charge date also invalidates a saved weekly review.
+
 For failure testing, run this on a disposable database before reviewing
 the sample draft:
 
