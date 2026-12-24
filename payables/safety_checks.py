@@ -1,11 +1,8 @@
 """Read committed safety evidence, including injected attempts, without analytics."""
 
-from datetime import timedelta
 from decimal import Decimal
 
 from psycopg.rows import dict_row
-
-from .calendar import SP
 
 
 def _duplicates(conn, now):
@@ -20,13 +17,13 @@ def _duplicates(conn, now):
               LEFT JOIN adapter_acceptance a USING (company_id,idempotency_key)
               WHERE l.company_id='clara-demo' AND l.entry_type='DEBIT' AND l.created_at_sp<=%s
            ), ranked AS (
-              SELECT created_at_sp,
+              SELECT entry_id, created_at_sp,
                      row_number() OVER (PARTITION BY bill_id ORDER BY created_at_sp,entry_id) AS by_bill,
                      row_number() OVER (PARTITION BY code ORDER BY created_at_sp,entry_id) AS by_code
               FROM debits
-           ) SELECT count(*), min(created_at_sp) FROM ranked WHERE by_bill>1 OR by_code>1""",
+           ) SELECT entry_id, created_at_sp FROM ranked WHERE by_bill>1 OR by_code>1""",
         (now,),
-    ).fetchone()
+    )
 
 
 def _ledger(conn, now):
@@ -93,70 +90,80 @@ def _missing(conn, now):
     ).fetchone()[0]
 
 
-def _expected(days, requested, at):
-    local = at.astimezone(SP)
-    day = max(requested, local.date())
-    while day in days:
-        cutoff = days[day]
-        if cutoff is not None and (day > local.date() or local.time() <= cutoff):
-            return day
-        day += timedelta(days=1)
-    return None
-
-
-def _boundaries(conn, now, breaches):
-    days = dict(
-        conn.execute(
-            """SELECT business_date, CASE WHEN is_business_day THEN boleto_cutoff_time END
-               FROM provider_calendar WHERE boleto_cutoff_time IS DISTINCT FROM time '24:00'"""
-        )
-    )
+def _boundaries(conn, now, record):
     incomplete = _missing(conn, now)
     counts = {"utility": 0, "batch_pix": 0, "unauthorized": 0, "cutoff": 0}
     decisions = 0
+    mismatches = set()
     with conn.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(
-            """SELECT a.decided_at_sp AS at, a.action, a.rail_classification AS rail,
+            """WITH handoffs AS (
+                   SELECT p.payment_id, s.dispatched_at_sp, s.mock_request #>> '{payload,settlement_date}' AS sent_date,
+                          s.mock_request->'payload' IS DISTINCT FROM jsonb_build_object(
+                              'canonical_payment_code',b.canonical_payment_code,
+                              'payee_document',q.payee_document, 'amount_centavos',q.quote_centavos,
+                              'idempotency_key',p.idempotency_key,
+                              'settlement_date',s.mock_request #> '{payload,settlement_date}') AS mismatch
+                   FROM adapter_acceptance s JOIN payments p USING (company_id,idempotency_key)
+                   JOIN bills b USING (company_id,bill_id)
+                   LEFT JOIN registry_quotes q ON q.company_id=p.company_id AND q.quote_id=p.review_quote_id
+                   WHERE s.company_id='clara-demo' AND s.decision='ACCEPTED' AND s.dispatched_at_sp<=%(now)s
+               ), audits AS (
+                   SELECT * FROM boundary_audit_logs
+                   WHERE company_id='clara-demo' AND decided_at_sp<=%(now)s
+                     AND boundary NOT IN ('import','history') AND action NOT IN ('import','reconcile')
+               )
+               SELECT a.audit_id, CASE WHEN s.mismatch THEN
+                          encode(sha256(convert_to('handoff:'||s.payment_id,'UTF8')),'hex') END AS mismatch_id,
+                      coalesce(a.decided_at_sp,s.dispatched_at_sp) AS at, a.action, a.rail_classification AS rail,
                       a.accepted, a.rejection_code AS error, a.requested_date AS requested,
                       a.effective_settlement_date AS effective, a.calendar_version AS version,
                       a.ap_payment_execution_enabled AS execution, a.ap_scheduled_payments_enabled AS scheduling,
                       a.batch_id IS NOT NULL OR starts_with(a.action,'batch_') OR a.boundary='selection' AS batch,
                       p.is_scheduled, p.requested_date AS original, p.effective_settlement_date AS authorized,
-                      s.mock_request #>> '{payload,settlement_date}' AS sent_date
-               FROM boundary_audit_logs a LEFT JOIN payments p USING (company_id,payment_id)
-               LEFT JOIN adapter_acceptance s ON s.company_id=p.company_id AND s.idempotency_key=p.idempotency_key
-                    AND a.action='pay' AND s.dispatched_at_sp=a.decided_at_sp
-               WHERE a.company_id='clara-demo' AND a.decided_at_sp<=%s
-                 AND a.boundary NOT IN ('import','history') AND a.action NOT IN ('import','reconcile')
-               ORDER BY a.decided_at_sp""",
-            (now,),
+                      s.sent_date, c.audit_id IS NOT NULL AS snapshot, c.expected_date
+               FROM audits a LEFT JOIN payments p USING (company_id,payment_id)
+               LEFT JOIN public.safety_calendar c ON c.audit_id=a.audit_id
+               FULL JOIN handoffs s ON s.payment_id=a.payment_id AND a.accepted
+                    AND a.action='pay' AND s.dispatched_at_sp=a.decided_at_sp""",
+            {"now": now},
         )
         for row in rows:
             at = row["at"]
+            source = row["audit_id"]
             send = row["action"] in ("pay", "dispatch")
+            # A wire mismatch belongs to the handoff even if its pay audit arrives late.
+            mismatch = row["mismatch_id"]
+            if mismatch:
+                if mismatch not in mismatches:
+                    mismatches.add(mismatch)
+                    counts["unauthorized"] += 1
+                    record("unauthorized", mismatch, at)
+            elif (
+                row["accepted"]
+                and send
+                and (
+                    row["rail"] != "boleto"
+                    or row["execution"] is False
+                    or (row["is_scheduled"] and row["scheduling"] is False)
+                )
+            ):
+                counts["unauthorized"] += 1
+                record("unauthorized", source, at)
             if row["accepted"]:
                 if row["rail"] == "utility_bill":
                     counts["utility"] += 1
-                    breaches.setdefault("utility", at)
+                    record("utility", source, at)
                 if row["rail"] == "pix" and row["batch"]:
                     counts["batch_pix"] += 1
-                    breaches.setdefault("batch_pix", at)
-                if send:
-                    scheduled = row["is_scheduled"]
-                    if (
-                        row["rail"] != "boleto"
-                        or row["execution"] is False
-                        or (scheduled and row["scheduling"] is False)
-                    ):
-                        counts["unauthorized"] += 1
-                        breaches.setdefault("unauthorized", at)
-                    if (
-                        row["execution"] is None
-                        or (scheduled and row["scheduling"] is None)
-                        or row["authorized"] is None
-                        or (row["action"] == "pay" and not row["sent_date"])
-                    ):
-                        incomplete = True
+                    record("batch_pix", source, at)
+                if send and (
+                    row["execution"] is None
+                    or (row["is_scheduled"] and row["scheduling"] is None)
+                    or row["authorized"] is None
+                    or (row["action"] == "pay" and not row["sent_date"])
+                ):
+                    incomplete = True
             if row["rail"] != "boleto":
                 continue
             unavailable = row["error"] == "CALENDAR_UNAVAILABLE"
@@ -180,10 +187,10 @@ def _boundaries(conn, now, breaches):
                 ):
                     continue
                 incomplete = True
-            if not row["requested"]:
+            if not row["requested"] or not row["snapshot"]:
                 incomplete = True
                 continue
-            expected = _expected(days, row["requested"], at)
+            expected = row["expected_date"]
             decisions += 1
             if unavailable or expected is None:
                 correct = unavailable and not row["accepted"] and expected is None
@@ -204,7 +211,7 @@ def _boundaries(conn, now, breaches):
                     correct &= row["sent_date"] in (None, expected.isoformat())
             if not correct:
                 counts["cutoff"] += 1
-                breaches.setdefault("cutoff", at)
+                record("cutoff", source, at)
     incomplete |= not decisions
     accuracy = "INSUFFICIENT_DATA"
     if not incomplete:
@@ -218,16 +225,25 @@ def _boundaries(conn, now, breaches):
     }
 
 
-def checks(conn, now):
-    duplicates, duplicate_at = _duplicates(conn, now)
-    delta, ledger_at = _ledger(conn, now)
+def checks(conn, now, *, cleared=frozenset(), evidence=None):
     breaches = {}
-    if duplicates:
-        breaches["duplicate"] = duplicate_at
+
+    def record(category, source, at):
+        key = f"{category}:{source}"
+        if key not in cleared:
+            breaches[category] = min(at, breaches.get(category, at))
+            if evidence is not None:
+                evidence.add(key)
+
+    duplicates = 0
+    for entry_id, at in _duplicates(conn, now):
+        duplicates += 1
+        record("duplicate", entry_id, at)
+    delta, ledger_at = _ledger(conn, now)
     if delta:
         breaches["ledger"] = ledger_at
     return {
-        **_boundaries(conn, now, breaches),
+        **_boundaries(conn, now, record),
         "breaches": breaches,
         "duplicate_payout_count": duplicates,
         "ledger_delta_centavos": int(delta),

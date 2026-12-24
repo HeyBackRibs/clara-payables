@@ -135,7 +135,8 @@ def test_rollback_matrix(
         assert not worker.done()
         resume.set()
         assert worker.result(timeout=5)["superseded"]
-    assert result["breaches"] == [trigger] and result["breach_at_sp"] == breach
+    expected = ["duplicate", "unauthorized"] if trigger == "duplicate" else [trigger]
+    assert result["breaches"] == expected and result["breach_at_sp"] == breach
     assert result["master_within_deadline"]
     assert db.execute(
         "SELECT ap_payment_execution_enabled FROM global_flags"

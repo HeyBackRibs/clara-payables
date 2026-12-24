@@ -556,6 +556,14 @@ uv run python -m payables safety restart --email admin@clara.test \
   --product "$PRODUCT_SIGNOFF" --engineering "$ENGINEERING_SIGNOFF" --regressions-passed
 ```
 
+For a non-rate incident, investigate each finding and resolve its cause.
+Run `safety status` and check the active incident. After remediation review,
+add `--remediation "$FIX_REFERENCE" --clearance "$CLEARANCE_DIGEST"` to the
+restart command, using the current `clearance_digest`. A new finding invalidates
+the digest. The restart records the exact evidence covered by the references;
+a new breach of the same kind still stops execution. No reference can waive a
+ledger difference, an active rate breach, unresolved work or missing evidence.
+
 A restart does not resume paused schedules or authorize promotion.
 
 ## Checks

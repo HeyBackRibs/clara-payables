@@ -1,7 +1,9 @@
 """Local on-call controls. The watchdog never depends on outbox delivery."""
 
+import json
 import re
 from datetime import datetime, timedelta
+from hashlib import sha256
 
 import psycopg
 from psycopg.rows import dict_row
@@ -82,12 +84,18 @@ def _progress(conn, now):
     )
 
 
-def _facts(conn, now, sla_seconds=None):
+def _facts(conn, now, sla_seconds=None, *, evidence=None):
     last = _latest(conn, "restart")
     rate = rates(
         conn, now, since=last["at_sp"] if last else None, sla_seconds=sla_seconds
     )
-    safety = checks(conn, now)
+    cleared = {
+        key
+        for (key,) in conn.execute(
+            "SELECT jsonb_array_elements_text(details->'cleared') FROM safety_actions WHERE action='restart'"
+        )
+    }
+    safety = checks(conn, now, cleared=cleared, evidence=evidence)
     breached = dict(safety.pop("breaches"))
     at = rate.pop("rate_breach")
     if at is not None:
@@ -111,6 +119,10 @@ def _admin(conn, email, password):
     return row[0]
 
 
+def _clearance(incident, evidence):
+    return sha256(json.dumps([incident, sorted(evidence)]).encode()).hexdigest()
+
+
 def dashboard(conn, now, *, sla_seconds=None):
     flags = conn.execute(
         """SELECT g.ap_payment_execution_enabled, c.ap_payment_execution_enabled,
@@ -121,8 +133,19 @@ def dashboard(conn, now, *, sla_seconds=None):
     verified = _latest(conn, "verified")
     last = _latest(conn, "restart", "automatic", "manual", "page", "verified")
     evaluated = _latest(conn, "evaluated")
+    stop = _latest(conn, "automatic", "manual", "restart")
+    incident = stop["seq"] if stop and stop["action"] != "restart" else None
+    if verified and verified["details"]["incident"] != incident:
+        verified = None
+    evidence = set()
+    facts = _facts(conn, now, sla_seconds, evidence=evidence)
     return {
-        **_facts(conn, now, sla_seconds),
+        **facts,
+        "incident": incident,
+        "verification_pending": bool(incident and not verified),
+        "clearance_digest": _clearance(incident, evidence)
+        if incident and evidence
+        else None,
         "as_of": now,
         "enabled": bool(flags and flags[0]),
         "allowed": bool(flags and flags[1]),
@@ -173,7 +196,7 @@ def watch(dsn=None, *, clock=None):
         reason = None
         if enabled and not handled:
             _record(conn, "watch_started", now, progress=progress)
-        if enabled and facts["breaches"]:
+        if facts["breaches"] and (enabled or not last or last["action"] == "restart"):
             reason = "UNHANDLED_BREACH"
         elif (
             last
@@ -299,7 +322,9 @@ def evaluate(dsn=None, *, clock=None):
                 reasons=facts["breaches"],
                 progress=progress,
             )
-        if not enabled or not facts["breaches"]:
+        # A plain flag change is not clearance. Seal an observed breach even
+        # if the operator flipped the master before this evaluator ran.
+        if not facts["breaches"] or (epoch and epoch["action"] != "restart"):
             return observed
         incident = _disable(
             conn, requested, None, facts["breach_at_sp"], facts["breaches"]
@@ -312,24 +337,33 @@ def stop(dsn=None, *, email, password, clock=None):
     with connect(dsn) as conn:
         enabled = _master(conn, lock=True)
         actor = _admin(conn, email, password)
-        page = _latest(conn, "page", "restart", "automatic", "manual")
-        if not enabled and page and page["action"] in ("automatic", "manual"):
-            incident = page["seq"]
+        last = _latest(conn, "restart", "automatic", "manual")
+        if not enabled and last and last["action"] != "restart":
+            incident = last["seq"]
         else:
-            paged = page and page["action"] == "page"
-            incident = _disable(
-                conn,
-                _now(clock),
-                actor,
-                page["breach_at_sp"] if paged else None,
-                page["reasons"] if paged else [],
-                page["at_sp"] if paged else None,
-            )
+            pages = conn.execute(
+                """SELECT breach_at_sp,at_sp,reasons FROM safety_actions
+                WHERE action='page' AND breach_at_sp IS NOT NULL AND seq>%s
+                ORDER BY breach_at_sp,at_sp""",
+                (last["seq"] if last else 0,),
+            ).fetchall()
+            breach, page = pages[0][:2] if pages else (None, None)
+            reasons = sorted({reason for _, _, items in pages for reason in items})
+            incident = _disable(conn, _now(clock), actor, breach, reasons, page)
     return _finish(dsn, clock, incident)
 
 
 def restart(
-    dsn=None, *, email, password, product, engineering, regressions, clock=None
+    dsn=None,
+    *,
+    email,
+    password,
+    product,
+    engineering,
+    regressions,
+    clock=None,
+    remediation=None,
+    clearance=None,
 ):
     with connect(dsn) as conn:
         enabled = _master(conn, lock=True)
@@ -353,16 +387,29 @@ def restart(
         ):
             raise DecisionError("RESTART_NOT_APPROVED")
         now = _now(clock)
-        facts = _facts(conn, now)
+        evidence = set()
+        facts = _facts(conn, now, evidence=evidence)
         if (
             now < verified["at_sp"]
             or facts["rate_active"]
             or facts["processing"]
             or facts["unresolved"]
-            or set(facts["breaches"]) - {"rate"}
+            or facts["ledger_delta_centavos"]
             or facts["incomplete"]
         ):
             raise DecisionError("RESTART_BLOCKED")
+        # Bind the operator's remediation attestation to the precise source
+        # rows reviewed, not merely a trigger name or a timestamp cutoff.
+        if set(facts["breaches"]) - {"rate"}:
+            if (
+                not evidence
+                or clearance != _clearance(last["seq"], evidence)
+                or remediation in (product, engineering)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", remediation or "")
+            ):
+                raise DecisionError("REMEDIATION_REQUIRED")
+        elif remediation is not None or clearance is not None:
+            raise DecisionError("STALE_CLEARANCE")
         _record(
             conn,
             "restart",
@@ -371,6 +418,9 @@ def restart(
             product=product,
             engineering=engineering,
             regressions=True,
+            incident=last["seq"],
+            remediation=remediation,
+            cleared=sorted(evidence),
         )
         conn.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
         return {"enabled": _master(conn), "at_sp": now}

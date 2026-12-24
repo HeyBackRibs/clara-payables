@@ -64,6 +64,13 @@ def main() -> None:
             operator.add_argument("--product", required=True)
             operator.add_argument("--engineering", required=True)
             operator.add_argument(
+                "--remediation",
+                help="Reviewed remediation reference for a safety breach",
+            )
+            operator.add_argument(
+                "--clearance", help="Incident evidence digest from safety status"
+            )
+            operator.add_argument(
                 "--regressions-passed", action="store_true", required=True
             )
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
@@ -97,6 +104,8 @@ def main() -> None:
                         product=args.product,
                         engineering=args.engineering,
                         regressions=args.regressions_passed,
+                        remediation=args.remediation,
+                        clearance=args.clearance,
                     )
             print(json.dumps(result, default=datetime.isoformat, sort_keys=True))
             if result.get("paged") or result.get("master_within_deadline") is False:

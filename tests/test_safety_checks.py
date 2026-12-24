@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta
 
 import pytest
+from psycopg.types.json import Jsonb
 
+from payables import dispatch, reservation
 from payables.calendar import SP
 from payables.safety_checks import checks
 from payables.seed import seed
-from tests.stop_cases import inject
+from tests.stop_cases import _payment, inject, send
 
 NOW = datetime(2026, 12, 24, 12, tzinfo=SP)
 
@@ -52,8 +54,19 @@ def test_equality_holiday_roll_and_first_wrong_decision(db):
             ),
         )
     assert checks(db, cutoff)["cutoff_rollover_accuracy_pct"] == "100.00"
-    result = checks(db, late + timedelta(minutes=3))
+    db.execute(
+        "UPDATE provider_calendar SET boleto_cutoff_time='18:00' WHERE business_date='2026-12-24'"
+    )
+    evidence = set()
+    now = late + timedelta(minutes=3)
+    result = checks(db, now, evidence=evidence)
+    assert evidence == {"cutoff:3", "cutoff:4"}
     assert result["breaches"] == {"cutoff": late}
+    assert result["cutoff_rollover_accuracy_pct"] == "60.00"
+    remaining = set()
+    result = checks(db, now, cleared={"cutoff:3"}, evidence=remaining)
+    assert remaining == {"cutoff:4"}
+    assert result["breaches"] == {"cutoff": late + timedelta(seconds=1)}
     assert result["cutoff_rollover_accuracy_pct"] == "60.00"
 
 
@@ -102,6 +115,69 @@ def test_rejections_and_read_only_import_do_not_leak(db):
     assert not checks(db, NOW)["breaches"]
 
 
+@pytest.fixture
+def enabled(db):
+    seed(db)
+    db.execute(
+        "UPDATE global_flags SET ap_payment_execution_enabled=true; UPDATE companies SET ap_payment_execution_enabled=true"
+    )
+    return db
+
+
+def test_wrong_code_after_refusal_is_unauthorized_without_duplicate(enabled):
+    db = enabled
+    send(db, 0, NOW - timedelta(seconds=1), "INVALID_PAYEE_DATA")
+    send(db, 1, NOW, incident="duplicate")
+    evidence = set()
+    result = checks(db, NOW, evidence=evidence)
+    assert result["breaches"] == {"unauthorized": NOW}
+    assert result["duplicate_payout_count"] == 0
+    assert result["unauthorized_count"] == 1
+    assert checks(db, NOW, cleared=evidence)["breaches"] == {}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"payee_document": "00000000000003"},
+        {"amount_centavos": 2},
+        {"idempotency_key": "other"},
+        {"rail": "pix", "pix_key": "other"},
+    ],
+)
+def test_check_actual_handoff_even_without_pay_audit(enabled, changes):
+    db = enabled
+    p, version = _payment(db, 0, 1, NOW, False)
+    payload = reservation.payload(p) | changes
+    db.execute(
+        """INSERT INTO adapter_acceptance VALUES
+           (%s,'clara-demo','ACCEPTED',%s,%s,%s)""",
+        (
+            p["idempotency_key"],
+            NOW,
+            NOW,
+            Jsonb({"payload": payload, "outcome": "PROCESSING"}),
+        ),
+    )
+    evidence = set()
+    result = checks(db, NOW, evidence=evidence)
+    assert result["incomplete"]
+    assert result["breaches"] == {"unauthorized": NOW}
+    dispatch.audit(db, p, "pay", NOW, effective=p["settlement"], version=version)
+    result = checks(db, NOW, cleared=evidence)
+    assert result["unauthorized_count"] == 1
+    assert not result["breaches"]
+
+
+def test_ledger_delta_cannot_be_cleared(enabled):
+    inject(enabled, "ledger", NOW)
+    evidence = set()
+    result = checks(enabled, NOW, cleared={"ledger"}, evidence=evidence)
+    assert result["breaches"] == {"ledger": NOW}
+    assert result["ledger_delta_centavos"] == 1
+    assert not evidence
+
+
 @pytest.mark.parametrize(
     ("reason", "metric"),
     [
@@ -111,13 +187,15 @@ def test_rejections_and_read_only_import_do_not_leak(db):
         ("duplicate", "duplicate_payout_count"),
     ],
 )
-def test_count_each_extra_operation_once(db, reason, metric):
-    seed(db)
-    db.execute(
-        "UPDATE global_flags SET ap_payment_execution_enabled=true; UPDATE companies SET ap_payment_execution_enabled=true"
-    )
-    inject(db, reason, NOW)
-    result = checks(db, NOW + timedelta(seconds=30))
-    assert result["breaches"] == {reason: NOW}
+def test_count_each_extra_operation_once(enabled, reason, metric):
+    inject(enabled, reason, NOW)
+    evidence = set()
+    now = NOW + timedelta(seconds=30)
+    result = checks(enabled, now, evidence=evidence)
+    expected = {reason: NOW}
+    if reason == "duplicate":
+        expected["unauthorized"] = NOW
+    assert result["breaches"] == expected
     assert result[metric] == 1
     assert result["ledger_delta_centavos"] == 0
+    assert checks(enabled, now, cleared=evidence) == {**result, "breaches": {}}
