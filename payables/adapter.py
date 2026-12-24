@@ -134,6 +134,7 @@ def local_registry(dsn, company, clock):
     @mock.get("/mock-registry/boletos/status/<key>")
     def status(key):
         with connect(dsn) as conn:
+            conn.execute("SET LOCAL lock_timeout='2s'")
             return _status(conn, company, key)
 
     return Client(mock, use_cookies=False)

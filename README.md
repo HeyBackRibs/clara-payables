@@ -87,6 +87,22 @@ even if execution is paused. A timeout keeps funds on hold. A definitive
 refusal releases only the affected funds. A changed price or date stops
 the remaining unsent payments without undoing earlier debits.
 
+### Recover after an interruption
+
+Run `uv run python -m payables recover` on startup and periodically (for
+example, once a minute with your local scheduler). Each invocation makes
+one pass and exits. A pass visits up to 25 payments and separately up to 25
+batches awaiting completion. It rotates through both queues, continues after
+individual database failures and exits nonzero if any failed. Inspect errors
+and run again. Run it even when execution is disabled. **Check status**
+in the payment or batch detail remains available for an immediate check.
+
+Recovery never submits a payment. It checks the original key, keeps uncertain
+funds on hold, and closes an expired unsent reservation only after the registry
+has fenced that key. It also picks up reversals and completes interrupted
+batches. The approved total stays fixed. Paid before reversals includes the
+original debit; Digital Account shows the compensating credit separately.
+
 ## Capture a boleto
 
 Run `uv run python -m payables init` to apply pending migrations before
@@ -361,6 +377,10 @@ for reconciliation. Imports grant no login access and create no operational
 payments. Never commit real credentials or pilot data.
 
 ## Checks
+
+The full suite includes Playwright against a disposable PostgreSQL database
+and a loopback server. Install Google Chrome, then run
+`uv run pytest -q tests/e2e` to exercise the browser journeys alone.
 
 The **Application checks** job runs on GitHub-hosted Linux for every pull request
 to `main` and every push to `main`. To run the same checks locally, put
