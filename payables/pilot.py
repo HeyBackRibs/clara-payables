@@ -13,6 +13,7 @@ from .adoption import adoption
 from .calendar import SP
 from .economics import economics
 from .funnel import funnel
+from .history import history_counts
 
 UNKNOWN = "INSUFFICIENT_DATA"
 _SEGMENTS = {
@@ -167,7 +168,17 @@ def report(conn, through: date, *, workspace=False, evidence=None):
         adoption=UNKNOWN,
         economics=UNKNOWN,
     )
-    if len(companies) != 40 or rejected:
+    coverage = conn.execute(
+        "SELECT through_date,row_counts FROM history.snapshot_coverage"
+    ).fetchone()
+    result["snapshot_through"] = coverage[0].isoformat() if coverage else UNKNOWN
+    if (
+        len(companies) != 40
+        or rejected
+        or not coverage
+        or coverage[0] != through
+        or coverage[1] != history_counts(conn)
+    ):
         return result
     with conn.cursor(row_factory=dict_row) as cur:
         bills = cur.execute(

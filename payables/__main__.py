@@ -28,7 +28,13 @@ def main() -> None:
         "recover", help="Reconcile interrupted payments once, without resending"
     )
     commands.add_parser("snapshot", help="Record the 23:59 São Paulo balance if due")
-    commands.add_parser("import-history").add_argument("directory", type=Path)
+    history = commands.add_parser("import-history")
+    history.add_argument("directory", type=Path)
+    history.add_argument(
+        "--through",
+        type=date.fromisoformat,
+        help="Declare a verified 90-day snapshot ending on this date",
+    )
     commands.add_parser("publish", help="Deliver one page of local outbox events")
     pilot = commands.add_parser("pilot-report", help="Read-only 90-day internal report")
     pilot.add_argument("--through", type=date.fromisoformat, required=True)
@@ -69,7 +75,7 @@ def main() -> None:
                 migrate(conn)
                 seed(conn)
             elif args.command == "import-history":
-                counts = import_history(conn, args.directory)
+                counts = import_history(conn, args.directory, through=args.through)
             elif args.command == "snapshot":
                 recorded = snapshot(
                     conn, "clara-demo", datetime.now(ZoneInfo("America/Sao_Paulo"))

@@ -434,12 +434,16 @@ reported accepted and quarantined rows and centavos before using the figures.
 
 ```sh
 uv run python -m payables init
-uv run python -m payables import-history data
+uv run python -m payables import-history data --through 2026-10-31
 uv run python -m payables pilot-report --through 2026-10-31 --html > /tmp/clara-pilot.html
 ```
 
-Open the offline HTML locally or omit `--html` for JSON. Use the final
-completed São Paulo day of a complete 90-day export. Share follows bills due in that
+Only declare `--through` on import if the source covers all 90 days ending
+on that completed São Paulo day. Omitting it allows inspection but not
+measurement. Reports require the same end date, a clean seven-file import
+and matching stored row counts. Use a fresh database for a new snapshot.
+
+Open the offline HTML locally or omit `--html` for JSON. Share follows bills due in that
 window, with external settlements only in the denominator. Activity and
 principal TPV follow settlement dates. `settled_tpv_brl` uses original principal
 as defined by the [measurement contract](artifacts/current-mvp/instrumentation-spec.md#pilot-economics);

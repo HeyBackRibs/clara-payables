@@ -8,6 +8,7 @@ from psycopg import Connection, DataError, IntegrityError, sql
 from psycopg.types.json import Jsonb
 
 from payables import pilot_csv
+from payables.calendar import SP
 
 # Key columns first; only these fixed names ever reach SQL identifiers.
 _COLUMNS = {
@@ -236,7 +237,18 @@ def _load(
     return counts
 
 
-def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int]]:
+def history_counts(conn: Connection) -> dict[str, int]:
+    return {
+        name: conn.execute(
+            sql.SQL("SELECT count(*) FROM history.{}").format(sql.Identifier(name))
+        ).fetchone()[0]
+        for name in _COLUMNS
+    }
+
+
+def import_history(
+    conn: Connection, directory: Path, *, through: date | None = None
+) -> dict[str, dict[str, int]]:
     # Serialize offline snapshots and start the caller's transaction before any savepoint.
     conn.execute("LOCK TABLE history.companies IN SHARE ROW EXCLUSIVE MODE")
     report = {}
@@ -257,5 +269,26 @@ def import_history(conn: Connection, directory: Path) -> dict[str, dict[str, int
                     )
             except (OSError, UnicodeError, csv.Error) as error:
                 raise ValueError(f"Cannot read {source}.csv") from error
+        if through is not None:
+            if through >= datetime.now(SP).date():
+                raise ValueError("Coverage must end on a completed São Paulo day")
+            counts = {
+                source: values["accepted_rows"] for source, values in report.items()
+            }
+            if counts == history_counts(conn) and not any(
+                v["quarantined_rows"] for v in report.values()
+            ):
+                original = conn.execute(
+                    "SELECT through_date,row_counts FROM history.snapshot_coverage"
+                ).fetchone()
+                if original is None:
+                    conn.execute(
+                        "INSERT INTO history.snapshot_coverage (through_date,row_counts) VALUES (%s,%s)",
+                        (through, Jsonb(counts)),
+                    )
+                elif original != (through, counts):
+                    raise ValueError(
+                        "Use a new database for another reporting snapshot"
+                    )
         conn.execute("SET LOCAL history.importing = 'off'")
     return report

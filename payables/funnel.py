@@ -25,6 +25,13 @@ def _identity(row, field):
     return value
 
 
+def _approval_rule(payload):
+    rule = payload.get("approval_rule")
+    if rule not in ("one_approver", "none"):
+        raise ValueError("Invalid approval rule")
+    return rule
+
+
 def _unique(index, key, value):
     if index.setdefault(key, value) != value:
         raise ValueError("Conflicting workflow evidence")
@@ -109,7 +116,7 @@ def _approvals(requests, outcomes, calendar, cancellation_coverage):
 
 
 def funnel(companies, events, calendar, sources, start, end, as_of, cancellations):
-    starts, uploads, submitted = {}, set(), {}
+    starts, uploads, submitted = {}, {}, {}
     seen, payments, requests, outcomes, decisions = {}, {}, {}, {}, {}
     missing_start = missing_submission = missing_upload = False
     for event in events:
@@ -120,7 +127,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
         if at and at > as_of:
             continue
         _unique(seen, _identity(event, "event_id"), event)
-        name, payload = event["event_name"], event["payload"]
+        name, payload = _identity(event, "event_name"), event["payload"]
         if not isinstance(payload, dict):
             raise TypeError("Expected event properties")
         batch = event.get("batch_id")
@@ -130,13 +137,16 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
             missing_start |= at is None
             _unique(starts, (company, _identity(payload, "draft_id")), at)
         elif name == "ap_bill_uploaded":
-            missing_upload |= at is None
-            uploads.add((company, _identity(payload, "draft_id")))
+            draft = company, _identity(payload, "draft_id")
+            if at is None:
+                missing_upload = True
+            elif draft not in uploads or at < uploads[draft]:
+                uploads[draft] = at
         elif name == "ap_batch_approved":
             if batch != _identity(payload, "batch_id"):
                 raise ValueError("Inconsistent batch identity")
             key = company, "batch", batch
-            _unique(outcomes, key, ("approved", at, payload["approval_rule"]))
+            _unique(outcomes, key, ("approved", at, _approval_rule(payload)))
 
         if name not in (
             "ap_payment_submitted",
@@ -149,9 +159,7 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
         if name == "ap_payment_submitted":
             draft = company, _identity(payload, "draft_id")
             bill = _identity(payload, "bill_id")
-            rule = payload["approval_rule"]
-            if rule not in ("one_approver", "none"):
-                raise ValueError("Invalid approval rule")
+            rule = _approval_rule(payload)
             _unique(payments, payment, (key, draft, bill))
             _unique(requests, key, (at, rule))
             if at is None:
@@ -223,6 +231,8 @@ def funnel(companies, events, calendar, sources, start, end, as_of, cancellation
 
     drafts_by_week, requests_by_week = defaultdict(list), defaultdict(list)
     for draft, at in starts.items():
+        if at and draft in uploads and uploads[draft] < at:
+            raise ValueError("Upload precedes draft")
         if at and start <= at.date() <= end:
             drafts_by_week[(at.date() - start).days // 7].append((draft, at))
     for key, (at, rule) in requests.items():

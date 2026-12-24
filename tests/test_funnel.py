@@ -87,6 +87,36 @@ def test_two_starts_abandoned_and_typed_switched_to_upload():
     assert missing["conversion_pct"] == "50.00"
 
 
+def test_earliest_upload_must_not_precede_start_in_any_event_order():
+    at = "2026-01-09T15:00-03:00"
+    start = event("payment_draft_started", at, draft_id="a")
+    upload = event("bill_uploaded", at, draft_id="a")
+    early = event("bill_uploaded", "2026-01-09T17:59Z", draft_id="a")
+    assert report([upload, start])[0]["uploaded"] == 1
+    for events in ([early, upload, start], [start, upload, early]):
+        with pytest.raises(ValueError, match="Upload precedes draft"):
+            report(events)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {},
+        {"approval_rule": None},
+        {"approval_rule": "other"},
+        {"approval_rule": "none"},
+    ],
+)
+def test_batch_approval_requires_the_submitted_policy(policy):
+    approval = event(
+        "batch_approved", "2026-01-09T16:00-03:00", "run", batch_id="run", **policy
+    )
+    submission = submit("a", "run")
+    for events in ([approval, submission], [submission, approval]):
+        with pytest.raises(ValueError, match="approval"):
+            report(events)
+
+
 def test_three_hour_batch_counts_once_across_weekend_and_week_boundary():
     at = "2026-01-12T13:00Z"
     approved = event(
@@ -161,7 +191,8 @@ def test_pending_rejected_and_canceled_are_distinct_from_automatic_and_approved(
 
 
 @pytest.mark.parametrize(
-    "field", ["event_id", "company_id", "draft_id", "payment_id", "bill_id"]
+    "field",
+    ["event_id", "event_name", "company_id", "draft_id", "payment_id", "bill_id"],
 )
 @pytest.mark.parametrize("invalid", [None, " \t", 123])
 def test_invalid_submission_identity_is_not_a_join_key(field, invalid):

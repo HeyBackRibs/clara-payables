@@ -5,7 +5,9 @@ from datetime import date, datetime
 
 from psycopg.rows import dict_row
 
+from .balances import balance
 from .boletos import EXTENSIONS
+from .calendar import SP
 from .db import connect
 
 # Key components after the company prefix, then the complete allowed payload.
@@ -175,11 +177,30 @@ def _field(key, value, payload):
             "AMOUNT_CHANGED",
             "ALREADY_PAID_ELSEWHERE",
             "PROVIDER_INTERNAL_ERROR",
+            # A local refusal also emits a failure after fencing the reservation.
+            "DISPATCH_FENCED_UNSENT",
+            "EXECUTION_PAUSED_BY_FLAG",
+            "SCHEDULING_DISABLED",
+            "BILL_RECONCILIATION_REQUIRED",
+            "BILL_UNAVAILABLE",
+            "CALENDAR_UNAVAILABLE",
+            "DAILY_LIMIT_EXCEEDED",
+            "INSUFFICIENT_BALANCE",
+            "INVALID_APPROVER",
+            "REQUESTER_INACTIVE",
+            "SELF_APPROVAL",
+            "LATE_TERMS_UNKNOWN",
+            "QUOTE_OUT_OF_RANGE",
+            "REGISTRY_TIMEOUT",
+            *_VALIDATION.values(),
         )
     try:
         if key == "settled_at_sp":
             stamp = datetime.fromisoformat(value)
-            return stamp.utcoffset() is not None and stamp.isoformat() == value
+            return (
+                stamp.utcoffset() is not None
+                and stamp.astimezone(SP).isoformat() == value
+            )
         return (
             key
             in (
@@ -190,7 +211,7 @@ def _field(key, value, payload):
             )
             and date.fromisoformat(value).isoformat() == value
         )
-    except ValueError:
+    except (ValueError, OverflowError):
         return False
 
 
@@ -241,6 +262,61 @@ def _payment_decision(conn, event):
     return conn.execute(sql, args).fetchone() is not None
 
 
+def _execution(conn, name, args):
+    # The adapter accepts after DISPATCH_STARTED. Settlement and reversal can
+    # share a timestamp, but each has its own observation and posting.
+    sql = """SELECT 1 FROM payments p
+        JOIN reconciliation_logs r USING (company_id, payment_id, bill_id, attempt_id, idempotency_key)
+        JOIN adapter_acceptance a USING (company_id, idempotency_key)
+        JOIN ledger_entries h ON h.company_id=p.company_id AND h.payment_id=p.payment_id
+            AND h.entry_type='HOLD' AND h.amount_centavos=p.amount_centavos
+        WHERE p.company_id=%(company)s AND p.payment_id=%(payment_id)s AND p.bill_id=%(bill_id)s
+          AND p.batch_id IS NOT DISTINCT FROM %(batch)s
+          AND a.dispatched_at_sp IS NOT DISTINCT FROM p.attempted_at_sp
+          AND (r.registry_quote_centavos=p.amount_centavos OR r.rejection_code='AMOUNT_CHANGED')"""
+    if name != "ap_payment_reversed":
+        sql += (
+            " AND r.attempt_id=%(attempt_id)s AND r.attempt_number=%(attempt_number)s"
+        )
+    if "rail" in args:
+        sql += " AND p.rail=%(rail)s"
+    if "idempotency_key" in args:
+        sql += """ AND a.decision='ACCEPTED'
+            AND encode(sha256(convert_to(p.idempotency_key,'UTF8')),'hex')=%(idempotency_key)s"""
+    if name == "ap_payment_execution_attempted":
+        sql += """ AND r.status='DISPATCH_STARTED' AND a.dispatched_at_sp=%(at)s
+            AND r.attempt_id=%(cost_event_id)s AND p.requested_date=%(requested_date)s
+            AND p.effective_settlement_date=%(effective_settlement_date)s
+            AND p.pix_entitlement_verified_at_dispatch=%(pix_entitlement_verified_at_dispatch)s
+            AND r.clearing_cogs_centavos IS NOT DISTINCT FROM %(clearing_cogs_centavos)s"""
+    elif name == "ap_payment_timeout_observed":
+        sql += """ AND r.status='UNKNOWN_TIMEOUT' AND r.provider_outcome='REGISTRY_TIMEOUT'
+            AND r.created_at_sp=%(at)s AND a.mock_request->>'outcome'='REGISTRY_TIMEOUT'"""
+    elif name == "ap_payment_reversed":
+        sql += """ AND a.decision='ACCEPTED' AND r.status='REVERSED' AND r.provider_outcome='REVERSED'
+            AND r.created_at_sp=%(at)s AND r.settled_at_sp=p.settled_at_sp AND p.amount_centavos=%(amount_centavos)s
+            AND EXISTS (SELECT FROM ledger_entries l WHERE l.entry_id=%(reversal_entry_id)s
+                AND l.company_id=p.company_id AND l.payment_id=p.payment_id AND l.entry_type='REVERSAL'
+                AND l.amount_centavos=p.amount_centavos AND l.created_at_sp=r.created_at_sp)"""
+    else:
+        sql += """ AND r.created_at_sp=%(at)s AND r.hold_entry_id=h.entry_id AND EXISTS (
+            SELECT FROM ledger_entries l WHERE l.company_id=p.company_id AND l.payment_id=p.payment_id
+              AND l.amount_centavos=p.amount_centavos AND l.created_at_sp=r.created_at_sp
+              AND l.entry_type=%(posting)s)"""
+        if name == "ap_payment_settled":
+            args["posting"] = "DEBIT"
+            sql += """ AND a.decision='ACCEPTED' AND r.status='CONFIRMED_PAID' AND r.provider_outcome='PAID'
+                AND r.settled_at_sp=p.settled_at_sp AND r.settled_at_sp=%(settled_at_sp)s
+                AND r.principal_centavos=%(principal_centavos)s AND p.amount_centavos=%(amount_centavos)s"""
+        else:
+            args["posting"] = "RELEASE"
+            sql += """ AND r.status='DEFINITIVE_FAILED' AND r.rejection_code=%(rejection_code)s AND (
+                    (a.decision='ACCEPTED' AND r.provider_outcome='FAILED') OR
+                    (a.decision='FENCED_UNSENT' AND a.decided_at_sp=r.created_at_sp
+                     AND (r.provider_outcome IS NULL OR r.provider_outcome='FENCED_UNSENT')))"""
+    return conn.execute(sql, args).fetchone() is not None
+
+
 def _valid(conn, event):
     name, p = event["event_name"], event["payload"]
     company, batch = event["company_id"], event["batch_id"]
@@ -272,6 +348,8 @@ def _valid(conn, event):
         return False
 
     # Bind immutable observations by source row, never by status or payment alone.
+    at = event["occurred_at_sp"]
+    args = {**p, "company": company, "batch": batch, "at": at}
     if key == "audit_id":
         return (
             conn.execute(
@@ -294,63 +372,90 @@ def _valid(conn, event):
             is not None
         )
     if key == "log_id":
+        # Later postings can share the observation's timestamp. Include only
+        # the entries due at that stage, plus strictly earlier discrepancies.
         return (
             conn.execute(
-                """SELECT 1 FROM reconciliation_logs WHERE company_id=%s AND log_id=%s
-               AND batch_id IS NOT DISTINCT FROM %s AND created_at_sp=%s AND payment_id=%s
-               AND attempt_id=%s AND status=%s AND registry_quote_centavos=%s
-               AND encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%s""",
-                (
-                    company,
-                    ref,
-                    batch,
-                    event["occurred_at_sp"],
-                    p["payment_id"],
-                    p["attempt_id"],
-                    p["status"],
-                    p["registry_quote_centavos"],
-                    p["idempotency_key"],
-                ),
+                """SELECT 1 FROM reconciliation_logs r JOIN payments p USING (company_id,payment_id)
+                   WHERE r.company_id=%(company)s AND r.log_id=%(ref)s AND r.created_at_sp=%(at)s
+                     AND r.batch_id IS NOT DISTINCT FROM %(batch)s AND r.payment_id=%(payment_id)s
+                     AND r.attempt_id=%(attempt_id)s AND r.status=%(status)s
+                     AND r.registry_quote_centavos=%(registry_quote_centavos)s
+                     AND encode(sha256(convert_to(r.idempotency_key,'UTF8')),'hex')=%(idempotency_key)s
+                     AND %(ledger_delta_centavos)s=(
+                         SELECT sum(abs(CASE WHEN e.due THEN p.amount_centavos::numeric ELSE 0 END
+                                        - coalesce(l.amount_centavos,0)))
+                         FROM (VALUES ('HOLD',true), ('DEBIT',r.status IN ('CONFIRMED_PAID','REVERSED')),
+                             ('RELEASE',r.status='DEFINITIVE_FAILED'), ('REVERSAL',r.status='REVERSED')) e(kind,due)
+                         LEFT JOIN ledger_entries l ON l.company_id=r.company_id AND l.payment_id=r.payment_id
+                             AND l.entry_type=e.kind AND l.created_at_sp<=r.created_at_sp
+                         WHERE e.due OR l.created_at_sp<r.created_at_sp)""",
+                {**args, "ref": ref},
             ).fetchone()
             is not None
         )
     if name == "ap_registry_quote_fetched":
         return (
             conn.execute(
-                """SELECT 1 FROM registry_quotes WHERE company_id=%s AND quote_id=%s
-               AND batch_id IS NOT DISTINCT FROM %s AND bill_id=%s AND rejection_code IS NULL""",
-                (company, ref, batch, p["bill_id"]),
+                """SELECT 1 FROM registry_quotes q
+                   JOIN boundary_audit_logs a ON a.company_id=q.company_id AND a.audit_id=q.quote_id::text
+                   LEFT JOIN payments p ON p.company_id=q.company_id AND p.payment_id=q.payment_id
+                   WHERE q.company_id=%(company)s AND q.quote_id=%(cost_event_id)s AND q.bill_id=%(bill_id)s
+                     AND q.batch_id IS NOT DISTINCT FROM %(batch)s AND coalesce(q.draft_id,p.draft_id)=%(draft_id)s
+                     AND a.action='quote' AND a.accepted AND a.decided_at_sp=q.quoted_at_sp
+                     AND a.batch_id IS NOT DISTINCT FROM q.batch_id AND a.requested_date=q.requested_date
+                     AND a.effective_settlement_date=q.settlement_date
+                     AND q.quoted_at_sp=%(at)s AND q.rejection_code IS NULL
+                     AND q.requested_date=%(requested_date)s AND q.settlement_date=%(effective_settlement_date)s
+                     AND (q.settlement_date<>q.requested_date)=%(cutoff_rolled)s
+                     AND q.principal_centavos=%(principal_centavos)s AND q.fine_centavos=%(fine_centavos)s
+                     AND q.interest_centavos=%(interest_centavos)s
+                     AND q.quote_cogs_centavos IS NOT DISTINCT FROM %(quote_cogs_centavos)s""",
+                args,
             ).fetchone()
             is not None
         )
     if name in ("ap_payment_submitted", "ap_payment_approved", "ap_payment_rejected"):
         return _payment_decision(conn, event)
     if "payment_id" in p:
+        return _execution(conn, name, args)
+    if batch != p.get("batch_id"):
+        return False
+    if name == "ap_account_balance_snapshot":
+        return (
+            (at.hour, at.minute) == (23, 59)
+            and p["snapshot_date_sp"] == at.date().isoformat()
+            and p == {"snapshot_date_sp": ref, **balance(conn, company, as_of=at)}
+        )
+    if name == "ap_bill_uploaded":
+        return p["ocr_cogs_centavos"] is None
+    if name == "ap_batch_created":
         return (
             conn.execute(
-                """SELECT 1 FROM payments WHERE company_id=%(company)s AND payment_id=%(payment_id)s
-               AND batch_id IS NOT DISTINCT FROM %(batch)s AND bill_id=coalesce(%(bill)s,bill_id)
-               AND attempt_id IS NOT DISTINCT FROM coalesce(%(attempt)s,attempt_id)
-               AND (%(digest)s::text IS NULL OR encode(sha256(convert_to(idempotency_key,'UTF8')),'hex')=%(digest)s)""",
-                {
-                    "company": company,
-                    "payment_id": p["payment_id"],
-                    "batch": batch,
-                    "bill": p.get("bill_id"),
-                    "attempt": p.get("attempt_id"),
-                    "digest": p.get("idempotency_key"),
-                },
+                """SELECT 1 FROM payment_batches WHERE company_id=%(company)s AND batch_id=%(batch)s
+                   AND week_start=%(week_start)s AND requested_date=%(requested_date)s AND item_count=%(item_count)s""",
+                args,
             ).fetchone()
             is not None
         )
-    if batch != p.get("batch_id"):
-        return False
+    if name == "ap_batch_completed":
+        return (
+            conn.execute(
+                """SELECT 1 FROM payment_batches WHERE company_id=%(company)s AND batch_id=%(batch)s
+                   AND completed_at_sp=%(at)s AND status=%(status)s AND paid_count=%(paid_count)s
+                   AND failed_count=%(failed_count)s AND paid_centavos=%(paid_centavos)s""",
+                args,
+            ).fetchone()
+            is not None
+        )
     if name == "ap_batch_dispatched":
         return (
             conn.execute(
-                """SELECT 1 FROM payment_batches WHERE company_id=%s AND batch_id=%s
-               AND encode(sha256(convert_to(batch_idempotency_key,'UTF8')),'hex')=%s""",
-                (company, batch, ref),
+                """SELECT 1 FROM payment_batches WHERE company_id=%(company)s AND batch_id=%(batch)s
+                   AND dispatched_at_sp=%(at)s AND effective_settlement_date=%(effective_settlement_date)s
+                   AND item_count=%(item_count)s AND total_centavos=%(total_centavos)s
+                   AND encode(sha256(convert_to(batch_idempotency_key,'UTF8')),'hex')=%(batch_idempotency_key)s""",
+                args,
             ).fetchone()
             is not None
         )
@@ -369,7 +474,7 @@ def _valid(conn, event):
                         AND r.action='submit' AND r.user_id=b.requester_user_id AND b.submitted_at_sp=%(at)s)
                        OR (b.approval_rule_snapshot='one_approver' AND b.approved_at_sp=%(at)s
                            AND r.action='approve' AND r.user_id=b.approved_by_user_id))""",
-                {**p, "company": company, "at": event["occurred_at_sp"]},
+                args,
             ).fetchone()
             is not None
         )
@@ -412,7 +517,9 @@ def publish(dsn=None, *, limit=100) -> int:
     with connect(dsn) as source, source.cursor(row_factory=dict_row) as rows:
         rows.execute(
             """SELECT event_id, company_id, batch_id, event_name, business_key, payload,
-                      CASE WHEN isfinite(occurred_at_sp) THEN occurred_at_sp END AS occurred_at_sp
+                      CASE WHEN occurred_at_sp >= timestamptz '0001-01-01 00:00:00'
+                             AND occurred_at_sp < timestamptz '10000-01-01 00:00:00+00'
+                           THEN occurred_at_sp END AS occurred_at_sp
                FROM outbox_events o WHERE delivered_at_sp IS NULL
                ORDER BY o.occurred_at_sp,event_id LIMIT %s FOR UPDATE SKIP LOCKED""",
             (limit,),

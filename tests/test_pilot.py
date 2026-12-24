@@ -8,7 +8,7 @@ import pytest
 from payables.__main__ import main
 from payables.calendar import SP
 from payables.history import import_history
-from payables.pilot import html_report, report
+from payables.pilot import _themes, html_report, report
 from payables.seed import seed
 from tests import test_funnel, test_pilot_headers
 
@@ -47,6 +47,13 @@ def test_offline_cohort_excludes_workspace_and_preserves_gaps(db, pilot_export, 
     )
     import_history(db, pilot)
     db.commit()
+    assert json.loads(_cli(capsys, *args))["economics"] == "INSUFFICIENT_DATA"
+    with patch("payables.history.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 4, 1, 10, tzinfo=SP)
+        for _ in range(2):
+            _cli(capsys, "import-history", str(pilot), "--through", "2026-03-31")
+    outside = json.loads(_cli(capsys, "pilot-report", "--through", "2025-03-31"))
+    assert outside["adoption"] == outside["economics"] == "INSUFFICIENT_DATA"
     result = json.loads(_cli(capsys, *args))
     assert result["adoption"]["observed"] == {
         "paid_centavos": 29,
@@ -147,7 +154,10 @@ def test_legacy_request_window_uses_sp_under_utc(db):
     db.commit()
     with patch("payables.pilot.datetime") as clock:
         clock.now.return_value = datetime(2026, 4, 1, 10, tzinfo=SP)
-        themes = report(db, datetime(2026, 3, 31, tzinfo=SP).date())["themes"]
+        end = datetime(2026, 3, 31, tzinfo=SP).date()
+        partial = report(db, end)
+        assert partial["adoption"] == partial["economics"] == "INSUFFICIENT_DATA"
+        themes = _themes(db, datetime(2026, 1, 1, tzinfo=SP).date(), end)
     assert themes["Batch & file"] == 2 and themes["Due dates & charges"] == 0
 
 

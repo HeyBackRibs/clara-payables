@@ -4,12 +4,13 @@ from uuid import uuid4
 
 import pytest
 from psycopg import errors
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from payables import balances, dashboard, policy
 from payables.app import create_app
 from payables.calendar import SP
-from payables.publisher import publish
+from payables.publisher import _valid, publish
 from payables.seed import DEMO_USERS, seed
 
 COMPANY = "clara-demo"
@@ -101,6 +102,29 @@ def test_disallowed_fields_values_and_keys_stay_in_restricted_outbox(db):
     assert (
         db.execute("SELECT to_jsonb(q) - 'event_id' FROM event_quarantine q").fetchall()
         == [({"reason": "INVALID_EVENT"},)] * 8
+    )
+
+
+def test_out_of_range_timestamp_does_not_block_valid_neighbor(db):
+    seed(db)
+    dashboard.record_view(db, COMPANY, "admin", "drafts", 0)
+    bad = uuid4()
+    db.execute(
+        """INSERT INTO outbox_events
+           SELECT %s,company_id,NULL,event_name,%s,'10000-01-01 12:00:00+00',payload,NULL
+           FROM outbox_events""",
+        (bad, f"{COMPANY}:{bad}"),
+    )
+    db.commit()
+    assert publish() == 2
+    assert db.execute("SELECT * FROM event_quarantine").fetchall() == [
+        (bad, "INVALID_EVENT")
+    ]
+    assert (
+        db.execute("SELECT event_id FROM report_events").fetchall()
+        == db.execute(
+            "SELECT event_id FROM outbox_events WHERE event_id<>%s", (bad,)
+        ).fetchall()
     )
 
 
@@ -210,7 +234,17 @@ def test_pending_payment_cannot_supply_decision_evidence(db, workflow, member):
             """INSERT INTO outbox_events VALUES (gen_random_uuid(),%s,%s,%s,%s,%s,%s,NULL)""",
             (COMPANY, bid, name, f"{COMPANY}:{pid}", NOW, Jsonb(payload)),
         )
-    expected = {"ap_payment_approved", "ap_payment_rejected"}
+    entry = str(uuid4())
+    db.execute(
+        """INSERT INTO outbox_events
+           SELECT gen_random_uuid(),company_id,batch_id,'ap_payment_reversed',%s,%s,
+                  jsonb_build_object('payment_id',payment_id,'bill_id',bill_id,
+                     'reversal_entry_id',%s::text,'amount_centavos',amount_centavos,
+                     'reversal_reason','PROVIDER_REVERSAL'),NULL
+           FROM payments WHERE payment_id=%s""",
+        (f"{COMPANY}:{entry}", NOW, entry, pid),
+    )
+    expected = {"ap_payment_approved", "ap_payment_rejected", "ap_payment_reversed"}
     if member:
         # Pending and automatic batches both have a null approved_by_user_id.
         db.execute("""INSERT INTO outbox_events
@@ -255,6 +289,43 @@ def test_standalone_decisions_survive_later_policy_change(db, workflow, decision
         ("ap_payment_approved" if decision == "approve" else "ap_payment_rejected",),
         ("ap_payment_submitted",),
     ]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_money_events_reject_changed_source_values(db, workflow, changed):
+    _, _, post, authorize = workflow
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+    db.execute("UPDATE companies SET ap_payment_execution_enabled=true")
+    policy.save(db, COMPANY, "demo-003", "none", None, NOW)
+    if changed:
+        # The first refusal fences the second member before adapter acceptance.
+        db.execute(
+            "INSERT INTO mock_payment_outcomes VALUES ('clara-demo','bill-1','AMOUNT_CHANGED')"
+        )
+    db.commit()
+    bid = _weekly_review(db, post)
+    result = authorize(f"/batches/{bid}", "submit")
+    assert result["status"] == ("FAILED" if changed else "SETTLED")
+    publish()
+    assert db.execute("SELECT * FROM event_quarantine").fetchall() == []
+    # Alter the consumer's copy, not the append-only outbox.
+    with db.cursor(row_factory=dict_row) as cur:
+        for name, field in (
+            ("ap_registry_quote_fetched", "interest_centavos"),
+            ("ap_batch_dispatched", "total_centavos"),
+            ("ap_payment_execution_attempted", "attempt_number"),
+            ("ap_payment_failed", "attempt_number")
+            if changed
+            else ("ap_payment_settled", "amount_centavos"),
+            ("ap_reconciliation_logged", "ledger_delta_centavos"),
+            ("ap_batch_completed", "paid_centavos"),
+        ):
+            event = cur.execute(
+                "SELECT * FROM outbox_events WHERE event_name=%s LIMIT 1", (name,)
+            ).fetchone()
+            assert _valid(db, event), name
+            event["payload"][field] += 1
+            assert not _valid(db, event), name
 
 
 @pytest.mark.parametrize("decision", ["reject", "approve", "automatic"])

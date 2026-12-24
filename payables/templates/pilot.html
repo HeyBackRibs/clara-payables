@@ -26,7 +26,7 @@ dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin:.5rem 0
 <main>
 {% if data.companies is defined %}
 <h2>Pilot adoption</h2><p>{{ data.companies }} companies · {{ data.quarantined_rows }} quarantined rows</p>
-{% if data.adoption==unknown %}<p>Insufficient data. Load one clean 40-company snapshot before drawing conclusions.</p>
+{% if data.adoption==unknown %}<p>Insufficient data. Load a clean 40-company snapshot covering this 90-day window. Declared ending date: {{ value(data.snapshot_through) }}.</p>
 {% else %}
 <p>{{ data.bills }} bills and {{ data.attempts }} attempts in the import. Other-bank payments count only in due principal. The eligible view requires verified historical Pix permissions.</p>
 <h3>Share of wallet and weekly activity</h3>
