@@ -56,7 +56,7 @@ def _expenses(companies, rows, start, end):
     return sum(charge[-1] for charge in charges.values()), len(charges)
 
 
-def _float_days(companies, evidence, start, end, payments):
+def _float_days(companies, evidence, start, end, payments, as_of):
     closes = {}
     for company, at, row in _rows(companies, evidence.get("snapshots"), "at_sp"):
         if not start <= at.date() <= end:
@@ -67,7 +67,11 @@ def _float_days(companies, evidence, start, end, payments):
             row.get("available_centavos"),
             row.get("prefund_centavos"),
         )
-        if (at.hour, at.minute) != (23, 59) or not all(map(_amount, values)):
+        if (
+            at > as_of
+            or (at.hour, at.minute) != (23, 59)
+            or not all(map(_amount, values))
+        ):
             raise ValueError
         key = company, at.date()
         if closes.setdefault(key, (at, values)) != (at, values):
@@ -97,13 +101,14 @@ def _float_days(companies, evidence, start, end, payments):
 
     posted, held = Counter(), Counter()
     states = {}
+    unmatched_debits = set()
     pending = iter(sorted(entries.values()))
     entry = next(pending, None)
 
     def apply_until(cutoff):
         nonlocal entry
-        while entry and (cutoff is None or entry[0] <= cutoff):
-            _, index, owner, payment, amount = entry
+        while entry and entry[0] <= cutoff:
+            at, index, owner, payment, amount = entry
             kind = order[index]
             if kind == "FUNDING":
                 posted[owner] += amount
@@ -123,6 +128,8 @@ def _float_days(companies, evidence, start, end, payments):
                     held[owner] -= amount
                     if kind == "DEBIT":
                         posted[owner] -= amount
+                        if payments is not None and start <= at.date() <= end:
+                            unmatched_debits.add((owner, payment))
                 states[owner, payment] = kind, amount
             entry = next(pending, None)
 
@@ -142,10 +149,11 @@ def _float_days(companies, evidence, start, end, payments):
         total += prefund
 
     # Late resolutions validate today's outcome, never rewrite a historical close.
-    apply_until(None)
+    apply_until(as_of)
     outcomes = {"PAID": "DEBIT", "REVERSED": "REVERSAL", "FAILED": "RELEASE"}
     for row in payments or ():
-        state = states.get((row["company_id"], row["payment_id"]))
+        key = row["company_id"], row["payment_id"]
+        state = states.get(key)
         if state is None:
             settled = row["settled_at_sp"]
             if (
@@ -162,6 +170,9 @@ def _float_days(companies, evidence, start, end, payments):
         expected = outcomes.get(row["status"], "HOLD")
         if state != (expected, amount):
             raise ValueError
+        unmatched_debits.discard(key)
+    if unmatched_debits:
+        raise ValueError("Missing imported payment")
 
     return total if companies and len(closes) == len(companies) * 90 else None, len(
         closes
@@ -181,8 +192,11 @@ def economics(
     end: date,
     evidence: dict,
     *,
+    as_of: datetime,
     payments=None,
 ) -> dict:
+    if not isinstance(as_of, datetime) or as_of.utcoffset() is None:
+        raise ValueError("as_of must be timezone-aware")
     count = len(settled) if settled is not None else None
     tpv = gross_volume = mix = None
     if settled is not None:
@@ -204,7 +218,7 @@ def economics(
     except (TypeError, ValueError, OverflowError):
         costs, charges = None, _UNKNOWN
     try:
-        days, coverage = _float_days(companies, evidence, start, end, payments)
+        days, coverage = _float_days(companies, evidence, start, end, payments, as_of)
     except (TypeError, ValueError, OverflowError):
         days, coverage = None, _UNKNOWN
 

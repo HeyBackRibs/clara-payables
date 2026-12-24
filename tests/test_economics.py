@@ -6,6 +6,7 @@ from payables.economics import economics
 
 _START = date(2026, 1, 1)
 _END = date(2026, 3, 31)
+_AS_OF = datetime.fromisoformat("2026-04-02T12:00:00-03:00")
 _UNKNOWN = "INSUFFICIENT_DATA"
 _COGS = "variable_rail_and_registry_cogs_brl"
 _PAYMENT = {
@@ -23,8 +24,10 @@ _SETTLED = [
 ]
 
 
-def _report(evidence, settled=_SETTLED, payments=None):
-    return economics({"a", "b"}, settled, _START, _END, evidence, payments=payments)
+def _report(evidence, settled=_SETTLED, payments=None, *, as_of=_AS_OF):
+    return economics(
+        {"a", "b"}, settled, _START, _END, evidence, as_of=as_of, payments=payments
+    )
 
 
 @pytest.fixture
@@ -190,6 +193,35 @@ def test_reversal_must_match_the_same_company_payment(evidence, change):
     assert result["reconciled_company_days"] == _UNKNOWN
 
 
+def test_as_of_requires_a_timezone(evidence):
+    with pytest.raises(ValueError, match="as_of"):
+        _report(evidence, as_of=_AS_OF.replace(tzinfo=None))
+
+
+@pytest.mark.parametrize("company, payment", [("b", "p"), ("a", "other")])
+def test_in_window_debit_requires_matching_import(evidence, company, payment):
+    other = dict(_PAYMENT, company_id=company, payment_id=payment, status="FAILED")
+    result = _report(evidence, payments=[other])
+    assert result["avg_float_balance_brl"] == _UNKNOWN
+    assert result["settled_tpv_brl"] == "6000.00"
+    assert result["gross_settled_volume_brl"] == "6005.00"
+
+
+def test_opening_debit_does_not_require_an_import(evidence):
+    ledger = evidence["ledger"]
+    for entry in ledger[:3]:
+        ledger.append(
+            dict(
+                entry,
+                entry_id="opening-" + entry["entry_id"],
+                payment_id="opening",
+                created_at_sp="2025-12-31T15:00:00-03:00",
+            )
+        )
+    payment = dict(_PAYMENT, status="REVERSED")
+    assert _report(evidence, payments=[payment])["reconciled_company_days"] == 180
+
+
 def test_post_window_reversal_preserves_debited_closes(evidence):
     payment = dict(_PAYMENT, status="REVERSED")
     reversal = evidence["ledger"][0]
@@ -203,6 +235,10 @@ def test_post_window_reversal_preserves_debited_closes(evidence):
 
     reversal["amount_centavos"] = 999
     assert _report(evidence, [], [payment])["avg_float_balance_brl"] == _UNKNOWN
+
+    reversal.update(amount_centavos=1000, created_at_sp="2099-04-01T00:00:00-03:00")
+    assert _report(evidence, [], [payment])["avg_float_balance_brl"] == _UNKNOWN
+    assert _report(evidence, payments=[_PAYMENT])["reconciled_company_days"] == 180
 
 
 def test_post_window_failure_releases_the_final_day_hold(evidence):
@@ -285,10 +321,11 @@ def test_conflicting_close_or_ledger_copy_is_not_additional_evidence(evidence):
 
 
 @pytest.mark.parametrize("position", [0, -1])
-def test_post_window_entry_cannot_reuse_opening_funding_id(evidence, position):
+@pytest.mark.parametrize("year", [2026, 2099])
+def test_post_window_entry_cannot_reuse_opening_funding_id(evidence, position, year):
     ledger = evidence["ledger"]
     funding = ledger[-2]
-    ledger.insert(position, dict(funding, created_at_sp="2026-04-01T03:00:00Z"))
+    ledger.insert(position, dict(funding, created_at_sp=f"{year}-04-01T03:00:00Z"))
     result = _report(evidence)
     assert result["avg_float_balance_brl"] == _UNKNOWN
     assert result["float_yield_revenue_brl"] == _UNKNOWN

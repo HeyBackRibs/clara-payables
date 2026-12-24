@@ -106,8 +106,8 @@ def test_two_approvers_convert_without_affecting_one_approver_metrics():
         submit("pending"),
         event("payment_draft_started", "2026-01-09T14:00-03:00", draft_id="d-a"),
         submit("a", rule="two_approvers"),
-        event("payment_approved", at, payment_id="a"),
-        event("payment_approved", later, payment_id="a"),
+        event("payment_approved", at, payment_id="a", approver_user_id="first"),
+        event("payment_approved", later, payment_id="a", approver_user_id="second"),
         submit("b", rule="two_approvers"),
         event("payment_rejected", at, payment_id="b"),
         submit("c", "run", rule="two_approvers"),
@@ -185,6 +185,71 @@ def test_batch_approval_requires_the_submitted_policy(policy):
     for events in ([approval, submission], [submission, approval]):
         with pytest.raises(ValueError, match="approval"):
             report(events)
+
+
+@pytest.mark.parametrize(
+    ("name", "batch", "field", "original", "changed"),
+    [
+        ("payment_submitted", None, "amount_centavos", 100, 101),
+        ("payment_submitted", "run", "rail", "boleto", "pix"),
+        ("payment_approved", None, "approver_user_id", "first", "second"),
+        ("payment_approved", "run", "approval_latency_ms", 100, 101),
+        ("payment_rejected", None, "rejection_reason", "WRONG_PAYEE", "OTHER"),
+        ("payment_rejected", "run", "approver_user_id", "first", "second"),
+        ("batch_approved", "run", "authorized_terms_hash", "terms", "other"),
+        ("batch_approved", "run", "approver_user_id", "first", "second"),
+        ("batch_approved", "run", "total_centavos", 100, 101),
+    ],
+)
+def test_business_key_replays_must_agree_in_any_order(
+    name, batch, field, original, changed
+):
+    at = "2026-01-09T16:00-03:00"
+    events = [submit("a", batch)]
+    if batch and name in ("payment_approved", "batch_approved"):
+        events.append(
+            event(
+                "batch_approved",
+                at,
+                batch,
+                batch_id=batch,
+                approval_rule="one_approver",
+            )
+        )
+    if name in ("payment_approved", "payment_rejected"):
+        events.append(event(name, at, batch, payment_id="a"))
+    observed = events[-1]
+    observed["payload"][field] = original
+    replay = dict(observed, event_id=str(uuid4()))
+    conflict = dict(replay, payload={**observed["payload"], field: changed})
+    expected = report(events)
+    for ordered in ([*events, replay], [replay, *events[::-1]]):
+        assert report(ordered) == expected
+    for ordered in ([*events, conflict], [conflict, *events[::-1]]):
+        with pytest.raises(ValueError, match="Conflicting workflow evidence"):
+            report(ordered)
+
+
+def test_batch_and_member_approvers_must_agree_in_any_order():
+    at = "2026-01-09T16:00-03:00"
+    batch = event(
+        "batch_approved",
+        at,
+        "run",
+        batch_id="run",
+        approval_rule="one_approver",
+        approver_user_id="first",
+    )
+    member = event(
+        "payment_approved", at, "run", payment_id="a", approver_user_id="second"
+    )
+    events = [submit("a", "run"), batch, member]
+    for ordered in (events, events[::-1]):
+        with pytest.raises(ValueError, match="Conflicting workflow evidence"):
+            report(ordered)
+    member["payload"]["approver_user_id"] = "first"
+    for ordered in (events, events[::-1]):
+        assert report(ordered)[0]["median_hours"] == "1.00"
 
 
 def test_three_hour_batch_counts_once_across_weekend_and_week_boundary():
