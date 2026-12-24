@@ -67,6 +67,18 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             toolCallId="private-id",
         ),
         message(
+            "assistant",
+            [{"type": "text", "text": "Before <think>private-think</think> after"}],
+        ),
+        message(
+            "assistant",
+            [{"type": "text", "text": "A <analysis>private-analysis</analysis> B"}],
+        ),
+        message(
+            "assistant",
+            [{"type": "text", "text": "Before <thinking>private-unclosed"}],
+        ),
+        message(
             "assistant", [{"type": "text", "text": credentials + "\nFinal answer"}]
         ),
     ]
@@ -81,7 +93,8 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     subprocess.run(command, cwd=tmp_path, check=True)
     output = tmp_path / "docs/ai-sessions"
     pages = {p.name: p.read_text() for p in output.glob("*.html")}
-    (href,) = re.findall(r"""href=["']([^"']+\.html)["']""", pages["index.html"])
+    links = re.compile(r"""href=["']([^"']+\.html)["']""")
+    (href,) = links.findall(pages["index.html"])
     transcript = pages[href.removeprefix("./")]
     assert "Original request" in transcript
     assert "Show &lt;script&gt;alert(1)&lt;/script&gt; &amp; notes" in transcript
@@ -103,6 +116,31 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     source.write_text(
         source.read_text().replace("Final answer", "Unpublished revision")
     )
-    (sessions / "b.jsonl").write_text('{"type":"session"\n')
+    second = sessions / "b.jsonl"
+    second.write_text('{"type":"session"\n')
     assert subprocess.run(command, check=False, cwd=tmp_path).returncode != 0
     assert {p.name: p.read_text() for p in output.glob("*.html")} == pages
+
+    second.write_text(
+        source.read_text()
+        .replace("synthetic", "synthetic-b")
+        .replace("Original request", "Second request")
+    )
+    subprocess.run(command, cwd=tmp_path, check=True)
+    index = output / "index.html"
+    both = links.findall(index.read_text())
+    assert href in both
+    (second_href,) = set(both) - {href}
+    second_page = output / second_href
+    assert "Second request" in second_page.read_text()
+    assert "Original request" in (output / href).read_text()
+
+    (output / ".gitkeep").touch()
+    (output / "note.txt").write_text("Keep this note")
+    second.unlink()
+    subprocess.run(command, cwd=tmp_path, check=True)
+    assert not second_page.exists()
+    assert links.findall(index.read_text()) == [href]
+    assert "Original request" in (output / href).read_text()
+    assert (output / ".gitkeep").is_file()
+    assert (output / "note.txt").read_text() == "Keep this note"
