@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import boletos, calendar, drafts, registry
+from .decisions import require_boleto_request
 
 _MESSAGES = {
     "INVALID_FORM": "Submit a single value for each field.",
@@ -115,6 +116,11 @@ def _audit(
     version=None,
     batch_id=None,
 ):
+    # Attribute a rejected override to the attempted rail, not the stored boleto.
+    if error == "PIX_RAIL_DISABLED":
+        rail = "pix"
+    elif error == "UNSUPPORTED_UTILITY_BILL":
+        rail = "utility_bill"
     if action in ("batch_review", "batch_retry"):
         boundary = "selection"
     elif action in ("lookup", "upload", "quote"):
@@ -225,6 +231,7 @@ def capture(
                 if request.form.keys() - {
                     "draft_id",
                     "rail",
+                    "pix_key",
                     "canonical_payment_code",
                     "timing",
                     "settlement_date",
@@ -268,6 +275,7 @@ def capture(
                 raw = request.form.get(field, "")
                 method = request.form.get("rail", "boleto")
             try:
+                require_boleto_request()
                 code = boletos.canonical(raw, method)
             except ValueError as exc:
                 rail = {

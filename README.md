@@ -126,6 +126,12 @@ original debit; Digital Account shows the compensating credit separately.
 
 ## Capture a boleto
 
+This exercise accepts **boleto de cobrança only**, including individual,
+weekly, scheduled and retry payments. The historical Pix flag does not
+enable a payment rail in this build. Pix keys and utility bills cannot
+override a reviewed boleto, even when a valid code is presented. Historical
+CSV rows remain read-only.
+
 Run `uv run python -m payables init` to apply pending migrations before
 starting the web server. Sign in as **Operator** and select **New Payment**.
 Enter a 47-digit boleto (spaces, periods and hyphens are allowed) and choose

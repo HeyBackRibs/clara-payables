@@ -61,6 +61,8 @@ def _pay(conn, company, data, owner):
     p = dispatch.lock(conn, company, row[0], batch_id=row[1])
     original = dispatch.committed_payload(p)
     try:
+        if "pix_key" in data:
+            raise ValueError("PIX_RAIL_DISABLED")
         boletos.canonical(
             data.get("canonical_payment_code"), data.get("rail", "boleto")
         )

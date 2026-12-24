@@ -25,7 +25,8 @@
         <div id="bill-details">
           <h3>Payment information</h3>
           <label>Payment method
-            <select name="rail"><option value="boleto">Boleto de cobrança</option></select>
+            <select name="rail" aria-describedby="supported-rail"><option value="boleto">Boleto de cobrança</option></select>
+            <small id="supported-rail">Use a 47-digit boleto. Pix and utility bills are not supported.</small>
           </label>
           <div>
             <label for="payment-code">Identifier</label>

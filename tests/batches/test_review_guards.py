@@ -1,5 +1,7 @@
 import re
 
+import pytest
+
 
 def _refused(db, response, error, reviews):
     assert (response.status_code, response.json["error"]) == (409, error)
@@ -101,6 +103,52 @@ def test_editing_members_supersedes_review_even_after_code_issued(run, db):
         "REVIEW_REQUIRED",
         [(bid, "CANCELED", True), (current, "DRAFT", True)],
     )
+
+
+@pytest.mark.parametrize(
+    "injected,rail,error",
+    [
+        ({"rail": "pix"}, "pix", "PIX_RAIL_DISABLED"),
+        ({"pix_key": "private-key@example.test"}, "pix", "PIX_RAIL_DISABLED"),
+        ({"rail": "utility_bill"}, "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+    ],
+)
+def test_rail_override_cannot_replace_code_or_redirect_review(
+    run, db, sends, injected, rail, error
+):
+    db.execute(
+        "UPDATE companies SET ap_pix_rail_enabled=true WHERE company_id='clara-demo'"
+    )
+    run.policy("none")
+    bid = run.review()
+    form = run.code(bid)
+    otp = db.execute("SELECT * FROM payment_otp").fetchall()
+    for step, fields in (("code", {"action": "submit"}), ("confirm", form)):
+        response = run.post(f"/batches/{bid}/{step}", **fields, **injected)
+        assert (response.status_code, response.json["error"]) == (400, error)
+        assert "private-key@example.test" not in response.text
+        assert db.execute("SELECT * FROM payment_otp").fetchall() == otp
+        assert not sends
+        assert not db.execute("SELECT 1 FROM payments").fetchone()
+
+    assert (
+        db.execute(
+            """SELECT rail_classification, rejection_code, ap_pix_rail_enabled
+           FROM boundary_audit_logs WHERE batch_id=%s AND NOT accepted""",
+            (bid,),
+        ).fetchall()
+        == [(rail, error, True)] * 2
+    )
+    assert run.confirm(bid, form).json["status"] == "SETTLED"
+    assert sends == [10210, 9790]
+    assert db.execute("""
+        SELECT bill_id, rail, status FROM payments ORDER BY bill_id
+    """).fetchall() == [("bill-1", "boleto", "PAID"), ("bill-2", "boleto", "PAID")]
+    for (row,) in db.execute("""
+        SELECT row_to_json(a)::text FROM boundary_audit_logs a
+        UNION ALL SELECT row_to_json(e)::text FROM outbox_events e
+    """):
+        assert "private-key@example.test" not in row
 
 
 def test_automatic_submission_replay_cannot_change_members_or_amount(run, db, sends):
