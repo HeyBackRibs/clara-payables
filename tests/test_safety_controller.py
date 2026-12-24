@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from psycopg.errors import CheckViolation
@@ -116,6 +116,36 @@ def test_open_incident_prevents_direct_master_reenable(db, database_url):
         db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
     assert error.value.sqlstate == "23514"
     assert enabled(db) is False
+
+
+def test_stale_rate_evaluation_cannot_undo_restart(db, database_url):
+    snapshot_ready = Event()
+    resume = Event()
+    first_call = True
+
+    def clock():
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            return BREACH
+        snapshot_ready.set()
+        assert resume.wait(timeout=10)
+        return EXPIRED
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        evaluation = pool.submit(safety.evaluate, database_url, clock=clock)
+        try:
+            assert snapshot_ready.wait(timeout=5)
+            safety.stop(database_url, clock=lambda: BREACH, **ADMIN)
+            safety.restart(database_url, clock=lambda: EXPIRED, **ADMIN, **APPROVALS)
+        finally:
+            resume.set()
+        assert evaluation.result(timeout=5)["enabled"] is enabled(db) is True
+
+    assert db.execute("""
+        SELECT action FROM safety_actions
+        WHERE action IN ('manual', 'restart', 'automatic', 'evaluated') ORDER BY seq
+    """).fetchall() == [("manual",), ("restart",)]
 
 
 def test_competing_evaluators_stop_once(db, database_url):

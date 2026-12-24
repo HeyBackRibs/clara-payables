@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Event
 
 import pytest
 from flask import request, request_started
@@ -20,6 +22,32 @@ TRIGGERS = (
     "cutoff",
     "ledger",
 )
+
+
+@pytest.fixture
+def stalled_evaluator(path, run, database_url):
+    if path != "stalled":
+        yield None
+        return
+    started, scanned, resume = Event(), Event(), Event()
+
+    def clock():
+        if started.is_set():
+            scanned.set()
+            assert resume.wait(timeout=15)
+        started.set()
+        return run.now
+
+    def stall():
+        job = pool.submit(safety.evaluate, database_url, clock=clock)
+        assert scanned.wait(timeout=5)
+        return job, resume
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            yield stall
+        finally:
+            resume.set()
 
 
 def _interrupt(run, db, database_url, path, clock):
@@ -46,7 +74,7 @@ def _interrupt(run, db, database_url, path, clock):
 @pytest.mark.parametrize("path", ["automatic", "stalled", "failed_write"])
 @pytest.mark.parametrize("seconds", [300, 301])
 def test_rollback_matrix(
-    run, db, database_url, reserved, sends, trigger, path, seconds
+    run, db, database_url, reserved, sends, trigger, path, seconds, stalled_evaluator
 ):
     prepare_retry(run, db, database_url)
     bid = prepare_mixed(run, db, database_url, reserved)
@@ -66,6 +94,7 @@ def test_rollback_matrix(
         "SELECT count(*) FROM adapter_acceptance WHERE decision='ACCEPTED'"
     ).fetchone()
     page = manual = None
+    stalled = stalled_evaluator() if stalled_evaluator else None
     if path != "automatic":
         notice = _interrupt(run, db, database_url, path, clock)
         assert notice["breach_at_sp"] == breach
@@ -101,6 +130,11 @@ def test_rollback_matrix(
             assert db.execute(
                 "SELECT action,at_sp FROM safety_actions WHERE action IN ('page','manual') ORDER BY seq"
             ).fetchall() == [("page", page), ("manual", manual)]
+    if stalled:
+        worker, resume = stalled
+        assert not worker.done()
+        resume.set()
+        assert worker.result(timeout=5)["superseded"]
     assert result["breaches"] == [trigger] and result["breach_at_sp"] == breach
     assert result["master_within_deadline"]
     assert db.execute(

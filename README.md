@@ -521,7 +521,9 @@ The evaluator disables the global master for a safety breach or fewer than
 90% successful first attempts among at least 20 resolved in a rolling hour.
 A reversal removes a success, not a dispatch. The watchdog checks for an
 unhandled breach, missing heartbeat, stalled source progress including
-expiries, or missing denial verification. Fault cases must be assigned to
+expiries, unreadable evidence or missing switch verification. A stalled
+evaluator does not hold the master lock while scanning evidence. An intervening
+stop or restart invalidates its snapshot. Fault cases must be assigned to
 `safety_faults` before submitting the bill; they remain in safety checks.
 
 If automation fails, use the independent switch immediately. It prompts for

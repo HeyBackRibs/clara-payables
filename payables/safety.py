@@ -162,13 +162,17 @@ def watch(dsn=None, *, clock=None):
         verified = _latest(conn, "verified")
         try:
             with conn.transaction():
+                # A blocked evidence query must not silence the independent page.
+                conn.execute("SET LOCAL lock_timeout='500ms'")
+                conn.execute("SET LOCAL statement_timeout='5s'")
                 facts = _facts(conn, now)
+                progress = _progress(conn, now)
         except (ValueError, ArithmeticError, psycopg.Error):
             _record(conn, "page", now, reason="EVIDENCE_UNAVAILABLE")
             return {"paged": True, "reason": "EVIDENCE_UNAVAILABLE", "at_sp": now}
         reason = None
         if enabled and not handled:
-            _record(conn, "watch_started", now, progress=_progress(conn, now))
+            _record(conn, "watch_started", now, progress=progress)
         if enabled and facts["breaches"]:
             reason = "UNHANDLED_BREACH"
         elif (
@@ -188,7 +192,7 @@ def watch(dsn=None, *, clock=None):
             enabled
             and handled
             and now - handled["at_sp"] >= STALE
-            and _progress(conn, now) != handled["details"]["progress"]
+            and progress != handled["details"]["progress"]
         ):
             reason = "STALLED_WATERMARK"
         if reason:
@@ -264,29 +268,41 @@ def _finish(dsn, clock, incident):
 
 
 def evaluate(dsn=None, *, clock=None):
+    # Never hold the emergency switch or company lock during evidence collection.
+    with connect(dsn) as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        now = _now(clock)
+        epoch = _latest(conn, "manual", "automatic", "restart")
+        facts = _facts(conn, now)
+        progress = _progress(conn, now)
+
+    requested = _now(clock)
     with connect(dsn) as conn:
         enabled = _master(conn, lock=True)
-        lock_flags(conn, COMPANY)
-        now = _now(clock)
-        facts = _facts(conn, now)
-        _record(
-            conn,
-            "evaluated",
-            now,
-            breach=facts["breach_at_sp"],
-            reasons=facts["breaches"],
-            progress=_progress(conn, now),
-        )
+        observed = {
+            **facts,
+            "enabled": enabled,
+            "path": None,
+            "master_within_deadline": None,
+            "master_off_at_sp": None,
+        }
+        if epoch != _latest(conn, "manual", "automatic", "restart"):
+            # A stop or restart superseded this snapshot, even if the flag is back on.
+            return {**observed, "superseded": True}
+        latest = _latest(conn, "evaluated")
+        if not latest or latest["at_sp"] <= now:
+            _record(
+                conn,
+                "evaluated",
+                now,
+                breach=facts["breach_at_sp"],
+                reasons=facts["breaches"],
+                progress=progress,
+            )
         if not enabled or not facts["breaches"]:
-            return {
-                **facts,
-                "enabled": enabled,
-                "path": None,
-                "master_within_deadline": None,
-                "master_off_at_sp": None,
-            }
+            return observed
         incident = _disable(
-            conn, _now(clock), None, facts["breach_at_sp"], facts["breaches"]
+            conn, requested, None, facts["breach_at_sp"], facts["breaches"]
         )
     return _finish(dsn, clock, incident)
 
