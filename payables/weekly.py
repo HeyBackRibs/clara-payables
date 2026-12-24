@@ -1,0 +1,381 @@
+"""Operator-owned weekly reviews. A quote set is a draft, not payment authorization."""
+
+import json
+from datetime import date, timedelta
+from hashlib import sha256
+from uuid import UUID, uuid4
+
+from flask import request
+from psycopg.rows import dict_row
+
+from . import boletos, calendar, registry
+from .capture import _MESSAGES, _audit, _event, _quote_event
+from .decisions import DecisionError, decision_time
+from .eligibility import week_bills
+
+_WEEK = timedelta(days=7)
+_LAST_START = date.max - timedelta(days=6)
+_ERRORS = {
+    "INVALID_WEEK": "Choose a valid week using the date picker.",
+    "INVALID_SETTLEMENT_DATE": "Choose today or a later payment date in São Paulo.",
+    "NO_BILLS_SELECTED": "Select at least one eligible boleto to review.",
+    "DUPLICATE_BILL": "Select each boleto only once.",
+    "BILL_UNAVAILABLE": "A selected boleto is no longer available for this week. Check the list and review again.",
+    "STALE_REVIEW": "This selection changed in another window. Check the latest review before continuing.",
+    "IDEMPOTENCY_PAYLOAD_CONFLICT": "This request was already used for another selection. Review the current list again.",
+}
+
+
+def _date(value, error):
+    try:
+        day = date.fromisoformat(value)
+    except ValueError as exc:
+        raise DecisionError(error, 400) from exc
+    if day.isoformat() != value:
+        raise DecisionError(error, 400)
+    return day
+
+
+def week_start(day):
+    start = day - timedelta(days=day.weekday())
+    if start > _LAST_START:
+        raise DecisionError("INVALID_WEEK", 400)
+    return start
+
+
+def _digest(parts):
+    return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def reviewed_terms(members, settlement):
+    """One binding over sorted, unique items, including their actual price components."""
+    if not members or any(q.get("quote_centavos") is None for q in members):
+        return None, None
+    total = sum(q["quote_centavos"] for q in members)
+    if total > 2**63 - 1:
+        return None, None
+    items = sorted(
+        (
+            q["bill_id"],
+            q["payee_document"],
+            "boleto",
+            str(q["due_date"]),
+            q["principal_centavos"],
+            q["fine_centavos"],
+            q["daily_interest_centavos"],
+            q["interest_centavos"],
+            q["quote_centavos"],
+        )
+        for q in members
+    )
+    return total, _digest([settlement.isoformat(), items, total])
+
+
+def _selection(form):
+    # Only internal bill IDs are selectable. Classify attempts to inject a rail separately.
+    for rail in form.getlist("rail"):
+        if rail in ("pix", "utility_bill"):
+            raise DecisionError(
+                "PIX_RAIL_DISABLED" if rail == "pix" else "UNSUPPORTED_UTILITY_BILL",
+                400,
+            )
+    for code in form.getlist("canonical_payment_code"):
+        try:
+            boletos.canonical(code)
+        except ValueError as exc:
+            raise DecisionError(str(exc), 400) from exc
+    if (
+        request.args
+        or request.files
+        or form.keys()
+        - {
+            "csrf_token",
+            "week_start",
+            "requested_date",
+            "request_id",
+            "prior_batch_id",
+            "bill_id",
+        }
+        or any(
+            (k != "bill_id" and len(values) != 1) or any("\x00" in v for v in values)
+            for k, values in form.lists()
+        )
+    ):
+        raise DecisionError("INVALID_FORM", 400)
+    try:
+        key = UUID(form.get("request_id", ""))
+    except ValueError as exc:
+        raise DecisionError("INVALID_FORM", 400) from exc
+    if key.version != 4 or str(key) != form["request_id"]:
+        raise DecisionError("INVALID_FORM", 400)
+    ids = sorted(form.getlist("bill_id"))
+    if not ids:
+        raise DecisionError("NO_BILLS_SELECTED", 400)
+    if not ids[0]:
+        raise DecisionError("INVALID_FORM", 400)
+    if len(set(ids)) != len(ids):
+        raise DecisionError("DUPLICATE_BILL", 400)
+    return key, ids
+
+
+def _save(conn, company, user, start, requested, audit):
+    form = request.form
+    key, ids = _selection(form)
+    prior = form.get("prior_batch_id", "")
+    payload = _digest(
+        [company, user, start.isoformat(), requested.isoformat(), prior, ids]
+    )
+    # lock_flags already serialized this company's writers. Lock the whole selection
+    # before the current draft and any individual payments for those bills.
+    conn.execute(
+        """SELECT bill_id FROM bills WHERE company_id=%s AND bill_id=ANY(%s)
+                    ORDER BY bill_id FOR UPDATE""",
+        (company, ids),
+    )
+    rows = conn.execute(
+        """SELECT batch_id, request_id, payload_hash, status FROM payment_batches
+        WHERE company_id=%s AND requester_user_id=%s AND request_id IS NOT NULL
+          AND (request_id=%s OR (week_start=%s AND status='DRAFT'))
+        ORDER BY batch_id FOR UPDATE""",
+        (company, user, key, start),
+    ).fetchall()
+    current = ""
+    for batch_id, request_id, saved, status in rows:
+        if request_id == key:
+            if payload != saved:
+                raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
+            if status != "DRAFT":
+                raise DecisionError("STALE_REVIEW")
+            audit["batch_id"] = batch_id
+            return
+        current = batch_id
+    if current != prior:
+        raise DecisionError("STALE_REVIEW")
+    conn.execute(
+        """SELECT payment_id FROM payments WHERE company_id=%s AND bill_id=ANY(%s)
+                    ORDER BY payment_id FOR UPDATE""",
+        (company, ids),
+    )
+    choices = {row["bill_id"]: row for row in week_bills(conn, company, user, start)}
+    for bid in ids:
+        if bid not in choices:
+            raise DecisionError("BILL_UNAVAILABLE")
+        if error := choices[bid]["error"]:
+            raise DecisionError(
+                error
+                if error
+                in (
+                    "PIX_RAIL_DISABLED",
+                    "UNSUPPORTED_UTILITY_BILL",
+                    "INVALID_PAYMENT_CODE",
+                )
+                else "BILL_UNAVAILABLE"
+            )
+    audit["at"] = now = decision_time()
+    if requested < now.date():
+        raise DecisionError("INVALID_SETTLEMENT_DATE", 400)
+    try:
+        effective, version = calendar.resolve(conn, requested, now)
+    except ValueError as exc:
+        raise DecisionError("CALENDAR_UNAVAILABLE") from exc
+    audit.update(effective=effective, version=version)
+    if current:
+        conn.execute(
+            """UPDATE payment_batches SET status='CANCELED'
+                        WHERE company_id=%s AND batch_id=%s AND status='DRAFT'""",
+            (company, current),
+        )
+    audit["batch_id"] = batch = str(uuid4())
+    conn.execute(
+        """INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key,
+         request_id, payload_hash, week_start, requested_date, effective_settlement_date,
+         requester_user_id, status, item_count, total_centavos)
+         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'DRAFT',%s,NULL)""",
+        (
+            company,
+            batch,
+            str(uuid4()),
+            key,
+            payload,
+            start,
+            requested,
+            effective,
+            user,
+            len(ids),
+        ),
+    )
+    _event(
+        conn,
+        company,
+        "ap_batch_created",
+        {
+            "batch_id": batch,
+            "week_start": start.isoformat(),
+            "item_count": len(ids),
+            "requested_date": requested.isoformat(),
+        },
+        batch,
+        at=now,
+        batch_id=batch,
+    )
+    quotes = []
+    for bid in ids:
+        bill = choices[bid]
+        draft_id = bill["draft_id"] or str(uuid4())
+        draft = {
+            "bill": bill,
+            "payment_id": None,
+            "batch_id": batch,
+            "draft_id": draft_id,
+        }
+        q = registry.quote(conn, company, draft, requested, effective, False, now)
+        _audit(
+            conn,
+            company,
+            user,
+            bill["draft_id"],
+            "quote",
+            "boleto",
+            None,
+            q.get("error"),
+            quote_id=q["quote_id"],
+            **audit,
+        )
+        if not q.get("error"):
+            _quote_event(conn, company, draft_id, q, now, batch_id=batch)
+        quotes.append(q)
+    total, digest = reviewed_terms(quotes, effective)
+    if total is not None:
+        conn.execute(
+            """UPDATE payment_batches SET total_centavos=%s, reviewed_terms_hash=%s
+                        WHERE company_id=%s AND batch_id=%s""",
+            (total, digest, company, batch),
+        )
+
+
+def review(conn, company, user):
+    audit = {}
+    start = error = None
+    try:
+        day = _date(request.form.get("week_start", ""), "INVALID_WEEK")
+        start = week_start(day)
+        if day != start:
+            raise DecisionError("INVALID_WEEK", 400)
+        requested = _date(
+            request.form.get("requested_date", ""), "INVALID_SETTLEMENT_DATE"
+        )
+        audit["requested"] = requested
+        _save(conn, company, user, start, requested, audit)
+    except DecisionError as exc:
+        error = exc
+    rail = {
+        "PIX_RAIL_DISABLED": "pix",
+        "UNSUPPORTED_UTILITY_BILL": "utility_bill",
+        "INVALID_PAYMENT_CODE": "invalid",
+    }.get(str(error), "boleto")
+    _audit(
+        conn,
+        company,
+        user,
+        None,
+        "batch_review",
+        rail,
+        None,
+        str(error) if error else None,
+        **audit,
+    )
+    return start, error
+
+
+def _saved(conn, company, user, start, now, eligible):
+    with conn.cursor(row_factory=dict_row) as cur:
+        batch = cur.execute(
+            """SELECT batch_id, requested_date, effective_settlement_date,
+                   item_count, total_centavos, reviewed_terms_hash FROM payment_batches
+            WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
+              AND request_id IS NOT NULL AND status='DRAFT'""",
+            (company, user, start),
+        ).fetchone()
+        if not batch:
+            return None
+        rows = cur.execute(
+            """SELECT q.bill_id, q.due_date, q.payee_document, q.principal_centavos,
+                 q.fine_centavos, q.daily_interest_centavos, q.interest_centavos, q.quote_centavos,
+                 q.rejection_code, f.rejection_code AS fault
+            FROM registry_quotes q LEFT JOIN mock_quote_failures f USING (company_id, bill_id)
+            WHERE q.company_id=%s AND q.batch_id=%s AND payment_id IS NULL""",
+            (company, batch["batch_id"]),
+        ).fetchall()
+    requested = batch["requested_date"]
+    try:
+        effective, _ = calendar.resolve(conn, requested, now)
+    except ValueError:
+        effective = None
+    stale = (
+        len(rows) != batch["item_count"]
+        or requested < now.date()
+        or effective != batch["effective_settlement_date"]
+        or reviewed_terms(rows, batch["effective_settlement_date"])
+        != (batch["total_centavos"], batch["reviewed_terms_hash"])
+    )
+    quotes = {}
+    for q in rows:
+        bid = q["bill_id"]
+        q["message"] = _MESSAGES.get(q["rejection_code"])
+        quotes[bid] = q
+        if bid not in eligible:
+            stale = True
+        elif not stale and not q["rejection_code"]:
+            bill = eligible[bid]
+            stale = (
+                q["fault"] is not None
+                or q["payee_document"] != bill["payee_document"]
+                or q["due_date"] != bill["due_date"]
+                or q["daily_interest_centavos"] != bill["daily_interest_centavos"]
+                or registry.price(bill, effective)[:4]
+                != (
+                    q["quote_centavos"],
+                    q["fine_centavos"],
+                    q["interest_centavos"],
+                    None,
+                )
+            )
+    batch.update(stale=stale, quotes=quotes)
+    if stale:
+        batch["total_centavos"] = None
+    return batch
+
+
+def page(conn, company, user, start=None, error=None):
+    now = decision_time()
+    today = now.date()
+    if request.method != "POST":
+        if (
+            request.args.keys() - {"week_start"}
+            or len(request.args.getlist("week_start")) > 1
+        ):
+            raise DecisionError("INVALID_FORM", 400)
+        if "week_start" in request.args:
+            start = week_start(_date(request.args["week_start"], "INVALID_WEEK"))
+    if start is None:
+        start = week_start(today)
+    bills = week_bills(conn, company, user, start)
+    eligible = {b["bill_id"]: b for b in bills if not b["error"]}
+    saved = _saved(conn, company, user, start, now, eligible)
+    code = str(error) if error else None
+    return {
+        "weekly": True,
+        "today": today,
+        "week_start": start,
+        "week_end": start + timedelta(days=6),
+        "previous_week": start - _WEEK if start >= date.min + _WEEK else None,
+        "next_week": start + _WEEK if start <= _LAST_START - _WEEK else None,
+        "request_id": str(uuid4()),
+        "requested_date": max(today, saved["requested_date"]) if saved else today,
+        "eligible": list(eligible.values()),
+        "excluded": [b for b in bills if b["error"]],
+        "review": saved,
+        "selected": eligible.keys() & saved["quotes"].keys() if saved else set(),
+        "error_code": code,
+        "error": _ERRORS.get(code) or _MESSAGES.get(code),
+    }

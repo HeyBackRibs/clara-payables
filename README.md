@@ -38,6 +38,27 @@ always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
 Payments. You can rehearse approvals there without sending money.
 
+## Review a weekly payment run
+
+Run `uv run python -m payables init` to apply pending migrations. As **Operator**,
+open **Accounts Payable → Weekly Payment Run** and choose any date to see the
+Monday–Sunday week containing it. Select unpaid boletos, choose a payment date
+in São Paulo and select **Review**. This is a price preview, not a schedule.
+You can review your own saved drafts without changing them. Existing payment
+claims, paid bills, conflicting codes and other operators’ drafts are listed
+separately with reasons. Historical imports, Pix and utilities are never selectable.
+
+On a fresh demo, choose the week of 21 December 2026 and review both seeded
+boletos for 24 December before or at that day's cutoff. The updated amounts
+are R$ 102,10 and R$ 97,90, for **R$ 200,00**. A closed date or late request
+uses the next provider business day. Missing calendar dates block review.
+
+The latest review for each operator and week reopens with that week. Review
+again after changing the selection or date. A new review replaces the previous
+draft and fetches every selected quote again. A refusal or missing quote
+prevents a batch total; correct or remove the item and review again. No
+submission, approval, reservation or payment occurs, even with execution on.
+
 ## Capture a boleto
 
 Run `uv run python -m payables init` to apply pending migrations before

@@ -172,6 +172,11 @@ dialog form { text-align: right; }
   .primary { padding-inline: 0.75rem; }
   input, select { font-size: 1rem; }
 }
+@media (max-width: 30rem) {
+  .operator-nav { justify-content: space-between; flex-wrap: wrap; }
+  .operator-nav a { padding-inline: var(--space-xs); font-size: 0.8125rem; }
+  .operator-nav a .icon { display: none; }
+}
 @media (max-width: 25rem) {
   .tabs { gap: 0; justify-content: space-between; }
   .tabs button { flex-direction: column; justify-content: center; padding-block: var(--space-sm); }

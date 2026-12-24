@@ -1,0 +1,57 @@
+/* Hallmark · macrostructure: Workbench · tone: modern-minimal · anchor hue: Cobalt
+ * Hallmark · pre-emit critique: P5 H5 E4 S5 R5 V4 */
+.week-picker, .review-tools, .notice:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-sm) var(--space-md);
+}
+.week-picker { margin-block: var(--space-lg); }
+.week-picker .actions { gap: var(--space-md); }
+input[type="date"] { width: 10.5rem; max-width: 100%; }
+input:user-invalid { border-color: var(--color-error); }
+.review-tools { justify-content: space-between; margin-bottom: var(--space-md); }
+.review-tools .actions { gap: var(--space-md); }
+#weekly-form { margin-bottom: var(--space-xl); }
+#weekly-form button:disabled { background: var(--color-neutral); color: var(--color-muted); cursor: not-allowed; }
+#weekly-form[aria-busy] button { cursor: progress; }
+.notice:not([hidden]) {
+  align-items: center;
+  padding: var(--space-md);
+  margin-bottom: var(--space-md);
+  border-radius: var(--radius-control);
+}
+.review-total { font-size: 1.125rem; }
+.quote-error { color: var(--color-error); }
+.charge { display: block; font-size: 0.8125rem; color: var(--color-muted); }
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+.check-row input {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--color-action);
+}
+.payee .check-row > span { margin: 0; color: inherit; font-size: inherit; }
+tr:has(input:checked) { background: var(--color-blue-wash); }
+time, [data-label="Principal"], .numeric strong:not(.quote-error), .review-total strong { white-space: nowrap; }
+@media (min-width: 46.01rem) {
+  .payee { width: 34%; }
+  .week-picker .actions { margin-left: auto; }
+}
+@media (max-width: 46rem) {
+  .week-picker, .review-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
+  input[type="date"] { width: 100%; }
+  .week-picker .actions, .review-tools .actions { justify-content: space-between; }
+  .notice:not([hidden]) { flex-direction: column; align-items: start; }
+  tr:has(input:checked) { box-shadow: 0 0 0 var(--space-sm) var(--color-blue-wash); }
+  td.numeric { flex-wrap: wrap; }
+  td.numeric > div { margin-left: auto; }
+}
