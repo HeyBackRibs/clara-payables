@@ -46,19 +46,27 @@ def quote(
 ) -> dict:
     bill = draft["bill"]
     identity = (company, bill["bill_id"])
-    fault, charge_from = conn.execute(
+    reviewed_id = draft.get("review_quote_id")
+    fault, charge_from, original_start = conn.execute(
         """SELECT (SELECT rejection_code FROM public.mock_quote_failures
                    WHERE company_id = %s AND bill_id = %s),
-                  public.boleto_charge_date(%s, %s)""",
-        (*identity, bill["due_date"], settlement),
+                  public.boleto_charge_date(%s, %s),
+                  (SELECT coalesce(charge_from, due_date) FROM public.registry_quotes
+                   WHERE quote_id = %s AND company_id = %s AND bill_id = %s)""",
+        (*identity, bill["due_date"], settlement, reviewed_id, *identity),
     ).fetchone()
+    rates_changed = False
     if not bill["late_terms_verified"]:
         fine_rate, daily = mock_terms(bill["amount_centavos"])
+        rates_changed = (fine_rate, daily) != (
+            bill["fine_centavos"],
+            bill["daily_interest_centavos"],
+        )
         bill = {**bill, "fine_centavos": fine_rate, "daily_interest_centavos": daily}
     total, fine, interest, error, late = price(bill, settlement, charge_from)
     error = fault or error
-    if not error and not bill["late_terms_verified"]:
-        # The caller holds the bill lock. A failed lookup must not verify placeholder zeros.
+    if not error and reviewed_id is None and not bill["late_terms_verified"]:
+        # Only a new review may adopt rates. A recheck must not bless them for a retry.
         conn.execute(
             """UPDATE public.bills SET fine_centavos=%s, daily_interest_centavos=%s,
                       late_terms_verified=true WHERE company_id=%s AND bill_id=%s""",
@@ -111,7 +119,7 @@ def quote(
             "quote_id": str(quote_id),
             "error": error,
         }
-    return {
+    result = {
         "quote_id": str(quote_id),
         "bill_id": bill["bill_id"],
         "payment_id": draft["payment_id"],
@@ -129,3 +137,7 @@ def quote(
         "interest_centavos": interest,
         "quote_centavos": total,
     }
+    if reviewed_id is not None:
+        # A zero applied fine or interest can conceal a different nominal rate or date.
+        result["terms_changed"] = rates_changed or original_start != charge_from
+    return result

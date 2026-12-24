@@ -211,7 +211,11 @@ def check_terms(conn, p, action, bill, now, audit):
 
 def requote(conn, p, bill, user, now, version):
     company = p["company_id"]
-    draft = {"bill": bill, "payment_id": p["payment_id"]}
+    draft = {
+        "bill": bill,
+        "payment_id": p["payment_id"],
+        "review_quote_id": p["review_quote_id"],
+    }
     batch_id = p.get("batch_id")
     if batch_id is not None:
         draft.update(
@@ -244,7 +248,7 @@ def requote(conn, p, bill, user, now, version):
 
 
 def matching_quote(p, result):
-    return (
+    return not result["terms_changed"] and (
         result["quote_centavos"],
         result["fine_centavos"],
         result["interest_centavos"],

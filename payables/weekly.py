@@ -498,6 +498,7 @@ def _saved(conn, company, user, start, now, choices):
                 q["payee_document"] != bill["payee_document"]
                 or q["due_date"] != bill["due_date"]
                 or q["charge_from"] != q["current_charge_from"]
+                or not bill["late_terms_verified"]
                 or q["daily_interest_centavos"] != bill["daily_interest_centavos"]
                 or registry.price(bill, effective, q["charge_from"])[:4]
                 != (

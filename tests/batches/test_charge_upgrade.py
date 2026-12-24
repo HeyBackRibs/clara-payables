@@ -9,6 +9,7 @@ from payables import (
     authorization,
     balances,
     batches,
+    boletos,
     db,
     dispatch,
     reservation,
@@ -100,28 +101,42 @@ def _release_batch(conn, now):
     return batches.release(conn, batch, members, now, available)
 
 
-def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(legacy, sends):
+def _open_code(index):
+    fields = ("001900003", "0000000000", f"{index:010d}")
+    prefix = "".join(field + str(boletos._field_digit(field)) for field in fields)
+    digit = boletos._general_digit(prefix + "0" * 15)
+    return f"{prefix}{digit}{'0' * 14}"
+
+
+@pytest.mark.parametrize(
+    "batch_amount,single_amount,daily",
+    [(1999, 10001, 3), (25, 25, 0)],  # At 25 only the nominal fine changes.
+)
+def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
+    legacy, sends, batch_amount, single_amount, daily
+):
     conn, dsn = legacy
     run = Run(conn, dsn)
     run.policy("none")
     now = run.now
     for code, amount, due in (
-        ("00190000330000000000000000000000116700000001999", "19,99", "2026-12-24"),
-        ("00190000330000000000000000000000900000000000000", "19,99", "2026-12-24"),
-        ("00190000330000000000000000000000116710000010001", "100,01", "2026-12-25"),
+        (_open_code(1), batch_amount, "2026-12-24"),
+        (_open_code(2), batch_amount, "2026-12-24"),
+        (_open_code(3), single_amount, "2026-12-25"),
     ):
         draft = run.post("/drafts").json["draft_id"]
         run.post(f"/drafts/{draft}/lookup", payment_code=code)
         saved = run.post(
             f"/drafts/{draft}/save",
             payment_code=code,
-            amount=amount,
+            amount=f"{amount // 100},{amount % 100:02d}",
             due_date=due,
             payee_name="Gráfica Ipê",
             payee_document="00000000000004",
         )
         assert saved.status_code == 200, saved.text
 
+    pid = saved.json["payment_id"]  # The last draft is reserved individually.
     # Before 032 an on-time review recorded the typed bill's placeholder rates.
     with conn.transaction():
         conn.execute("""
@@ -132,22 +147,25 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(legacy, 
                 status,item_count,total_centavos)
             VALUES ('clara-demo','legacy','batch-key',gen_random_uuid(),'review','2026-12-21',
                 '2026-12-24','2026-12-24','demo-001','DRAFT',2,NULL);
-            INSERT INTO registry_quotes (quote_id,company_id,bill_id,payment_id,batch_id,draft_id,
+        """)
+        conn.execute(
+            """INSERT INTO registry_quotes (quote_id,company_id,bill_id,payment_id,batch_id,draft_id,
                 quoted_at_sp,requested_date,settlement_date,is_scheduled,rail,payee_document,due_date,
                 principal_centavos,fine_centavos,daily_interest_centavos,interest_centavos,quote_centavos)
             SELECT gen_random_uuid(),company_id,bill_id,
-                CASE WHEN b.amount_centavos=10001 THEN payment_id END,
-                CASE WHEN b.amount_centavos=1999 THEN 'legacy' END,
-                CASE WHEN b.amount_centavos=1999 THEN draft_id END,
+                CASE WHEN p.payment_id=%(pid)s THEN p.payment_id END,
+                CASE WHEN p.payment_id<>%(pid)s THEN 'legacy' END,
+                CASE WHEN p.payment_id<>%(pid)s THEN p.draft_id END,
                 '2026-12-24 11:59 America/Sao_Paulo','2026-12-24','2026-12-24',false,
                 b.type,b.payee_document,b.due_date,b.amount_centavos,0,b.daily_interest_centavos,
                 0,b.amount_centavos
-            FROM payments JOIN bills b USING (company_id,bill_id) WHERE NOT b.late_terms_verified;
-        """)
-        (pid,) = conn.execute("""
+            FROM payments p JOIN bills b USING (company_id,bill_id) WHERE NOT b.late_terms_verified""",
+            {"pid": pid},
+        )
+        conn.execute("""
             UPDATE payments p SET review_quote_id=q.quote_id FROM registry_quotes q
-            WHERE p.payment_id=q.payment_id RETURNING p.payment_id
-        """).fetchone()
+            WHERE p.payment_id=q.payment_id
+        """)
         p = dispatch.lock(conn, COMPANY, pid)
         bill = authorization._lock_review(conn, p, "submit")
         digest = authorization.check_terms(conn, p, "submit", bill, now, {})
@@ -159,7 +177,8 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(legacy, 
 
     with conn.transaction():
         db.migrate(conn)
-        assert balances.balance(conn, COMPANY)["active_holds_centavos"] == 13999
+        held = balances.balance(conn, COMPANY)["active_holds_centavos"]
+        assert held == 2 * batch_amount + single_amount
 
     run.now += timedelta(seconds=1)
     registry = local_registry(dsn, COMPANY, run.app.config["QUOTE_CLOCK"])
@@ -171,22 +190,22 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(legacy, 
                 assert not sends
 
     assert conn.execute("""
-        SELECT q.quote_centavos,q.daily_interest_centavos,q.charge_from,
+        SELECT q.quote_centavos,q.fine_centavos,q.daily_interest_centavos,q.charge_from,
                a.decision,p.attempted_at_sp,l.entry_type,l.amount_centavos
         FROM payments p JOIN registry_quotes q ON q.quote_id=p.review_quote_id
         JOIN adapter_acceptance a ON a.idempotency_key=p.idempotency_key
         JOIN ledger_entries l ON l.payment_id=p.payment_id
         ORDER BY q.quote_centavos,p.payment_id,l.entry_type
     """).fetchall() == [
-        (amount, 0, None, "FENCED_UNSENT", None, kind, amount)
-        for amount in (1999, 1999, 10001)
+        (amount, 0, 0, None, "FENCED_UNSENT", None, kind, amount)
+        for amount in (batch_amount, batch_amount, single_amount)
         for kind in ("HOLD", "RELEASE")
     ]
     assert conn.execute(
-        """SELECT daily_interest_centavos,interest_centavos,quote_centavos
+        """SELECT fine_centavos,daily_interest_centavos,interest_centavos,quote_centavos
            FROM registry_quotes WHERE payment_id=%s AND charge_from IS NOT NULL""",
         (pid,),
-    ).fetchall() == [(3, 0, 10001)]
+    ).fetchall() == [(0, daily, 0, single_amount)]
     assert conn.execute("""
         SELECT authorization_invalidated_at_sp IS NOT NULL FROM payment_batches
     """).fetchone() == (True,)

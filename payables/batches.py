@@ -333,15 +333,14 @@ def _recheck(conn, b, rows, user, now, version):
             "batch_id": b["batch_id"],
             "payment_id": q["pid"],
             "draft_id": q["draft_id"],
+            "review_quote_id": q["quote_id"],
             "requested": b["requested_date"],
             "settlement": b["effective_settlement_date"],
             "scheduled": b["is_scheduled"],
         }
         try:
             quote = authorization.requote(conn, member, q["live"], user, now, version)
-            # Zero rates can hide a changed charge date from the monetary digest.
-            start = q["charge_from"] or q["due_date"]
-            if quote["days_late"] != max(0, (q["settlement_date"] - start).days):
+            if quote["terms_changed"]:
                 failures.append("AMOUNT_CHANGED")
             fresh.append(quote)
         except DecisionError as exc:

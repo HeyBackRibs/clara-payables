@@ -27,7 +27,7 @@ _ERRORS = {
     "INVALID_APPROVER": "Choose an active approver other than the requester.",
     "UNSUPPORTED_APPROVAL_POLICY": "Select automatic approval or one designated approver.",
     "INVALID_REJECTION_REASON": "Choose a rejection reason.",
-    "TERMS_CHANGED": "The amount, payee or settlement date changed. Review again or cancel and resubmit.",
+    "TERMS_CHANGED": "The boleto terms changed. Review again or cancel and resubmit.",
     "REVIEW_REQUIRED": "Review the latest quote before confirming.",
     "REQUESTER_INACTIVE": "The original requester is no longer an active operator.",
     "SELF_APPROVAL": "Requesters cannot approve their own payments.",
