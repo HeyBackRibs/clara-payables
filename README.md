@@ -612,6 +612,34 @@ precedence over all other outcomes. Keep the anonymized CSV outside the repo:
   duplicate or invalid evidence blocks promotion. The calculator cannot verify
   who took part or whether the release was approved.
 
+## Rehearse weekly releases (isolated fixtures)
+
+Run these checks from the project root with the same prerequisites as
+[Checks](#checks). They create disposable databases, never use the running
+workspace and never move real money.
+
+```sh
+uv run pytest -q -s tests/batches/test_rehearsal*.py
+uv run pytest -q tests/batches/test_{schedule,schedule_guards,outcomes,atomicity,retries,review_guards}.py tests/test_execution.py
+```
+
+The first command reports the 50- and 200-attempt samples in separate
+workspaces, a cutoff replacement, three timed rollback drills and a 13-week
+close. Each close uses a synthetic provider calendar, one company and
+reconciled account snapshots. The seven read-only import fixtures are
+independent of the operational ledger. The second command exercises separate
+failures, contention, denied rails and the scheduled 08:00/12:00 handoff.
+Pix is always denied, including when its historical flag is on.
+
+Admin → Payments → Payment safety and `safety status` show both sample
+thresholds for the current database. Use a fresh database for each stage.
+`PASS` requires at least 95% paid on the exact first-attempt counts, complete
+evidence and no failed guardrail. `HOLD` means no promotion. `ROLLBACK`
+identifies a safety or rolling-rate breach. These read-only checks never
+switch flags. The drill timings use a controlled clock and simulated on-call
+actions, not a real pager. Keep promotion on hold without the separate
+[human and operational approvals](artifacts/current-mvp/launch-plan.md).
+
 ## Checks
 
 The full suite includes Playwright against a disposable PostgreSQL database
