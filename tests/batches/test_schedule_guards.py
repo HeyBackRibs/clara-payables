@@ -84,6 +84,12 @@ def test_owner_cancels_before_first_release(run, db, scheduled, sends):
     assert sends == []
 
 
+def _stop_and_reenable(db, switch):
+    for value in (False, True):
+        db.execute(f"UPDATE {switch}=%s", (value,))
+        db.commit()
+
+
 @pytest.mark.parametrize(
     "switch",
     [
@@ -94,9 +100,7 @@ def test_owner_cancels_before_first_release(run, db, scheduled, sends):
     ],
 )
 def test_reenable_does_not_restore_consent(run, db, scheduled, sends, switch):
-    for value in (False, True):
-        db.execute(f"UPDATE {switch}=%s", (value,))
-        db.commit()
+    _stop_and_reenable(db, switch)
     _tick(run, 8)
     _paused(db, scheduled)
     assert sends == []
@@ -162,6 +166,59 @@ def test_scheduling_stop_after_first_acceptance_fences_only_unsent_member(
     _first_release_only(db)
 
 
+@pytest.mark.parametrize(
+    "late", [False, True], ids=["before-response", "after-timeout"]
+)
+@pytest.mark.parametrize("outcome", ["PROVIDER_INTERNAL_ERROR", "PAID"])
+def test_stop_after_acceptance_allows_resolution_but_not_noon_retry(
+    run, db, scheduled, sends, late, outcome
+):
+    run.fault("bill-2", "REGISTRY_TIMEOUT" if late else outcome)
+
+    def stop(sender, **kwargs):
+        if request.path == "/mock-registry/boletos/pay" and sends == [10210, 9790]:
+            _stop_and_reenable(db, "companies SET ap_scheduled_payments_enabled")
+
+    if late:
+        _tick(run, 8)
+        _stop_and_reenable(db, "global_flags SET ap_payment_execution_enabled")
+        db.execute(
+            """INSERT INTO mock_payment_updates (idempotency_key, outcome)
+               SELECT idempotency_key, %s FROM payments
+               WHERE bill_id='bill-2' AND status='PROCESSING'""",
+            (outcome,),
+        )
+        db.commit()
+        assert run.post(f"/batches/{scheduled}/reconcile").status_code == 200
+    else:
+        with request_finished.connected_to(stop):
+            _tick(run, 8)
+
+    def assert_original_resolved():
+        assert sends == [10210, 9790]
+        assert db.execute("""
+            SELECT status, schedule_paused, rejection_code FROM payments
+            WHERE bill_id='bill-2'
+        """).fetchall() == [
+            ("PAID", True, None)
+            if outcome == "PAID"
+            else ("RETRY_SCHEDULED", True, outcome)
+        ]
+        if outcome == "PAID":
+            assert run.client.get(f"/batches/{scheduled}").json["status"] == "SETTLED"
+            assert db.execute("""
+                SELECT entry_type, l.amount_centavos FROM ledger_entries l
+                JOIN payments USING (company_id, payment_id)
+                WHERE bill_id='bill-2' ORDER BY entry_type
+            """).fetchall() == [("DEBIT", 9790), ("HOLD", 9790)]
+        else:
+            _first_release_only(db)
+
+    assert_original_resolved()
+    _tick(run, 12)
+    assert_original_resolved()
+
+
 @pytest.mark.parametrize("stop", ["cancel", "drift", "pause"])
 def test_noon_does_not_replace_stopped_retry(run, db, scheduled, sends, stop):
     run.fault("bill-2", "PROVIDER_INTERNAL_ERROR")
@@ -176,9 +233,7 @@ def test_noon_does_not_replace_stopped_retry(run, db, scheduled, sends, stop):
     elif stop == "drift":
         db.execute("UPDATE bills SET due_date='2026-12-23' WHERE bill_id='bill-2'")
     else:
-        db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=false")
-        db.commit()
-        db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=true")
+        _stop_and_reenable(db, "global_flags SET ap_scheduled_payments_enabled")
     db.commit()
     _tick(run, 12)
     _tick(run, 12)
@@ -200,3 +255,16 @@ def test_noon_does_not_replace_stopped_retry(run, db, scheduled, sends, stop):
         )
     assert sends == [10210, 9790]
     _first_release_only(db)
+    if stop == "cancel":
+        db.execute("DELETE FROM mock_payment_outcomes WHERE bill_id='bill-2'")
+        db.commit()
+        fresh = run.review(ids=("bill-2",))
+        assert fresh != scheduled
+        assert run.confirm(fresh, run.code(fresh)).json["status"] == "SETTLED"
+        assert sends == [10210, 9790, 9790]
+        assert db.execute("""
+            SELECT old.batch_id, old.status, p.batch_id, p.status, l.amount_centavos
+            FROM payments p JOIN ledger_entries l USING (company_id, payment_id)
+            LEFT JOIN payments old ON old.payment_id=p.supersedes_payment_id
+            WHERE p.bill_id='bill-2' AND l.entry_type='DEBIT'
+        """).fetchall() == [(scheduled, "CANCELED", fresh, "PAID", 9790)]

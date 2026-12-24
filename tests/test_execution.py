@@ -125,14 +125,16 @@ def _review(client: FlaskClient, **timing) -> dict:
     )
 
 
-def _challenge(client: FlaskClient, review: dict, action: str = "submit") -> dict:
+def _challenge(
+    client: FlaskClient, review: dict, action: str = "submit", *, enabled: bool = True
+) -> dict:
     otp = _post(
         client,
         f"/payments/{review['payment_id']}/code",
         action=action,
         quote_id=review["quote_id"],
     )
-    assert otp["execution_enabled"] is True
+    assert otp["execution_enabled"] is enabled
     return {
         "action": action,
         "challenge_id": otp["challenge_id"],
@@ -317,14 +319,18 @@ def _evidence(
 MORNING = NOW.replace(hour=8)
 
 
-def _schedule(client, db, *, approval=False):
+def _scheduled_review(client, db):
     db.execute("""
         UPDATE global_flags SET ap_scheduled_payments_enabled=true;
         UPDATE companies SET ap_scheduled_payments_enabled=true;
     """)
     db.commit()
     client.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(day=23)
-    review = _review(client, timing="schedule", settlement_date="2026-12-24")
+    return _review(client, timing="schedule", settlement_date="2026-12-24")
+
+
+def _schedule(client, db, *, approval=False):
+    review = _scheduled_review(client, db)
     pid = review["payment_id"]
     path = f"/payments/{pid}/confirm"
     result = _post(client, path, **_challenge(client, review))
@@ -335,6 +341,37 @@ def _schedule(client, db, *, approval=False):
         _sign_in(client, "operator")
     assert result["status"] == "SCHEDULED"
     return pid
+
+
+def test_scheduled_submission_while_disabled_stays_paused_after_restore(
+    client, db, database_url
+):
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+    review = _scheduled_review(client, db)
+    pid = review["payment_id"]
+    submit = _challenge(client, review, enabled=False)
+    result = _post(client, f"/payments/{pid}/confirm", **submit)
+    assert result["status"] == "PENDING_APPROVAL"
+    assert db.execute("SELECT status, schedule_paused FROM payments").fetchall() == [
+        ("PENDING_APPROVAL", True)
+    ]
+
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+    db.commit()
+    _sign_in(client, "approver")
+    denied = client.post(
+        f"/payments/{pid}/code",
+        data={**CSRF, "action": "approve", "quote_id": review["quote_id"]},
+    )
+    assert (denied.status_code, denied.json["error"]) == (409, "REVIEW_REQUIRED")
+    run_due(database_url, clock=lambda: MORNING)
+    assert db.execute("""
+        SELECT status, schedule_paused, approved_by_user_id, attempt_id FROM payments
+    """).fetchall() == [("PENDING_APPROVAL", True, None, None)]
+    assert not db.execute("""
+        SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL
+        UNION ALL SELECT 1 FROM adapter_acceptance
+    """).fetchone()
 
 
 def test_scheduled_approval_transfers_once_at_noon(client, db, database_url):
@@ -397,6 +434,30 @@ def test_cancel_scheduled_retry_before_noon(auto, db, database_url):
         (pid, "CANCELED")
     ]
     _evidence(db, pid, failure="PROVIDER_INTERNAL_ERROR", sent_at=MORNING)
+
+    db.execute("DELETE FROM mock_payment_outcomes")
+    db.commit()
+    auto.application.config["QUOTE_CLOCK"] = lambda: NOW
+    review = _review(auto)
+    other = review["payment_id"]
+    fresh = _challenge(auto, review)
+    assert _post(auto, f"/payments/{other}/confirm", **fresh)["status"] == "PAID"
+    assert db.execute(
+        """
+        SELECT r.payment_id FROM payments r JOIN payments p
+          ON r.supersedes_payment_id=p.payment_id AND r.company_id=p.company_id
+        JOIN authorization_receipts old ON old.company_id=p.company_id AND old.payment_id=p.payment_id
+        JOIN authorization_receipts fresh ON fresh.company_id=r.company_id AND fresh.payment_id=r.payment_id
+        WHERE p.payment_id=%s AND p.status='CANCELED' AND r.status='PAID'
+          AND NOT r.is_noon_retry AND NOT r.is_scheduled AND r.batch_id IS NULL
+          AND r.attempt_id<>p.attempt_id AND r.idempotency_key<>p.idempotency_key
+          AND r.review_quote_id<>p.review_quote_id AND fresh.challenge_id<>old.challenge_id
+          AND fresh.challenge_id=%s AND old.action='submit' AND fresh.action='submit'
+        """,
+        (pid, fresh["challenge_id"]),
+    ).fetchall() == [(other,)]
+    _evidence(db, pid, failure="PROVIDER_INTERNAL_ERROR", sent_at=MORNING)
+    _evidence(db, other, number=2)
 
 
 def test_scheduled_timeout_reconciles_original_while_disabled(auto, db, database_url):

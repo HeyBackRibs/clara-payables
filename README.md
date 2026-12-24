@@ -263,8 +263,10 @@ minute on the same business date. The retry has a new key and hold, uses
 the same authorization only for unchanged terms, and never pays a successful
 sibling again. Timeouts need **Check status** or `recover`, not a resend.
 
-Switching off either permission pauses unsent schedules. Turning it back
-on does not authorize catch-up payments. The requester can cancel and
+Switching off either permission pauses pending schedules and future retries,
+including retries of accepted sends that have not yet resolved. A request
+submitted with execution off stays paused even after approval. Turning flags
+back on does not authorize catch-up payments. The requester can cancel and
 submit a new review. Canceling a noon retry does not release funds again.
 
 ### Simulate Pay Now

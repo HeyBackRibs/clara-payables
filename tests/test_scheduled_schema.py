@@ -42,7 +42,7 @@ def test_scheduled_review_and_recheck_require_same_consent(db: Connection) -> No
 @pytest.mark.parametrize(
     "flag", ["ap_payment_execution_enabled", "ap_scheduled_payments_enabled"]
 )
-def test_stop_sticks_only_to_live_unsent_schedules(
+def test_stop_sticks_to_schedules_including_unresolved_accepted_sends(
     db: Connection, table: str, flag: str
 ) -> None:
     db.execute("""
@@ -61,14 +61,27 @@ def test_stop_sticks_only_to_live_unsent_schedules(
     db.execute(f"UPDATE {table} SET {flag}=true")
     assert db.execute("""
         SELECT payment_id FROM payment_overview WHERE schedule_paused ORDER BY payment_id
-    """).fetchall() == [("claimed",), ("future",), ("pending",)]
+    """).fetchall() == [("accepted",), ("claimed",), ("future",), ("pending",)]
     with pytest.raises(errors.CheckViolation), db.transaction():
         db.execute(
             "UPDATE payments SET schedule_paused=false WHERE payment_id='future'"
         )
 
 
-def test_master_off_pauses_on_authorization_not_pending_creation(
+@pytest.mark.parametrize(
+    "remove", ["DELETE FROM global_flags", "TRUNCATE global_flags"]
+)
+def test_only_actual_flag_removal_pauses_work(db, remove):
+    db.execute("""INSERT INTO payments (company_id,payment_id,bill_id,requester_user_id,
+         idempotency_key,payload_hash,amount_centavos,rail,entry_channel,status,is_scheduled)
+         VALUES ('clara-demo','p','bill-2','demo-001','key','hash',9790,'boleto','web','SCHEDULED',true)""")
+    db.execute("DELETE FROM global_flags WHERE false")
+    assert db.execute("SELECT schedule_paused FROM payments").fetchone() == (False,)
+    db.execute(remove)
+    assert db.execute("SELECT schedule_paused FROM payments").fetchone() == (True,)
+
+
+def test_master_off_pauses_at_submission_and_preserves_the_pause(
     db: Connection,
 ) -> None:
     db.execute("""
@@ -78,7 +91,7 @@ def test_master_off_pauses_on_authorization_not_pending_creation(
         VALUES ('clara-demo', 'pending', 'bill-2', 'demo-001', 'key', 'hash', 9790,
             'boleto', 'web', 'PENDING_APPROVAL', true);
     """)
-    assert db.execute("SELECT schedule_paused FROM payments").fetchone() == (False,)
+    assert db.execute("SELECT schedule_paused FROM payments").fetchone() == (True,)
     db.execute("UPDATE payments SET status='SCHEDULED'")
     db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
     assert db.execute("SELECT schedule_paused FROM payments").fetchone() == (True,)

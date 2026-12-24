@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pytest
+from flask import request, request_finished
 
 from payables.balances import balance
 from payables.calendar import SP
@@ -54,6 +55,102 @@ def _ledger(db):
         FROM ledger_entries l JOIN payments USING (company_id,payment_id)
         ORDER BY bill_id, is_noon_retry, entry_type
     """).fetchall()
+
+
+def _prepare_slot(run, hour):
+    bid = _schedule(run, "one_approver")
+    run.now = run.now.replace(day=24, hour=8)
+    if hour == 12:
+        for bill in ("bill-1", "bill-2"):
+            run.fault(bill, INTERNAL)
+        run_due(clock=lambda: run.now)
+        assert (
+            run.db.execute("SELECT status FROM payments").fetchall()
+            == [("RETRY_SCHEDULED",)] * 2
+        )
+        run.db.execute("DELETE FROM mock_payment_outcomes")
+        run.db.commit()
+        run.now = run.now.replace(hour=12)
+    return bid
+
+
+def _released_morning():
+    return [
+        ("bill-1", False, "HOLD", 10210),
+        ("bill-1", False, "RELEASE", 10210),
+        ("bill-2", False, "HOLD", 9790),
+        ("bill-2", False, "RELEASE", 9790),
+    ]
+
+
+@pytest.mark.parametrize("hour", [8, 12])
+@pytest.mark.parametrize("guard", ["missed", "deactivated", "demoted"])
+def test_slot_denied_before_reservation(run, db, sends, hour, guard):
+    bid = _prepare_slot(run, hour)
+    if guard == "missed":
+        run.now = run.now.replace(minute=1)
+    elif guard == "deactivated":
+        db.execute("UPDATE companies SET approver_user_id='backup'")
+        db.execute("UPDATE users SET active=false WHERE user_id='demo-002'")
+    else:
+        db.execute("UPDATE users SET role='operator' WHERE user_id='demo-002'")
+    db.commit()
+    run_due(clock=lambda: run.now)
+    assert sends == ([10210, 9790] if hour == 12 else [])
+    assert _ledger(db) == (_released_morning() if hour == 12 else [])
+    if hour == 8:
+        reason = "SCHEDULE_WINDOW_MISSED" if guard == "missed" else "INVALID_APPROVER"
+        assert (
+            db.execute("""
+            SELECT status,schedule_paused,rejection_code FROM payments
+        """).fetchall()
+            == [("SCHEDULED", True, reason)] * 2
+        )
+        assert db.execute(
+            "SELECT status,completed_at_sp FROM payment_batches WHERE batch_id=%s",
+            (bid,),
+        ).fetchone() == ("SCHEDULED", None)
+    else:
+        assert db.execute("SELECT status FROM payments").fetchall() == [("FAILED",)] * 2
+        assert db.execute(
+            """SELECT status,failed_count,paid_centavos FROM payment_batches
+               WHERE batch_id=%s AND completed_at_sp IS NOT NULL""",
+            (bid,),
+        ).fetchone() == ("FAILED", 2, 0)
+
+
+@pytest.mark.parametrize("hour", [8, 12])
+def test_slot_closes_after_first_acceptance(run, db, sends, hour):
+    bid = _prepare_slot(run, hour)
+    run.now = run.now.replace(second=59)
+
+    def close_slot(sender, **kwargs):
+        if request.path == "/mock-registry/boletos/pay":
+            run.now = run.now.replace(minute=1, second=0)
+
+    with request_finished.connected_to(close_slot):
+        run_due(clock=lambda: run.now)
+    noon = hour == 12
+    assert sends == ([10210, 9790, 10210] if noon else [10210])
+    assert _ledger(db) == sorted(
+        (_released_morning() if noon else [])
+        + [
+            ("bill-1", noon, "DEBIT", 10210),
+            ("bill-1", noon, "HOLD", 10210),
+            ("bill-2", noon, "HOLD", 9790),
+            ("bill-2", noon, "RELEASE", 9790),
+        ]
+    )
+    assert db.execute(
+        """SELECT status,decision FROM payments JOIN adapter_acceptance
+           USING (company_id,idempotency_key) WHERE is_noon_retry=%s ORDER BY bill_id""",
+        (noon,),
+    ).fetchall() == [("PAID", "ACCEPTED"), ("FAILED", "FENCED_UNSENT")]
+    assert db.execute(
+        """SELECT status,paid_count,failed_count,paid_centavos FROM payment_batches
+           WHERE batch_id=%s AND completed_at_sp IS NOT NULL""",
+        (bid,),
+    ).fetchone() == ("PARTIALLY_SETTLED", 1, 1, 10210)
 
 
 def test_holiday_waits_for_effective_business_day(run, db, sends):
