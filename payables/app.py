@@ -6,7 +6,7 @@ from flask import Flask, Response, abort, redirect, render_template, request, se
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, dispatch
+from . import approvals, dispatch, weekly
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
@@ -14,6 +14,7 @@ from .calendar import SP
 from .capture import capture, read_upload
 from .dashboard import STATUSES, payments, record_view
 from .db import connect, lock_flags
+from .decisions import DecisionError
 from .reservation import Claim
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
@@ -236,6 +237,49 @@ def create_app(dsn: str | None = None) -> Flask:
                 account=account,
                 **values,
             )
+
+    @app.get("/weekly")
+    @app.post("/weekly/review")
+    def weekly_run() -> ResponseReturnValue:
+        writing = request.method == "POST"
+        if not writing and "company_id" not in session:
+            return redirect("/login")
+        if session.get("company_id") != _COMPANY or session.get("role") != "operator":
+            abort(403)
+        user = session["user_id"]
+        with connect(dsn) as conn:
+            if writing:
+                lock_flags(conn, _COMPANY)
+            else:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            member = conn.execute(
+                """SELECT c.name FROM users u JOIN companies c USING (company_id)
+                   WHERE u.company_id=%s AND u.user_id=%s AND u.email=%s
+                     AND u.active AND u.role='operator'"""
+                + (" FOR SHARE OF u" if writing else ""),
+                (_COMPANY, user, session["email"]),
+            ).fetchone()
+            if not member:
+                session.clear()
+                abort(403)
+            start = error = submitted_date = None
+            if writing:
+                start, error, submitted_date = weekly.review(conn, _COMPANY, user)
+                if error is None:
+                    return redirect(f"/weekly?week_start={start}", code=303)
+            try:
+                values = weekly.page(conn, _COMPANY, user, start, error, submitted_date)
+            except DecisionError as exc:
+                return str(exc), exc.status
+            return render_template(
+                "workspace.html",
+                csrf_token=_csrf_token(),
+                company_name=member[0],
+                email=session["email"],
+                role="operator",
+                account=False,
+                **values,
+            ), error.status if error else 200
 
     @app.post(
         "/mock-registry/boletos/quote", defaults={"draft_id": None, "action": "quote"}

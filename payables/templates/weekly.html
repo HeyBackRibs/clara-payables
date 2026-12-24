@@ -1,0 +1,114 @@
+{% macro day(value) -%}
+  <time datetime="{{ value }}">{{ value.strftime('%d/%m/%Y') }}</time>
+{%- endmacro %}
+{% macro payee(bill) -%}
+  <strong>{{ bill.payee_name or 'Payee not listed' }}</strong>
+  <span>{{ bill.payee_document|document }} · {{ bill.source|capitalize }}</span>
+{%- endmacro %}
+{% set quoted = review and not review.stale and not error %}
+<p class="results">Review boleto amounts for a payment date. This saves a draft only. No funds are reserved and no payments are scheduled.</p>
+<form class="week-picker" action="/weekly" method="get">
+  <label>Week containing<input type="date" name="week_start" value="{{ week_start }}" required></label>
+  <button class="control">View week</button>
+  <div class="actions">
+    {% if previous_week %}<a class="clear" href="/weekly?week_start={{ previous_week }}">Previous week</a>{% endif %}
+    {% if next_week %}<a class="clear" href="/weekly?week_start={{ next_week }}">Next week</a>{% endif %}
+  </div>
+</form>
+<div class="ledger-heading">
+  <h2>Eligible boletos ({{ eligible|length }})</h2>
+  <span>Due {{ day(week_start) }} – {{ day(week_end) }}</span>
+</div>
+<form id="weekly-form" method="post" action="/weekly/review" autocomplete="off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="week_start" value="{{ week_start }}">
+  <input type="hidden" name="request_id" value="{{ request_id }}">
+  <input type="hidden" name="prior_batch_id" value="{{ review.batch_id if review else '' }}">
+  {% if error %}
+    <p class="notice failed" role="alert" data-error="{{ error_code }}" data-result>{{ error }} <code>{{ error_code }}</code></p>
+  {% elif review and review.stale %}
+    <p class="notice pending_approval" role="alert" data-result>This review is out of date. Check the selection and payment date, then review again.</p>
+  {% elif quoted %}
+    <div class="notice {{ 'paid' if review.total_centavos is not none else 'pending_approval' }}" role="status" data-result>
+      {% if review.total_centavos is not none %}
+        <strong>Review saved</strong>
+        <span class="review-total">Total <strong>{{ review.total_centavos|brl }}</strong></span>
+      {% else %}
+        <strong>Review incomplete</strong>
+        {% if review.quotes|length != selected|length or review.quotes.values()|selectattr('quote_centavos', 'none')|first is defined %}
+          <span>Some quotes are unavailable. Correct or remove those items and review again.</span>
+        {% else %}
+          <span>The total exceeds the supported amount. Remove one or more boletos and review again.</span>
+        {% endif %}
+      {% endif %}
+      <span>Effective settlement date: {{ day(review.effective_settlement_date) }}{% if requested_date != review.effective_settlement_date %} · Next business day after cutoff or closure{% endif %}</span>
+    </div>
+  {% endif %}
+  <p id="review-again" class="notice pending_approval" role="status" hidden>Review again to get current quotes for this selection and payment date.</p>
+  <div class="review-tools">
+    <label>Payment date<input type="date" name="requested_date" value="{{ requested_date }}" min="{{ today }}" required></label>
+    <div class="actions">
+      <span id="weekly-count" role="status">{{ selected|length }} selected</span>
+      <button class="primary" id="review-week" type="submit" disabled>Review</button>
+    </div>
+  </div>
+  <noscript>Enable JavaScript to select and review boletos.</noscript>
+  {% if eligible %}
+    <label class="check-row"><input type="checkbox" id="select-week">Select all eligible boletos</label>
+    <table aria-label="Eligible boletos">
+      <thead><tr>
+        <th>Payee</th><th>Due date</th><th class="numeric">Principal</th>
+        {% if quoted %}<th class="numeric" data-result>Registry quote</th>{% endif %}
+      </tr></thead>
+      <tbody>
+        {% for bill in eligible %}
+          <tr>
+            <td class="payee">
+              <label class="check-row">
+                <input type="checkbox" name="bill_id" value="{{ bill.bill_id }}" {% if bill.bill_id in selected %}checked{% endif %}>
+                <span>{{ payee(bill) }}</span>
+              </label>
+            </td>
+            <td data-label="Due date">{{ day(bill.due_date) }}</td>
+            <td class="numeric" data-label="Principal"><strong>{{ bill.amount_centavos|brl }}</strong></td>
+            {% if quoted %}
+              {% set quote = review.quotes.get(bill.bill_id) %}
+              <td class="numeric" data-label="Registry quote" data-result>
+                {% if bill.bill_id not in selected %}Not selected
+                {% elif not quote or quote.rejection_code or quote.quote_centavos is none %}
+                  <strong class="quote-error">{{ (quote and quote.message) or 'Quote unavailable' }}</strong>
+                {% else %}
+                  <div>
+                    <strong>{{ quote.quote_centavos|brl }}</strong>
+                    <span class="charge">Fine {{ quote.fine_centavos|brl }}</span>
+                    <span class="charge">Interest {{ quote.interest_centavos|brl }}</span>
+                  </div>
+                {% endif %}
+              </td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">No eligible boletos are due this week.</p>
+  {% endif %}
+</form>
+<div class="ledger-heading"><h2>Excluded bills ({{ excluded|length }})</h2></div>
+{% if excluded %}
+  <table aria-label="Excluded bills">
+    <thead><tr><th>Payee</th><th>Due date</th><th class="numeric">Principal</th><th>Reason</th></tr></thead>
+    <tbody>
+      {% for bill in excluded %}
+        <tr>
+          <td class="payee">{{ payee(bill) }}</td>
+          <td data-label="Due date">{{ day(bill.due_date) }}</td>
+          <td class="numeric" data-label="Principal">{{ bill.amount_centavos|brl }}</td>
+          <td data-label="Reason">{{ bill.reason }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <p class="results">No bills were excluded this week.</p>
+{% endif %}
