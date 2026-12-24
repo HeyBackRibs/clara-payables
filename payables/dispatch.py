@@ -6,7 +6,7 @@ from urllib.parse import quote
 from . import authorization, balances, batches, reservation, settlement
 from .capture import _audit
 from .db import connect, lock_flags
-from .decisions import DecisionError, decision_time
+from .decisions import DecisionError, decision_time, execution_denial
 from .schedule_rules import in_slot
 
 
@@ -61,11 +61,12 @@ def fence(conn, p, now, reason, changed_quote=None, *, available=None):
 def _stop_reason(p):
     if p["batch"] and p["batch"]["authorization_invalidated_at_sp"]:
         return "AMOUNT_CHANGED"
-    if not p["execution_enabled"]:
-        return "EXECUTION_PAUSED_BY_FLAG"
-    if p["is_scheduled"] and (not p["schedule_enabled"] or p["schedule_paused"]):
-        return "SCHEDULING_DISABLED"
-    return None
+    path = "member" if p["batch_id"] else "individual"
+    if p["is_scheduled"]:
+        path = "retry" if p["is_noon_retry"] else "schedule"
+    return execution_denial(
+        path, p["execution_enabled"], p["schedule_enabled"], paused=p["schedule_paused"]
+    )
 
 
 def _stop_batch(conn, batch, now, reason):

@@ -7,7 +7,7 @@ from psycopg.rows import dict_row
 
 from . import boletos, calendar, drafts, otp, policy, registry, reservation
 from .capture import _audit, _event, _quote_event
-from .decisions import DecisionError, decision_time
+from .decisions import DecisionError, decision_time, execution_denial
 
 
 def payment(conn, company, payment_id, *, batch_id=None):
@@ -364,7 +364,8 @@ def authorize(conn, p, user, operation, form, audit):
         raise
     immediate = not p["scheduled"] and (action == "approve" or p["rule"] == "none")
     # A code shown for rehearsal must never authorize a send after a flag change.
-    execute = immediate and p["execution_enabled"]
+    denied = execution_denial("individual", p["execution_enabled"])
+    execute = immediate and denied is None
     intent = f"pay:{digest}" if execute else digest
     if p["scheduled"]:
         intent = f"schedule:{p['execution_enabled']}:{p['schedule_paused']}:{digest}"
@@ -389,7 +390,7 @@ def authorize(conn, p, user, operation, form, audit):
     if not matching_quote(p, quote):
         raise DecisionError("TERMS_CHANGED")
     if immediate:
-        error = None if execute else "EXECUTION_PAUSED_BY_FLAG"
+        error = denied
         try:
             if execute:
                 available = reservation.funds(
