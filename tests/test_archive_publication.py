@@ -61,8 +61,8 @@ def test_previous_export_requires_source_to_republish(tmp_path, archive):
     page = out / "first.html"
     index = out / "index.html"
     before = index.read_bytes()
-    current = "<!-- clara-payables: public session export v2 -->"
-    previous = "<!-- clara-payables: public session export -->"
+    current = "<!-- clara-payables: public session export v3 -->"
+    previous = "<!-- clara-payables: public session export v2 -->"
     clean = page.read_text()
     assert current in clean
     page.write_text(clean.replace(current, previous) + "<p>synthetic private value</p>")

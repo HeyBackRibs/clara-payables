@@ -27,20 +27,25 @@ if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
     sys.exit("Use local session and export directories, not links.")
 
 zone = ZoneInfo("America/Sao_Paulo")
+pem = re.compile(r"-----BEGIN[^\n]*PRIVATE KEY-----.*?(?:-----END[^\n]*PRIVATE KEY-----|\Z)", re.I | re.S)
+credential_url = re.compile(r"(?:postgres(?:ql)?://|https?://[^\s/]+@)\S+", re.I)
+assignment = re.compile(r"""(?ix)
+    (?:\b[\w-]*(?:(?:API|PRIVATE|ACCESS)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)["'`*_]*\s*[:=]
+       | \b(?:Bearer|Basic)\s)
+    [\s*_]* (?: (?P<quote>```|~~~|"{3}|'{3}|["'`]) (?:\\.|(?!(?P=quote)).)* (?:(?P=quote)|\Z) )?
+    [^\r\n]*
+""", re.DOTALL)
 private = re.compile(r"""(?ix)
-    -----BEGIN[^\n]*PRIVATE[ ]KEY-----.*?(?:-----END[^\n]*PRIVATE[ ]KEY-----|\Z)
-    | (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
-    | (?:postgres(?:ql)?://|/private/var/|/tmp/|https?://[^\s/]+@)\S+
+    (?:/|%2f)(?:Users|home)(?:/|%2f)[\w.%-]+
+    | (?:/private/var/|/tmp/)\S+
     | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
-    | \b(?:Bearer|Basic)\s+[^\r\n]+
-    | \b[\w-]*(?:API[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)["'`*_]*\s*[:=]\s*[^\r\n]+
     | (?<![\w.+%-])[\w.+%-]+@[\w.-]+\.[a-z]{2,}
     | [a-z0-9/+_=-]{100,}
 """, re.DOTALL)
 # Some providers put a private block inside an otherwise ordinary text part.
 internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system(?:-reminder)?|developer|irc)\b", re.I)
-old_marker = '<!-- clara-payables: public session export -->'
-marker = '<!-- clara-payables: public session export v2 -->'
+marker = '<!-- clara-payables: public session export v3 -->'
+previous = ('<!-- clara-payables: public session export -->', '<!-- clara-payables: public session export v2 -->')
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -54,23 +59,22 @@ notice = ("Selected sessions · São Paulo time. Public dialogue and tool names 
 
 
 def redact(text):
-    # Normalize escaped delimiters before matching, then consume whole credential
-    # lines. A Markdown word or scheme is never a safe end for a credential.
-    value = text
+    # A label can hide a PEM header; decoding URL credentials can turn data
+    # into delimiters. Remove complete blocks and URLs before each decoding step.
     for _ in range(4):
-        decoded = unquote(value)
+        if internal.search(text):
+            return "[redacted]"
+        value = pem.sub("[redacted]", text)
+        value = credential_url.sub("[redacted]", value)
+        value = assignment.sub("[redacted]", value)
+        value = private.sub("[redacted]", value.replace(str(Path.home()), "~"))
+        decoded = re.sub(r"\\[nrt]", " ", unquote(value))
         if decoded == value:
-            break
-        value = decoded
-    else:
-        return "[redacted]"
-    value = re.sub(r"\\[nrt]", " ", value).replace(str(Path.home()), "~")
-    if internal.search(value):
-        return "[redacted]"
-    public = private.sub("[redacted]", value)
-    if private.search(public):
-        sys.exit("Sensitive pattern remains; existing export unchanged.")
-    return escape(public)
+            if any(rule.search(value) for rule in (pem, credential_url, assignment, private)):
+                return "[redacted]"
+            return escape(value)
+        text = decoded
+    return "[redacted]"
 
 
 def render(source, target):
@@ -143,7 +147,7 @@ with TemporaryDirectory(dir=out) as tmp:
         with old.open("rb") as stream:
             prefix = stream.read(1024)
         current = prefix.startswith((header + " " + marker).encode())
-        if not current and not prefix.startswith((header + " " + old_marker).encode()):
+        if not current and not any(prefix.startswith((header + " " + old).encode()) for old in previous):
             sys.exit("Move legacy HTML outside docs/ai-sessions before refreshing; existing export unchanged.")
         archived[old.name] = current
     for stem in selection:

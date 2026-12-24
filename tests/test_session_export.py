@@ -2,6 +2,7 @@ import json
 import re
 import shutil
 import subprocess
+from html import unescape
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -23,6 +24,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     sessions.mkdir()
     key_type = "PRIVATE KEY"
     key_body = "U3ludGhldGljS2V5"
+    pem = f"-----BEGIN {key_type}-----\n{key_body}\n-----END {key_type}-----"
     bearer = "Q7w2R9m3X8p4"
     basic = "VGVzdDpFeGFtcGxl"
     credentials = (
@@ -40,8 +42,16 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         f"use%20sk-{'K' * 32}\n"
         "**Password:** `private-value`\n"
         "**Password**: `private-value`\n"
+        f'CLIENT_SECRET="{pem}"\n'
+        f"PRIVATE_KEY:\n{pem}\n"
+        'PASSWORD="private-start\nprivate-middle\nprivate-end"\n'
+        "PRIVATE_KEY='private-top\nprivate-bottom'\n"
+        "CLIENT_SECRET:\n```\nprivate-fenced\nprivate-tail\n```\n"
+        "http://private-web:private-left%2Fprivate-right@127.0.0.1/\n"
+        "postgresql://private-db:private-one%20private-two%0Aprivate-three@db.test/db\n"
+        "https://private-nested:private-prefix%252Fprivate-suffix@example.test/\n"
         f"See task-breakdown.md using sk-{'X' * 32}\n"
-        f"-----BEGIN {key_type}-----\n{key_body}\n-----END {key_type}-----"
+        f"{pem}"
     )
     entries = [
         {
@@ -95,6 +105,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
             "assistant",
             [{"type": "text", "text": "Before <thinking>private-unclosed"}],
         ),
+        message("user", "PASSWORD:\n```\nprivate-open\nprivate-unclosed-tail"),
         message(
             "assistant", [{"type": "text", "text": credentials + "\nFinal answer"}]
         ),
@@ -127,7 +138,10 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     visible = re.sub(r"<[^>]*>", " ", transcript)
     tool = re.search(r"\bread\b", visible)
     assert tool and visible.index("Answer &lt;done&gt;") < tool.start()
-    published = unquote("\n".join(pages.values())).lower()
+    raw = "\n".join(pages.values())
+    assert "<script" not in unquote(raw).lower()
+    decoded = unquote(unescape(raw))
+    published = "\n".join((raw, decoded, unquote(decoded))).lower()
     for marker in (
         "private-",
         "/users/",
@@ -140,7 +154,6 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "k" * 32,
         "x" * 32,
         key_body.lower(),
-        "<script",
         "base64",
     ):
         assert marker not in published
