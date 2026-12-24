@@ -3,6 +3,8 @@
 from hashlib import sha256
 from uuid import uuid4
 
+from psycopg import sql
+
 from .balances import balance
 from .calendar import SP
 from .capture import _event
@@ -280,15 +282,19 @@ def resolve(conn, p, now, outcome, *, settled=None, quote=None, available=None):
     return result
 
 
+UNRESOLVED_MEMBER = sql.SQL(
+    "p.status NOT IN ('PAID','REVERSED','FAILED') OR p.dispatch_state IS DISTINCT FROM 'TERMINAL'"
+)
+
+
 def complete_batch(conn, batch, now):
     """The caller holds the batch and its members through the completion event."""
     if not batch or batch["status"] != "PROCESSING":
         return
     company, bid = batch["company_id"], batch["batch_id"]
     if conn.execute(
-        """SELECT 1 FROM payments WHERE company_id=%s AND batch_id=%s
-           AND (status NOT IN ('PAID','REVERSED','FAILED') OR dispatch_state IS DISTINCT FROM 'TERMINAL')
-           LIMIT 1""",
+        sql.SQL("""SELECT 1 FROM payments p WHERE company_id=%s AND batch_id=%s
+           AND ({}) LIMIT 1""").format(UNRESOLVED_MEMBER),
         (company, bid),
     ).fetchone():
         return

@@ -91,7 +91,10 @@ the remaining unsent payments without undoing earlier debits.
 
 Run `uv run python -m payables recover` on startup and periodically (for
 example, once a minute with your local scheduler). Each invocation makes
-one pass and exits. Run it even when execution is disabled. **Check status**
+one pass and exits. A pass visits up to 25 payments and separately up to 25
+batches awaiting completion. It rotates through both queues, continues after
+individual database failures and exits nonzero if any failed. Inspect errors
+and run again. Run it even when execution is disabled. **Check status**
 in the payment or batch detail remains available for an immediate check.
 
 Recovery never submits a payment. It checks the original key, keeps uncertain

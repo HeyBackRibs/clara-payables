@@ -292,4 +292,5 @@ def send(dsn, registry, company, claim, *, batch_id=None):
 def reconcile(dsn, registry, company, pid, key, *, batch_id=None):
     response = registry.get(f"/mock-registry/boletos/status/{quote(key, safe='')}")
     with connect(dsn) as conn:
+        conn.execute("SET LOCAL lock_timeout='2s'")
         return _apply(conn, company, pid, key, response, batch_id)

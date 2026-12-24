@@ -1,53 +1,98 @@
 """One restartable pass. Recovery owns no send permissions."""
 
+import logging
 from datetime import datetime
 
+import psycopg
+from psycopg import sql
+
 from . import batches, dispatch, settlement
-from .adapter import local_registry, reversed_keys
+from .adapter import local_registry
 from .calendar import SP
 from .db import connect, lock_flags
-from .decisions import decision_time
+from .decisions import DecisionError, decision_time
 
+_log = logging.getLogger(__name__)
 _COMPANY = "clara-demo"
+_PAYMENTS = """SELECT p.payment_id,p.idempotency_key,p.batch_id
+    FROM payments p LEFT JOIN payment_batches b USING (company_id,batch_id)
+    WHERE p.company_id=%s AND p.rail='boleto' AND p.attempt_id IS NOT NULL
+      AND p.review_quote_id IS NOT NULL AND p.authorized_at_sp IS NOT NULL
+      AND (p.batch_id IS NULL OR b.request_id IS NOT NULL)
+      AND (p.status='PROCESSING' OR EXISTS (SELECT FROM registry_reversals r
+           WHERE r.company_id=p.company_id AND r.payment_id=p.payment_id))
+    ORDER BY (p.payment_id <= %s), p.payment_id LIMIT %s"""
+_BATCHES = sql.SQL("""SELECT b.batch_id FROM payment_batches b
+    WHERE b.company_id=%s AND b.status='PROCESSING' AND b.request_id IS NOT NULL
+      AND b.dispatched_at_sp IS NOT NULL AND NOT EXISTS (
+          SELECT FROM payments p WHERE p.company_id=b.company_id AND p.batch_id=b.batch_id AND ({}))
+    ORDER BY (b.batch_id <= %s), b.batch_id LIMIT %s""").format(
+    settlement.UNRESOLVED_MEMBER
+)
 
 
-def sweep(dsn=None, *, clock=None):
-    clock = clock or (lambda: datetime.now(SP))
-    registry = local_registry(dsn, _COMPANY, clock)
-    # Snapshot candidates only. The original-key handler locks and rechecks the
-    # live payment after the registry request, including when another worker won.
+class RecoveryError(Exception):
+    """A pass made independent progress but requires another attempt."""
+
+
+def _page(dsn, queue, query, limit):
+    # Commit the rotating position before any registry I/O. This is not a claim.
     with connect(dsn) as conn:
-        candidates = conn.execute(
-            """SELECT p.payment_id, p.idempotency_key, p.batch_id
-               FROM payments p LEFT JOIN payment_batches b USING (company_id,batch_id)
-               WHERE p.company_id=%s AND p.rail='boleto' AND p.attempt_id IS NOT NULL
-                 AND p.review_quote_id IS NOT NULL AND p.authorized_at_sp IS NOT NULL
-                 AND (p.batch_id IS NULL OR b.request_id IS NOT NULL)
-                 AND (p.status='PROCESSING' OR (p.status='PAID' AND p.idempotency_key=ANY(%s)))
-               ORDER BY p.batch_id,p.bill_id,p.payment_id""",
-            (_COMPANY, reversed_keys(conn, _COMPANY)),
-        ).fetchall()
+        conn.execute("SET LOCAL lock_timeout='2s'")
+        cursor = conn.execute(
+            """INSERT INTO recovery_cursors(company_id,queue) VALUES (%s,%s)
+               ON CONFLICT DO NOTHING""",
+            (_COMPANY, queue),
+        )
+        (last,) = cursor.execute(
+            "SELECT last_id FROM recovery_cursors WHERE company_id=%s AND queue=%s FOR UPDATE",
+            (_COMPANY, queue),
+        ).fetchone()
+        rows = conn.execute(query, (_COMPANY, last, limit)).fetchall()
+        if rows:
+            conn.execute(
+                "UPDATE recovery_cursors SET last_id=%s WHERE company_id=%s AND queue=%s",
+                (rows[-1][0], _COMPANY, queue),
+            )
+    return rows
+
+
+def _finalize(dsn, bid):
+    with connect(dsn) as conn:
+        conn.execute("SET LOCAL lock_timeout='2s'")
+        lock_flags(conn, _COMPANY)
+        batch = batches.lock_batch(conn, _COMPANY, bid)
+        if batch["status"] == "PROCESSING":
+            if not batches.valid_binding(conn, batch):
+                raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
+            settlement.complete_batch(conn, batch, decision_time())
+
+
+def sweep(dsn=None, *, clock=None, limit=25):
+    if not 1 <= limit <= 100:
+        raise ValueError("Expected a recovery limit from 1 to 100")
+    registry = local_registry(dsn, _COMPANY, clock or (lambda: datetime.now(SP)))
+    failed = 0
     with registry.application.app_context():
-        for pid, key, bid in candidates:
-            dispatch.reconcile(dsn, registry, _COMPANY, pid, key, batch_id=bid)
-        _finalize(dsn)
-
-
-def _finalize(dsn):
-    # An interrupted finalizer can leave no individual payment to poll.
-    with connect(dsn) as conn:
-        ready = conn.execute(
-            """SELECT b.batch_id FROM payment_batches b
-               WHERE b.company_id=%s AND b.status='PROCESSING' AND b.request_id IS NOT NULL
-                 AND b.dispatched_at_sp IS NOT NULL AND NOT EXISTS (
-                    SELECT FROM payments p WHERE p.company_id=b.company_id AND p.batch_id=b.batch_id
-                    AND p.status IN ('PROCESSING','RETRY_SCHEDULED'))
-               ORDER BY b.batch_id""",
-            (_COMPANY,),
-        ).fetchall()
-    for (bid,) in ready:
-        with connect(dsn) as conn:
-            lock_flags(conn, _COMPANY)
-            batch = batches.lock_batch(conn, _COMPANY, bid)
-            if batch["status"] == "PROCESSING" and batches.valid_binding(conn, batch):
-                settlement.complete_batch(conn, batch, decision_time())
+        for queue, query in (("payment", _PAYMENTS), ("batch", _BATCHES)):
+            try:
+                rows = _page(dsn, queue, query, limit)
+            except psycopg.Error as exc:
+                _log.error("Recovery %s selection failed: %s", queue, exc.sqlstate)
+                failed += 1
+                continue
+            for row in rows:
+                try:
+                    if queue == "payment":
+                        pid, key, bid = row
+                        dispatch.reconcile(
+                            dsn, registry, _COMPANY, pid, key, batch_id=bid
+                        )
+                    else:
+                        _finalize(dsn, row[0])
+                except (psycopg.Error, DecisionError) as exc:
+                    # Never print provider payloads, keys or database error details.
+                    _log.error("Recovery %s failed: %s", queue, type(exc).__name__)
+                    failed += 1
+    if failed:
+        raise RecoveryError(f"Recovery had {failed} failure(s); inspect and run again.")

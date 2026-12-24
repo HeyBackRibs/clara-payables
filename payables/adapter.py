@@ -12,19 +12,6 @@ from .db import connect
 from .decisions import decision_time
 
 
-def reversed_keys(conn, company):
-    """Local provider notifications only identify keys; confirm via status."""
-    return [
-        key
-        for (key,) in conn.execute(
-            """SELECT u.idempotency_key FROM mock_payment_updates u
-           JOIN payments p USING (idempotency_key)
-           WHERE p.company_id=%s AND p.status='PAID' AND u.outcome='REVERSED'""",
-            (company,),
-        )
-    ]
-
-
 def _status(conn, company, key):
     row = conn.execute(
         """SELECT a.decision, a.dispatched_at_sp, a.mock_request->>'outcome',
@@ -147,6 +134,7 @@ def local_registry(dsn, company, clock):
     @mock.get("/mock-registry/boletos/status/<key>")
     def status(key):
         with connect(dsn) as conn:
+            conn.execute("SET LOCAL lock_timeout='2s'")
             return _status(conn, company, key)
 
     return Client(mock, use_cookies=False)

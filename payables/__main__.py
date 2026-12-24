@@ -10,7 +10,7 @@ from .app import create_app
 from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .history import import_history
-from .recovery import sweep
+from .recovery import RecoveryError, sweep
 from .seed import seed
 
 
@@ -40,7 +40,7 @@ def main() -> None:
                 recorded = snapshot(
                     conn, "clara-demo", datetime.now(ZoneInfo("America/Sao_Paulo"))
                 )
-    except LegacyWorkspaceError as exc:
+    except (LegacyWorkspaceError, RecoveryError) as exc:
         parser.error(str(exc))
     except psycopg.Error:
         parser.error(
