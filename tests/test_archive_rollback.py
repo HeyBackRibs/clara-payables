@@ -8,7 +8,7 @@ from tests import test_archive_publication
 archive = test_archive_publication.archive
 
 
-@pytest.mark.parametrize("failure", ["page", "index", "retirement"])
+@pytest.mark.parametrize("failure", ["page", "index", "interrupt", "retirement"])
 def test_publication_failure_restores_archive(tmp_path, archive, failure):
     command, manifest, out = archive
     manifest.write_text("first\nsecond\n")
@@ -44,7 +44,7 @@ def inject(event, args):
             return
         phase = 'page'
     elif dst == out / 'index.html':
-        phase = 'index'
+        phase = 'interrupt' if failure == 'interrupt' else 'index'
     elif src == out / 'second.html':
         phase = 'retirement'
     else:
@@ -52,6 +52,8 @@ def inject(event, args):
     if phase == failure:
         failure = None
         print('injected', phase, file=sys.stderr)
+        if phase == 'interrupt':
+            raise KeyboardInterrupt
         raise OSError('synthetic publication failure')
 
 sys.addaudithook(inject)

@@ -1,4 +1,5 @@
 import fcntl
+import filecmp
 import json
 import os
 import re
@@ -29,6 +30,36 @@ def archive(tmp_path):
     command = ["bash", str(tmp_path / script)]
     subprocess.run(command, cwd=tmp_path, check=True)
     return command, manifest, tmp_path / "docs/ai-sessions"
+
+
+def test_tracked_archive_refreshes_in_clean_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = Path("scripts/omp-export-sessions.sh")
+    manifest = Path("scripts/public-sessions.txt")
+    archive_dir = Path("docs/ai-sessions")
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "--", "docs/ai-sessions/*.html"], cwd=root, text=True
+    ).splitlines()
+    (tmp_path / script.parent).mkdir()
+    out = tmp_path / archive_dir
+    out.mkdir(parents=True)
+    for path in (script, manifest, *tracked):
+        shutil.copyfile(root / path, tmp_path / path)
+
+    selected = [
+        line.split()[0] + ".html"
+        for line in (tmp_path / manifest).read_text().splitlines()
+    ]
+    index = (out / "index.html").read_text()
+    links = re.findall(r"""href=["']([^"']+)["']""", index)
+    assert sorted(links) == sorted(selected)
+    assert {p.name for p in out.iterdir()} == {"index.html", *selected}
+
+    subprocess.run(["bash", str(script)], cwd=tmp_path, check=True)
+    assert not (tmp_path / ".omp-sessions").exists()
+    assert {p.name for p in out.iterdir()} == {"index.html", *selected}
+    for path in tracked:
+        assert filecmp.cmp(root / path, tmp_path / path, shallow=False)
 
 
 def test_refresh_and_retire_without_sessions_directory(tmp_path, archive):
@@ -81,6 +112,28 @@ def test_reviewed_cutoff_and_exclusions_survive_refresh(tmp_path, archive):
     source.unlink()
     assert subprocess.run(command, cwd=tmp_path, check=False).returncode != 0
     assert page.read_text() == published
+
+
+def test_tool_only_cutoff_stops_before_invalid_json(tmp_path, archive):
+    command, manifest, out = archive
+    source = tmp_path / ".omp-sessions/first.jsonl"
+    cutoff = {
+        "type": "message",
+        "id": "1234abcd",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "toolCall", "name": "reviewed_tool"}],
+        },
+    }
+    with source.open("a") as stream:
+        stream.write(json.dumps(cutoff) + "\ninvalid JSON\n")
+    manifest.write_text("first @1234abcd\n")
+
+    subprocess.run(command, cwd=tmp_path, check=True)
+    page = (out / "first.html").read_text()
+    assert "Publish first" in page
+    assert page.count("<section") == 1
+    assert "reviewed_tool" in page
 
 
 def test_retiring_last_session_requires_empty_manifest_and_flag(tmp_path, archive):
@@ -173,8 +226,8 @@ def test_previous_export_requires_source_to_republish(tmp_path, archive):
     page = out / "first.html"
     index = out / "index.html"
     before = index.read_bytes()
-    current = "<!-- clara-payables: public session export v6 -->"
-    previous = "<!-- clara-payables: public session export v5 -->"
+    current = "<!-- clara-payables: public session export v7 -->"
+    previous = "<!-- clara-payables: public session export v6 -->"
     clean = page.read_text()
     assert current in clean
     page.write_text(clean.replace(current, previous) + "<p>synthetic private value</p>")

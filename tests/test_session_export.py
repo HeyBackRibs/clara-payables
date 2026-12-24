@@ -32,6 +32,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "managing-protected-branches/about-protected-branches"
     )
     clean_text = r"See https://example.test/a%2Fb?q=two%20words and literal \n here"
+    clean_json = r"{\"color\": \"apricot\"}"
     aggregate = "Internal survey: 417 of 593 respondents chose apricot."
     credentials = (
         "client --password private-example",
@@ -71,6 +72,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         "SECRET_KEY=private-secret",
         'os.environ["TOKEN"] = "private-environment"',
         "config['password'] = 'private-config'",
+        r"{\"password\": \"private-escaped\"}",
         "-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate-pgp\n-----END PGP PRIVATE KEY BLOCK-----",
     )
     entries = [
@@ -90,6 +92,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
         },
         message("user", "Show <script>alert(1)</script> & notes"),
         message("user", clean_text),
+        message("user", clean_json),
         message("user", aggregate) | {"id": "deadbeef"},
         message("user", "/Users/private-user/file %2FUsers%2Fprivate-encoded%2Ffile"),
         message("user", "github_pat_" + "A" * 48 + "\nprivate-pat-tail"),
@@ -193,6 +196,7 @@ def test_offline_export_filters_transcript_and_keeps_last_good_copy(tmp_path):
     assert "task-breakdown.md" in transcript
     assert public_url in transcript
     assert clean_text in transcript
+    assert clean_json in unescape(transcript)
     visible = re.sub(r"<[^>]*>", " ", transcript)
     tool = re.search(r"\bread\b", visible)
     assert tool and visible.index("Answer &lt;done&gt;") < tool.start()

@@ -7,12 +7,13 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime
 from hashlib import sha256
 from html import escape
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,7 @@ out = root / "docs/ai-sessions"
 # Serialize selection, staging and cleanup, including concurrent refreshes.
 lock = (root / "scripts/omp-export-sessions.sh").open("rb")
 fcntl.flock(lock, fcntl.LOCK_EX)
+exporter = sha256(lock.read()).digest()
 sessions = root / ".omp-sessions"
 selection = {}
 for line in (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").splitlines():
@@ -30,7 +32,7 @@ for line in (root / "scripts/public-sessions.txt").read_text(encoding="utf-8").s
     if stem in selection:
         sys.exit("Duplicate selected session.")
     through = ids.pop(0)[1:] if ids and ids[0].startswith("@") else None
-    selection[stem] = through, set(ids), sha256(line.encode()).hexdigest()
+    selection[stem] = through, set(ids), sha256(exporter + line.encode()).hexdigest()
 if (selection and sys.argv[2:]) or (not selection and sys.argv[2:] != ["--retire-all"]):
     sys.exit("Use --retire-all only with an empty selection to withdraw the full archive.")
 if out.parent.is_symlink() or out.is_symlink() or sessions.is_symlink():
@@ -47,7 +49,7 @@ sensitive = re.compile(r"""(?ix)
     | https?://[^\s?#]*[?#]\S*[\w+/=-]{48,}
     | \b(?:Bearer|Basic)\s
     | \b[\w-]*(?:(?:API|PRIVATE|ACCESS|SECRET)[ _-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTHORIZATION)
-      [\s"'`*_\]]*[:=]
+      [\s"'`*_\\\]]*[:=]
     | (?:(?<![a-z0-9])sk-|xai-|AIza|gh[pousr]_|github_pat_|ya29\.)[\w.-]{10,}
 """)
 private = re.compile(r"""(?ix)
@@ -57,8 +59,8 @@ private = re.compile(r"""(?ix)
 """)
 opaque = re.compile(r"https?://[^\s?#]+|([a-z0-9/+_=-]{100,})", re.I)
 internal = re.compile(r"<\s*/?\s*(?:think(?:ing)?|analysis|system|developer|irc)(?![a-z0-9])", re.I)
-marker = '<!-- clara-payables: public session export v6 -->'
-previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3", " v4", " v5"))
+marker = '<!-- clara-payables: public session export v7 -->'
+previous = tuple(f'<!-- clara-payables: public session export{version} -->' for version in ("", " v2", " v3", " v4", " v5", " v6"))
 header = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -85,6 +87,16 @@ def redact(text):
     return "[redacted]"
 
 
+def records(lines, through):
+    for line in lines:
+        entry = json.loads(line)
+        yield entry
+        if through and entry.get("id") == through:
+            return
+    if through:
+        sys.exit("Missing reviewed cutoff; existing export unchanged.")
+
+
 def render(source, target, through, excludes, policy):
     tools = []
     messages = 0
@@ -98,9 +110,7 @@ def render(source, target, through, excludes, policy):
                 tools.clear()
 
         omitted = set()
-        reached = False
-        for line in lines:
-            entry = json.loads(line)
+        for entry in records(lines, through):
             if entry.get("id") in excludes:
                 omitted.add(entry["id"])
                 continue
@@ -139,10 +149,7 @@ def render(source, target, through, excludes, policy):
             print(f'<section id="entry-{messages}"><hr><strong>{role.capitalize()}</strong>',
                   f'<time>{stamp:%Y-%m-%d %H:%M:%S}</time>',
                   f'<p>{redact(text)}</p></section>', file=page)
-            if through and entry.get("id") == through:
-                reached = True
-                break
-        if (through and not reached) or omitted != excludes:
+        if omitted != excludes:
             sys.exit("Missing reviewed message IDs; existing export unchanged.")
         flush_tools()
         if not messages:
@@ -167,8 +174,8 @@ def verified_copy(path, policy):
 
 
 def publish(stage, archived):
-    backup = stage / "previous"
-    backup.mkdir()
+    # Keep recovery copies outside the disposable staging tree until commit or restoration.
+    backup = Path(mkdtemp(dir=stage.parent, prefix=".archive-recovery-"))
     replaced = []
     retired = []
     selected = {stem + ".html" for stem in selection}
@@ -184,25 +191,32 @@ def publish(stage, archived):
                 prior = next((out / n for n in archived if n.lower() == name.lower()
                               and (out / n).samefile(dest)), dest)
                 os.link(prior, backup / prior.name)
-            page.replace(dest)
             replaced.append((dest, prior))
+            page.replace(dest)
             if prior and dest != prior:
                 prior.rename(dest)
         for old in out.iterdir():
             if old.name in archived and old.name not in selected:
-                old.replace(backup / old.name)
                 retired.append(old)
-    except OSError:
-        for old in retired:
-            (backup / old.name).replace(old)
-        for dest, prior in reversed(replaced):
-            if prior:
-                (backup / prior.name).replace(prior)
-                if prior != dest:
-                    dest.rename(prior)
-            else:
-                dest.unlink()
+                old.replace(backup / old.name)
+    except (OSError, KeyboardInterrupt):
+        try:
+            for old in retired:
+                saved = backup / old.name
+                if saved.exists():
+                    saved.replace(old)
+            for dest, prior in reversed(replaced):
+                if prior:
+                    (backup / prior.name).replace(prior)
+                    if prior != dest:
+                        dest.rename(prior)
+                else:
+                    dest.unlink(missing_ok=True)
+        except (OSError, KeyboardInterrupt) as exc:
+            raise RuntimeError(f"Archive restoration incomplete. Preserve {backup} for recovery.") from exc
+        shutil.rmtree(backup)
         raise
+    shutil.rmtree(backup)
 
 
 out.mkdir(parents=True, exist_ok=True)
