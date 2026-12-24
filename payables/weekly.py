@@ -143,10 +143,10 @@ def _save(conn, company, user, start, requested, audit):
     replay = False
     for batch_id, request_id, saved, status in rows:
         if request_id == key:
-            if payload != saved:
-                raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
             if status != "DRAFT":
                 raise DecisionError("STALE_REVIEW")
+            if payload != saved:
+                raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
             audit["batch_id"] = batch_id
             replay = True
             break
@@ -302,7 +302,8 @@ def _saved(conn, company, user, start, now, choices):
     with conn.cursor(row_factory=dict_row) as cur:
         batch = cur.execute(
             """SELECT batch_id, requested_date, effective_settlement_date,
-                   item_count, total_centavos, reviewed_terms_hash FROM payment_batches
+                   item_count, total_centavos, reviewed_terms_hash, authorization_invalidated_at_sp
+            FROM payment_batches
             WHERE company_id=%s AND requester_user_id=%s AND week_start=%s
               AND request_id IS NOT NULL AND status='DRAFT'""",
             (company, user, start),
@@ -312,9 +313,9 @@ def _saved(conn, company, user, start, now, choices):
         rows = cur.execute(
             """SELECT q.bill_id, q.due_date, q.payee_document, q.principal_centavos,
                  q.fine_centavos, q.daily_interest_centavos, q.interest_centavos, q.quote_centavos,
-                 q.rejection_code, f.rejection_code AS fault
-            FROM registry_quotes q LEFT JOIN mock_quote_failures f USING (company_id, bill_id)
-            WHERE q.company_id=%s AND q.batch_id=%s AND payment_id IS NULL""",
+                 q.rejection_code
+            FROM registry_quotes q
+            WHERE q.company_id=%s AND q.batch_id=%s AND NOT q.is_recheck""",
             (company, batch["batch_id"]),
         ).fetchall()
     requested = batch["requested_date"]
@@ -323,7 +324,8 @@ def _saved(conn, company, user, start, now, choices):
     except ValueError:
         effective = version = None
     stale = (
-        len(rows) != batch["item_count"]
+        batch["authorization_invalidated_at_sp"] is not None
+        or len(rows) != batch["item_count"]
         or requested < now.date()
         or effective != batch["effective_settlement_date"]
         or reviewed_terms(rows, batch["effective_settlement_date"])
@@ -342,8 +344,7 @@ def _saved(conn, company, user, start, now, choices):
             stale = True
         elif not stale and not q["rejection_code"]:
             stale = (
-                q["fault"] is not None
-                or q["payee_document"] != bill["payee_document"]
+                q["payee_document"] != bill["payee_document"]
                 or q["due_date"] != bill["due_date"]
                 or q["daily_interest_centavos"] != bill["daily_interest_centavos"]
                 or registry.price(bill, effective)[:4]

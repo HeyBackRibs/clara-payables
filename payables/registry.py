@@ -48,8 +48,8 @@ def quote(
            (quote_id, company_id, bill_id, payment_id, quoted_at_sp, requested_date,
             settlement_date, is_scheduled, rail, payee_document, due_date, principal_centavos,
             daily_interest_centavos, fine_centavos, interest_centavos, quote_centavos, rejection_code,
-            batch_id, draft_id)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            batch_id, draft_id, is_recheck)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         (
             quote_id,
             *identity,
@@ -68,6 +68,7 @@ def quote(
             error,
             batch_id,
             draft["draft_id"] if batch_id is not None else None,
+            draft.get("is_recheck", False),
         ),
     )
     if error == "ALREADY_PAID_ELSEWHERE":

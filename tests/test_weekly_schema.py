@@ -56,9 +56,9 @@ MEMBER = """
     INSERT INTO registry_quotes (quote_id, company_id, bill_id, batch_id, draft_id, payment_id,
         quoted_at_sp, requested_date, settlement_date, is_scheduled, rail, payee_document,
         due_date, principal_centavos, fine_centavos, daily_interest_centavos, interest_centavos,
-        quote_centavos)
+        quote_centavos, is_recheck)
     VALUES (gen_random_uuid(), 'a', %s, %s, %s, %s, now(), '2026-06-01', '2026-06-01', false,
-        'boleto', '00000000000000', '2026-06-01', 100, 0, 0, 0, 100) RETURNING quote_id
+        'boleto', '00000000000000', '2026-06-01', 100, 0, 0, 0, 100, %s) RETURNING quote_id
 """
 
 
@@ -78,17 +78,17 @@ def test_quote_requires_one_tenant_scoped_owner(db: Connection) -> None:
         ("a", None, None, "missing"),
     ):
         with pytest.raises(errors.ForeignKeyViolation), db.transaction():
-            db.execute(MEMBER, owner)
+            db.execute(MEMBER, (*owner, False))
     for owner in (
         ("a", None, None, None),
         ("a", "a", None, None),
         ("a", "a", "draft", "payment"),
     ):
         with pytest.raises(errors.CheckViolation), db.transaction():
-            db.execute(MEMBER, owner)
-    quote = db.execute(MEMBER, ("a", "a", "draft", None)).fetchone()
+            db.execute(MEMBER, (*owner, False))
+    quote = db.execute(MEMBER, ("a", "a", "draft", None, False)).fetchone()
     with pytest.raises(errors.UniqueViolation), db.transaction():
-        db.execute(MEMBER, ("a", "a", "another", None))
+        db.execute(MEMBER, ("a", "a", "another", None, False))
     with pytest.raises(errors.ForeignKeyViolation), db.transaction():
         db.execute("UPDATE payments SET review_quote_id = %s", quote)
     with pytest.raises(errors.ForeignKeyViolation), db.transaction():
@@ -98,3 +98,73 @@ def test_quote_requires_one_tenant_scoped_owner(db: Connection) -> None:
                VALUES ('a', 'payment', 'operator', 'submit', %s, 'terms', now())""",
             quote,
         )
+
+
+def test_rechecks_cannot_become_members_or_replace_reviewed_terms(
+    db: Connection,
+) -> None:
+    owner = ("a", "a", "draft", None)
+    original = db.execute(MEMBER, (*owner, False)).fetchone()
+    db.execute(MEMBER, (*owner, True))
+    latest = db.execute(MEMBER, (*owner, True)).fetchone()
+    with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+        db.execute(MEMBER, ("a", "a", "another", None, True))
+
+    # A payment and a batch can share the same textual id without sharing quotes.
+    db.execute("""
+        INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id, idempotency_key,
+            payload_hash, amount_centavos, rail, entry_channel, status)
+        VALUES ('a', 'a', 'a', 'operator', 'key', 'terms', 100, 'boleto', 'web', 'DRAFT')
+    """)
+    solo = db.execute(MEMBER, ("a", None, None, "a", False)).fetchone()
+    db.execute("UPDATE payments SET review_quote_id = %s", solo)
+    with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+        db.execute("UPDATE payments SET review_quote_id = %s", original)
+    for quote in (solo, latest):
+        with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+            db.execute(
+                "UPDATE payments SET batch_id = 'a', review_quote_id = %s", quote
+            )
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("UPDATE payments SET batch_id = 'a', review_quote_id = NULL")
+    db.execute(
+        """UPDATE payments SET batch_id = 'a', review_quote_id = %s, submitted_at_sp = now(),
+               approval_rule_snapshot = 'none', authorized_terms_hash = 'member'""",
+        original,
+    )
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("UPDATE payments SET idempotency_key = 'replacement'")
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("UPDATE payments SET payload_hash = 'replacement'")
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("DELETE FROM payments")
+
+
+def test_weekly_submission_freezes_identity_and_completion(db: Connection) -> None:
+    db.execute(MEMBER, ("a", "a", "draft", None, False))
+    db.execute("""
+        UPDATE payment_batches SET reviewed_terms_hash = 'review', total_centavos = 100
+        WHERE company_id = 'a';
+        UPDATE payment_batches SET authorized_terms_hash = 'review', submitted_at_sp = now(),
+            payload_hash = 'submission', approval_rule_snapshot = 'none', status = 'PROCESSING',
+            dispatched_at_sp = now() WHERE company_id = 'a'
+    """)
+    for change in (
+        "payload_hash = 'replacement'",
+        "batch_idempotency_key = 'replacement'",
+        "item_count = 2",
+        "reviewed_terms_hash = 'changed', authorized_terms_hash = 'changed'",
+        "submitted_at_sp = NULL",
+        "dispatched_at_sp = NULL",
+    ):
+        with pytest.raises(errors.CheckViolation), db.transaction():
+            db.execute(f"UPDATE payment_batches SET {change} WHERE company_id = 'a'")
+    db.execute("""
+        UPDATE payment_batches SET completed_at_sp = now(), status = 'SETTLED',
+            paid_count = 1, failed_count = 0, paid_centavos = 100 WHERE company_id = 'a'
+    """)
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute("""
+            UPDATE payment_batches SET status = 'FAILED', paid_count = 0, failed_count = 1,
+                paid_centavos = 0 WHERE company_id = 'a'
+        """)
