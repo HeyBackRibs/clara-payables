@@ -140,6 +140,9 @@ def check(conn, p, action):
         reason = _stop_reason(p)
         if reason:
             raise DecisionError(reason)
+        if batch:
+            # Freeze the calendar for every unsent sibling before validating the batch.
+            conn.execute("LOCK TABLE public.provider_calendar IN SHARE MODE")
         if batch and (
             batch["status"] != "PROCESSING"
             or not batches.valid_binding(conn, batch, before_send=True)
@@ -187,7 +190,7 @@ def check(conn, p, action):
             and reason
             in (
                 "BILL_RECONCILIATION_REQUIRED",
-                "LATE_TERMS_UNKNOWN",
+                "DUE_CALENDAR_UNAVAILABLE",
                 "QUOTE_OUT_OF_RANGE",
             )
         ):

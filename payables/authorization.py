@@ -194,8 +194,6 @@ def check_terms(conn, p, action, bill, now, audit):
         action in ("submit", "approve") and p["scheduled"] and effective <= now.date()
     ):
         raise DecisionError("TERMS_CHANGED")
-    if effective > bill["due_date"] and not bill["late_terms_verified"]:
-        raise DecisionError("LATE_TERMS_UNKNOWN")
     if (
         bill["payee_document"] != p["payee_document"]
         or bill["due_date"] != p["due_date"]

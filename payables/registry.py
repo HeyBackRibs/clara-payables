@@ -18,17 +18,20 @@ def quotes_available(conn: Connection, company: str, bill_ids: list[str]) -> boo
     )
 
 
-def price(bill: dict, settlement: date):
-    """Recalculate terms without making or recording a registry call."""
-    late = max(0, (settlement - bill["due_date"]).days)
+def mock_terms(principal: int) -> tuple[int, int]:
+    """Synthetic issuer terms: 2% once and 0.033% per day, half-up per component."""
+    return (principal * 2 + 50) // 100, (principal * 33 + 50_000) // 100_000
+
+
+def price(bill: dict, settlement: date, charge_from: date | None):
+    """Price the settlement without moving the printed due date or the weekly cohort."""
+    if charge_from is None:
+        return None, None, None, "DUE_CALENDAR_UNAVAILABLE", None
+    late = max(0, (settlement - charge_from).days)
     fine = bill["fine_centavos"] if late else 0
     interest = bill["daily_interest_centavos"] * late
     total = bill["amount_centavos"] + fine + interest
-    error = None
-    if late and not bill["late_terms_verified"]:
-        error = "LATE_TERMS_UNKNOWN"
-    elif total > 2**63 - 1:
-        error = "QUOTE_OUT_OF_RANGE"
+    error = "QUOTE_OUT_OF_RANGE" if total > 2**63 - 1 else None
     return total, fine, interest, error, late
 
 
@@ -43,14 +46,24 @@ def quote(
 ) -> dict:
     bill = draft["bill"]
     identity = (company, bill["bill_id"])
-    fault = conn.execute(
-        """SELECT rejection_code FROM public.mock_quote_failures
-           WHERE company_id = %s AND bill_id = %s""",
-        identity,
+    fault, charge_from = conn.execute(
+        """SELECT (SELECT rejection_code FROM public.mock_quote_failures
+                   WHERE company_id = %s AND bill_id = %s),
+                  public.boleto_charge_date(%s, %s)""",
+        (*identity, bill["due_date"], settlement),
     ).fetchone()
-    total, fine, interest, error, late = price(bill, settlement)
-    if fault:
-        error = fault[0]
+    if not bill["late_terms_verified"]:
+        fine_rate, daily = mock_terms(bill["amount_centavos"])
+        bill = {**bill, "fine_centavos": fine_rate, "daily_interest_centavos": daily}
+    total, fine, interest, error, late = price(bill, settlement, charge_from)
+    error = fault or error
+    if not error and not bill["late_terms_verified"]:
+        # The caller holds the bill lock. A failed lookup must not verify placeholder zeros.
+        conn.execute(
+            """UPDATE public.bills SET fine_centavos=%s, daily_interest_centavos=%s,
+                      late_terms_verified=true WHERE company_id=%s AND bill_id=%s""",
+            (fine_rate, daily, *identity),
+        )
     batch_id = draft.get("batch_id")
 
     # Keep the failed call's cost identity too. No known tariff means NULL, not free.

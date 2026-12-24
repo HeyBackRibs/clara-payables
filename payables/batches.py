@@ -134,7 +134,8 @@ def valid_binding(conn, b, *, before_send=False):
                 AND live.payee_document=q.payee_document AND live.due_date=q.due_date
                 AND live.amount_centavos=q.principal_centavos
                 AND live.daily_interest_centavos=q.daily_interest_centavos
-                AND (q.settlement_date<=q.due_date OR (
+                AND coalesce(q.charge_from,q.due_date)=public.boleto_charge_date(q.due_date,q.settlement_date)
+                AND (q.settlement_date<=coalesce(q.charge_from,q.due_date) OR (
                     coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
                     AND live.fine_centavos=q.fine_centavos))
             ))) IS TRUE)
@@ -552,7 +553,7 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
         or q["live"]["daily_interest_centavos"] != q["daily_interest_centavos"]
         or q["live"]["due_date"] != q["due_date"]
         or (
-            q["due_date"] < q["settlement_date"]
+            (q["charge_from"] or q["due_date"]) < q["settlement_date"]
             and q["live"]["fine_centavos"] != q["fine_centavos"]
         )
         for q in rows
@@ -812,7 +813,7 @@ def handle(conn, company, bid, op):
                     "INVALID_PAYEE_DATA",
                     "REGISTRY_TIMEOUT",
                     "PROVIDER_INTERNAL_ERROR",
-                    "LATE_TERMS_UNKNOWN",
+                    "DUE_CALENDAR_UNAVAILABLE",
                     "QUOTE_OUT_OF_RANGE",
                 )
             )
@@ -827,6 +828,7 @@ def handle(conn, company, bid, op):
             "EXECUTION_PAUSED_BY_FLAG",
             "SCHEDULING_DISABLED",
             "CALENDAR_UNAVAILABLE",
+            "DUE_CALENDAR_UNAVAILABLE",
             "BILL_UNAVAILABLE",
             "AMOUNT_CHANGED",
         ):

@@ -23,7 +23,7 @@ _MESSAGES = {
     "INVALID_PAYEE_DATA": "The registry could not verify the payee. Check the boleto with your supplier.",
     "AMOUNT_CHANGED": "The registry reports a different amount. Check the boleto before reviewing again.",
     "QUOTE_OUT_OF_RANGE": "The updated amount exceeds the supported range. Check the boleto.",
-    "LATE_TERMS_UNKNOWN": "Late charges are unverified. Confirm them with the supplier before authorizing this overdue boleto.",
+    "DUE_CALENDAR_UNAVAILABLE": "The provider calendar does not cover the due date. Restore the missing dates and review again.",
     "REGISTRY_TIMEOUT": "The registry did not respond. Retry Review to get a new quote.",
     "PROVIDER_INTERNAL_ERROR": "The registry is unavailable. Retry Review later.",
     "BILL_UNAVAILABLE": "This boleto is already awaiting approval, scheduled, in progress or settled.",
@@ -402,7 +402,7 @@ def capture(
             "INVALID_PAYEE_DATA": 409,
             "AMOUNT_CHANGED": 409,
             "QUOTE_OUT_OF_RANGE": 409,
-            "LATE_TERMS_UNKNOWN": 409,
+            "DUE_CALENDAR_UNAVAILABLE": 409,
             "REGISTRY_TIMEOUT": 504,
             "PROVIDER_INTERNAL_ERROR": 502,
         }.get(error, 400)

@@ -199,7 +199,8 @@ def _field(key, value, payload):
             "INVALID_APPROVER",
             "REQUESTER_INACTIVE",
             "SELF_APPROVAL",
-            "LATE_TERMS_UNKNOWN",
+            "DUE_CALENDAR_UNAVAILABLE",
+            "LATE_TERMS_UNKNOWN",  # Pre-migration receipts can still await publication.
             "QUOTE_OUT_OF_RANGE",
             "REGISTRY_TIMEOUT",
             *_VALIDATION.values(),

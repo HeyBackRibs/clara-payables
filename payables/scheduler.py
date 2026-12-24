@@ -127,7 +127,7 @@ def _deny(conn, members, batch, now, noon, reason, audit):
         "TERMS_CHANGED",
         "BILL_RECONCILIATION_REQUIRED",
         "QUOTE_OUT_OF_RANGE",
-        "LATE_TERMS_UNKNOWN",
+        "DUE_CALENDAR_UNAVAILABLE",
     ):
         reason = "AMOUNT_CHANGED"
     if batch and reason == "AMOUNT_CHANGED":
