@@ -84,11 +84,13 @@ def _released_morning():
 
 
 @pytest.mark.parametrize("hour", [8, 12])
-@pytest.mark.parametrize("guard", ["missed", "deactivated", "demoted"])
+@pytest.mark.parametrize("guard", ["missed", "deactivated", "demoted", "requester"])
 def test_slot_denied_before_reservation(run, db, sends, hour, guard):
     bid = _prepare_slot(run, hour)
     if guard == "missed":
         run.now = run.now.replace(minute=1)
+    elif guard == "requester":
+        db.execute("UPDATE users SET active=false WHERE user_id='demo-001'")
     elif guard == "deactivated":
         db.execute("UPDATE companies SET approver_user_id='backup'")
         db.execute("UPDATE users SET active=false WHERE user_id='demo-002'")
@@ -98,8 +100,14 @@ def test_slot_denied_before_reservation(run, db, sends, hour, guard):
     run_due(clock=lambda: run.now)
     assert sends == ([10210, 9790] if hour == 12 else [])
     assert _ledger(db) == (_released_morning() if hour == 12 else [])
+    assert db.execute("SELECT count(attempt_id) FROM payments").fetchone() == (
+        2 if hour == 12 else 0,
+    )
     if hour == 8:
-        reason = "SCHEDULE_WINDOW_MISSED" if guard == "missed" else "INVALID_APPROVER"
+        reason = {
+            "missed": "SCHEDULE_WINDOW_MISSED",
+            "requester": "REQUESTER_INACTIVE",
+        }.get(guard, "INVALID_APPROVER")
         assert (
             db.execute("""
             SELECT status,schedule_paused,rejection_code FROM payments
