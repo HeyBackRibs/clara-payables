@@ -78,6 +78,8 @@ def _members(conn, b):
     with conn.cursor(row_factory=dict_row) as cur:
         return cur.execute(
             """SELECT q.*, b.canonical_payment_code, b.type, b.source,
+                 (b.fine_ppm, b.daily_interest_ppm) IS DISTINCT FROM
+                 (q.fine_ppm, q.daily_interest_ppm) AS rates_changed,
                  coalesce(i.payee_name,b.payee_name) AS payee_name,
                  p.payment_id AS pid, p.status, p.rejection_code AS failure, p.settled_at_sp,
                  p.idempotency_key,p.schedule_paused
@@ -557,6 +559,8 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
         or q["live"]["daily_interest_centavos"] != q["daily_interest_centavos"]
         or q["live"]["due_date"] != q["due_date"]
         or q["pricing_version"] != 2
+        or not q["live"]["late_terms_verified"]
+        or q["rates_changed"]
         or q["live"]["fine_centavos"] != q["nominal_fine_centavos"]
         for q in rows
     )

@@ -81,6 +81,43 @@ def test_quote_amounts_must_match_adjusted_lateness(db: Connection) -> None:
             db.execute(QUOTE, (settlement, "2026-12-25", *terms))
 
 
+@pytest.mark.parametrize(
+    "verified",
+    [
+        pytest.param(False, id="linked-explicit-false", marks=pytest.mark.preflight),
+        pytest.param(None, id="typed-unlinked-null"),
+    ],
+)
+def test_zero_quote_in_grace_requires_verified_terms(
+    db: Connection, verified: bool | None
+) -> None:
+    if verified is None:
+        db.execute(
+            "UPDATE bills SET source='typed', installment_id=NULL WHERE bill_id='bill-1'"
+        )
+    db.execute(
+        """UPDATE bills SET late_terms_verified=%s, fine_centavos=0, daily_interest_centavos=0
+           WHERE bill_id='bill-1'""",
+        (verified,),
+    )
+    dates = ("2026-12-28", "2026-12-25")
+    success = (*dates, 0, 0, 0, 10001, None)
+    with pytest.raises(errors.CheckViolation), db.transaction():
+        db.execute(QUOTE, success)
+
+    db.execute(QUOTE, (*dates, None, 0, None, None, "REGISTRY_TIMEOUT"))
+    db.execute("UPDATE bills SET late_terms_verified=true WHERE bill_id='bill-1'")
+    db.execute(QUOTE, success)
+    assert db.execute("""
+        SELECT pricing_version, charge_from, rejection_code, nominal_fine_centavos,
+               daily_interest_centavos, fine_centavos, interest_centavos, quote_centavos
+        FROM registry_quotes WHERE payment_id='payment' ORDER BY rejection_code NULLS LAST
+    """).fetchall() == [
+        (2, date(2026, 12, 28), "REGISTRY_TIMEOUT", None, 0, None, None, None),
+        (2, date(2026, 12, 28), None, 0, 0, 0, 0, 10001),
+    ]
+
+
 def test_fixed_charge_overflow_is_a_quote_violation(db: Connection) -> None:
     maximum = 2**63 - 1
     for fine, daily in ((0, maximum), (maximum, 0)):

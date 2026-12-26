@@ -92,7 +92,15 @@ def _reserve(conn, fine, holiday_interest, saturday_interest, *, rates=(200, 3))
 
 def _release_batch(conn, now):
     batch = batches.lock_batch(conn, COMPANY, "legacy")
-    rows = batches._members(conn, batch)
+    # Build the reservation from columns that existed before the rate migration.
+    with conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute("""
+            SELECT q.*, b.canonical_payment_code, b.type, b.source,
+                   NULL AS pid, NULL AS idempotency_key
+            FROM registry_quotes q JOIN bills b USING (company_id, bill_id)
+            WHERE q.company_id='clara-demo' AND q.batch_id='legacy' AND NOT q.is_recheck
+            ORDER BY q.bill_id
+        """).fetchall()
     total, digest = weekly.reviewed_terms(rows, now.date())
     conn.execute(
         """UPDATE payment_batches SET total_centavos=%s, reviewed_terms_hash=%s
