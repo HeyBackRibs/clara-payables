@@ -18,21 +18,45 @@ def quotes_available(conn: Connection, company: str, bill_ids: list[str]) -> boo
     )
 
 
+_FINE_PPM = 20_000
+_DAILY_PPM = 330
+PRICING_VERSION = 2
+
+
+def _charge(principal: int, ppm: int, days: int = 1) -> int:
+    """Round once per component, with exact half-centavo ties going to even."""
+    whole, remainder = divmod(principal * ppm * days, 1_000_000)
+    return whole + (remainder > 500_000 or (remainder == 500_000 and whole % 2))
+
+
 def mock_terms(principal: int) -> tuple[int, int]:
-    """Synthetic issuer terms: 2% once and 0.033% per day, half-up per component."""
-    return (principal * 2 + 50) // 100, (principal * 33 + 50_000) // 100_000
+    """The nominal daily value is for display, not percentage accrual."""
+    return _charge(principal, _FINE_PPM), _charge(principal, _DAILY_PPM)
+
+
+def late_days(printed: date, settlement: date, grace: date) -> tuple[int, int]:
+    if settlement <= grace:
+        return 0, 0
+    return (settlement - grace).days, (settlement - printed).days
 
 
 def price(bill: dict, settlement: date, charge_from: date | None):
-    """Price the settlement without moving the printed due date or the weekly cohort."""
     if charge_from is None:
-        return None, None, None, "DUE_CALENDAR_UNAVAILABLE", None
-    late = max(0, (settlement - charge_from).days)
-    fine = bill["fine_centavos"] if late else 0
-    interest = bill["daily_interest_centavos"] * late
-    total = bill["amount_centavos"] + fine + interest
+        return None, None, None, "DUE_CALENDAR_UNAVAILABLE", None, None
+    principal = bill["amount_centavos"]
+    late, days = late_days(bill["due_date"], settlement, charge_from)
+    if not late:
+        fine = interest = 0
+    elif bill.get("daily_interest_ppm") is not None:
+        fine = _charge(principal, bill["fine_ppm"])
+        interest = _charge(principal, bill["daily_interest_ppm"], days)
+    else:
+        # Verified fixed cents (including zero) carry no recoverable percentage.
+        fine = bill["fine_centavos"]
+        interest = bill["daily_interest_centavos"] * days
+    total = principal + fine + interest
     error = "QUOTE_OUT_OF_RANGE" if total > 2**63 - 1 else None
-    return total, fine, interest, error, late
+    return total, fine, interest, error, late, days
 
 
 def quote(
@@ -47,26 +71,43 @@ def quote(
     bill = draft["bill"]
     identity = (company, bill["bill_id"])
     reviewed_id = draft.get("review_quote_id")
-    fault, charge_from, original_start = conn.execute(
-        """SELECT (SELECT rejection_code FROM public.mock_quote_failures
-                   WHERE company_id = %s AND bill_id = %s),
-                  public.boleto_charge_date(%s, %s),
-                  (SELECT coalesce(charge_from, due_date) FROM public.registry_quotes
-                   WHERE quote_id = %s AND company_id = %s AND bill_id = %s)""",
-        (*identity, bill["due_date"], settlement, reviewed_id, *identity),
+    fault, charge_from, fine_ppm, daily_ppm, old_grace, rates_changed = conn.execute(
+        """SELECT f.rejection_code, public.boleto_charge_date(b.due_date, %s),
+                  b.fine_ppm, b.daily_interest_ppm, q.charge_from,
+                  (q.pricing_version, q.fine_ppm, q.daily_interest_ppm, q.nominal_fine_centavos)
+                  IS DISTINCT FROM (%s, b.fine_ppm, b.daily_interest_ppm, b.fine_centavos)
+           FROM public.bills b
+           LEFT JOIN public.mock_quote_failures f USING (company_id, bill_id)
+           LEFT JOIN public.registry_quotes q ON q.quote_id=%s
+               AND q.company_id=b.company_id AND q.bill_id=b.bill_id
+           WHERE b.company_id=%s AND b.bill_id=%s""",
+        (settlement, PRICING_VERSION, reviewed_id, *identity),
     ).fetchone()
     if not bill["late_terms_verified"]:
-        fine_rate, daily = mock_terms(bill["amount_centavos"])
-        bill = {**bill, "fine_centavos": fine_rate, "daily_interest_centavos": daily}
-    total, fine, interest, error, late = price(bill, settlement, charge_from)
-    error = fault or error
-    if not error and reviewed_id is None and not bill["late_terms_verified"]:
-        # Only a new review may adopt rates. A recheck must not bless them for a retry.
-        conn.execute(
-            """UPDATE public.bills SET fine_centavos=%s, daily_interest_centavos=%s,
-                      late_terms_verified=true WHERE company_id=%s AND bill_id=%s""",
-            (fine_rate, daily, *identity),
+        fine_ppm, daily_ppm = _FINE_PPM, _DAILY_PPM
+        bill["fine_centavos"], bill["daily_interest_centavos"] = mock_terms(
+            bill["amount_centavos"]
         )
+    bill["fine_ppm"], bill["daily_interest_ppm"] = fine_ppm, daily_ppm
+    total, fine, interest, error, late, days = price(bill, settlement, charge_from)
+    error = fault or error
+    if not error and not bill["late_terms_verified"]:
+        if reviewed_id is not None:
+            # A recheck must never adopt replacement terms on behalf of a signer.
+            error = "AMOUNT_CHANGED"
+        else:
+            conn.execute(
+                """UPDATE public.bills SET fine_centavos=%s, daily_interest_centavos=%s,
+                          fine_ppm=%s, daily_interest_ppm=%s, late_terms_verified=true
+                   WHERE company_id=%s AND bill_id=%s""",
+                (
+                    bill["fine_centavos"],
+                    bill["daily_interest_centavos"],
+                    fine_ppm,
+                    daily_ppm,
+                    *identity,
+                ),
+            )
     batch_id = draft.get("batch_id")
 
     # Keep the failed call's cost identity too. No known tariff means NULL, not free.
@@ -76,8 +117,10 @@ def quote(
            (quote_id, company_id, bill_id, payment_id, quoted_at_sp, requested_date,
             settlement_date, is_scheduled, rail, payee_document, due_date, principal_centavos,
             daily_interest_centavos, fine_centavos, interest_centavos, quote_centavos, rejection_code,
-            batch_id, draft_id, is_recheck)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            batch_id, draft_id, is_recheck, pricing_version, nominal_fine_centavos,
+            fine_ppm, daily_interest_ppm)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, %s, %s, %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s, %s, %s, %s)""",
         (
             quote_id,
             *identity,
@@ -97,6 +140,10 @@ def quote(
             batch_id,
             draft["draft_id"] if batch_id is not None else None,
             draft.get("is_recheck", False),
+            PRICING_VERSION,
+            bill["fine_centavos"],
+            fine_ppm,
+            daily_ppm,
         ),
     )
     if error == "ALREADY_PAID_ELSEWHERE":
@@ -126,6 +173,12 @@ def quote(
         "cutoff_rolled": settlement != requested,
         "is_scheduled": scheduled,
         "days_late": late,
+        "interest_days": days,
+        "effective_due_date": charge_from.isoformat(),
+        "pricing_version": PRICING_VERSION,
+        "nominal_fine_centavos": bill["fine_centavos"],
+        "fine_ppm": fine_ppm,
+        "daily_interest_ppm": daily_ppm,
         "principal_centavos": bill["amount_centavos"],
         "fine_centavos": fine,
         "daily_interest_centavos": bill["daily_interest_centavos"],
@@ -133,8 +186,5 @@ def quote(
         "quote_centavos": total,
     }
     if reviewed_id is not None:
-        # A zero applied fine or interest can conceal a different nominal rate or date.
-        result["terms_changed"] = (
-            not bill["late_terms_verified"] or original_start != charge_from
-        )
+        result["terms_changed"] = rates_changed or old_grace != charge_from
     return result

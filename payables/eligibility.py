@@ -30,7 +30,7 @@ _WEEK = sql.SQL("""
     SELECT b.bill_id, b.type, b.source, b.canonical_payment_code, b.duplicate,
            coalesce(inv.payee_name, b.payee_name) AS payee_name,
            b.payee_document, b.amount_centavos, b.due_date,
-           b.fine_centavos, b.daily_interest_centavos,
+           b.fine_centavos, b.daily_interest_centavos, b.fine_ppm, b.daily_interest_ppm,
            coalesce(b.late_terms_verified, b.installment_id IS NOT NULL) AS late_terms_verified,
            EXISTS (SELECT FROM public.bill_external_settlements e
                    WHERE e.company_id = b.company_id AND e.bill_id = b.bill_id) AS external,

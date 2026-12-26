@@ -65,6 +65,11 @@ def reviewed_terms(members, settlement):
             q["daily_interest_centavos"],
             q["interest_centavos"],
             q["quote_centavos"],
+            q.get("pricing_version"),
+            str(q.get("effective_due_date") or q.get("charge_from")),
+            q.get("nominal_fine_centavos"),
+            q.get("fine_ppm"),
+            q.get("daily_interest_ppm"),
         )
         for q in members
     )
@@ -462,7 +467,8 @@ def _saved(conn, company, user, start, now, choices):
         rows = cur.execute(
             """SELECT q.bill_id, q.due_date, q.payee_document, q.principal_centavos,
                  q.fine_centavos, q.daily_interest_centavos, q.interest_centavos, q.quote_centavos,
-                 q.rejection_code, coalesce(q.charge_from, q.due_date) AS charge_from,
+                 q.rejection_code, q.charge_from, q.pricing_version, q.nominal_fine_centavos,
+                 q.fine_ppm, q.daily_interest_ppm, q.settlement_date,
                  public.boleto_charge_date(q.due_date, q.settlement_date) AS current_charge_from
             FROM registry_quotes q
             WHERE q.company_id=%s AND q.batch_id=%s AND NOT q.is_recheck""",
@@ -486,6 +492,10 @@ def _saved(conn, company, user, start, now, choices):
     for q in rows:
         bid = q["bill_id"]
         q["message"] = _MESSAGES.get(q["rejection_code"])
+        if q["pricing_version"] == registry.PRICING_VERSION and not q["rejection_code"]:
+            q["days_late"], q["interest_days"] = registry.late_days(
+                q["due_date"], q["settlement_date"], q["charge_from"]
+            )
         quotes[bid] = q
         bill = choices.get(bid)
         # This refusal itself excludes the bill. Its siblings' prices are still useful.
@@ -497,8 +507,12 @@ def _saved(conn, company, user, start, now, choices):
             stale = (
                 q["payee_document"] != bill["payee_document"]
                 or q["due_date"] != bill["due_date"]
+                or q["pricing_version"] != registry.PRICING_VERSION
                 or q["charge_from"] != q["current_charge_from"]
                 or not bill["late_terms_verified"]
+                or q["fine_ppm"] != bill["fine_ppm"]
+                or q["daily_interest_ppm"] != bill["daily_interest_ppm"]
+                or q["nominal_fine_centavos"] != bill["fine_centavos"]
                 or q["daily_interest_centavos"] != bill["daily_interest_centavos"]
                 or registry.price(bill, effective, q["charge_from"])[:4]
                 != (

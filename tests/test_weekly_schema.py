@@ -5,6 +5,9 @@ from psycopg import Connection, errors
 @pytest.fixture(autouse=True)
 def workspace(db: Connection) -> None:
     db.execute("""
+        INSERT INTO provider_calendar (business_date, is_business_day, business_open_time,
+            business_close_time, boleto_cutoff_time, timezone)
+        VALUES ('2026-06-01', true, '08:00', '18:00', '17:00', 'America/Sao_Paulo');
         INSERT INTO companies (company_id, name, document_cnpj, segment, size, user_count,
             approval_rule, pays_by_file_other_bank, daily_limit_centavos, balance_centavos)
         SELECT id, id, '00000000000000', 'retail', 'small', 1, 'none', false, 10000, 0

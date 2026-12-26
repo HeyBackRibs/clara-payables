@@ -40,9 +40,9 @@ def _paid_once(db, sends, pid, principal, fine, interest, total):
 @pytest.mark.parametrize(
     "code, due, pay_day, days_late, verified, fine, daily, interest, total",
     [
-        (TYPED, "2026-12-24", 28, 4, False, 40, 1, 4, 2043),
+        (TYPED, "2026-12-24", 28, 4, False, 40, 1, 3, 2042),
         (TYPED, "2026-12-24", 28, 4, True, 0, 0, 0, 1999),
-        (EARLIER, "2026-12-10", 24, 14, False, 40, 1, 14, 2053),
+        (EARLIER, "2026-12-10", 24, 14, False, 40, 1, 9, 2048),
     ],
 )
 def test_overdue_typed_boleto_pays_registry_terms_once(
@@ -76,6 +76,9 @@ def test_overdue_typed_boleto_pays_registry_terms_once(
     assert (forged.status_code, forged.json["error"]) == (400, "INVALID_FORM")
     quote = run.post(QUOTE, **review).json
     assert (quote["days_late"], quote["quote_centavos"]) == (days_late, str(total))
+    assert (quote["fine_ppm"], quote["daily_interest_ppm"]) == (
+        (None, None) if verified else (20000, 330)
+    )
     assert db.execute(
         """SELECT late_terms_verified, fine_centavos, daily_interest_centavos
            FROM bills WHERE bill_id=%s""",
@@ -115,7 +118,10 @@ def saturday_approval(run, db, sends):
                   q.due_date::text, q.charge_from::text, q.settlement_date::text,
                   q.fine_centavos, q.interest_centavos, q.quote_centavos
            FROM bills b JOIN registry_quotes q USING (company_id, bill_id)
-           WHERE q.batch_id=%s AND NOT q.is_recheck""",
+           WHERE q.batch_id=%s AND NOT q.is_recheck
+             AND b.fine_ppm=20000 AND b.daily_interest_ppm=330
+             AND q.fine_ppm=b.fine_ppm AND q.daily_interest_ppm=b.daily_interest_ppm
+             AND q.nominal_fine_centavos=200 AND q.pricing_version=2""",
         (bid,),
     ).fetchall() == [
         ("upload", 200, 3, "2026-12-26", "2026-12-28", "2026-12-28", 0, 0, 10001)

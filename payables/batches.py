@@ -134,10 +134,12 @@ def valid_binding(conn, b, *, before_send=False):
                 AND live.payee_document=q.payee_document AND live.due_date=q.due_date
                 AND live.amount_centavos=q.principal_centavos
                 AND coalesce(live.late_terms_verified, live.installment_id IS NOT NULL)
+                AND q.pricing_version=2
                 AND live.daily_interest_centavos=q.daily_interest_centavos
-                AND coalesce(q.charge_from,q.due_date)=public.boleto_charge_date(q.due_date,q.settlement_date)
-                AND (q.settlement_date<=coalesce(q.charge_from,q.due_date)
-                    OR live.fine_centavos=q.fine_centavos)
+                AND live.fine_centavos=q.nominal_fine_centavos
+                AND live.fine_ppm IS NOT DISTINCT FROM q.fine_ppm
+                AND live.daily_interest_ppm IS NOT DISTINCT FROM q.daily_interest_ppm
+                AND q.charge_from=public.boleto_charge_date(q.due_date,q.settlement_date)
             ))) IS TRUE)
         FROM payments p JOIN payment_batches b USING (company_id,batch_id)
         JOIN bills live USING (company_id,bill_id)
@@ -554,10 +556,8 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
         q["live"]["payee_document"] != q["payee_document"]
         or q["live"]["daily_interest_centavos"] != q["daily_interest_centavos"]
         or q["live"]["due_date"] != q["due_date"]
-        or (
-            (q["charge_from"] or q["due_date"]) < q["settlement_date"]
-            and q["live"]["fine_centavos"] != q["fine_centavos"]
-        )
+        or q["pricing_version"] != 2
+        or q["live"]["fine_centavos"] != q["nominal_fine_centavos"]
         for q in rows
     )
     if changed or (not confirming and action == "submit"):
