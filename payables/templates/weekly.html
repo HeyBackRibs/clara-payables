@@ -1,6 +1,17 @@
 {% macro day(value) -%}
   <time datetime="{{ value }}">{{ value.strftime('%d/%m/%Y') }}</time>
 {%- endmacro %}
+{% macro days(count) -%}
+  {{ count }} {{ 'day' if count == 1 else 'days' }}
+{%- endmacro %}
+{% macro daily_rate(quote) -%}
+  {% if quote.daily_interest_ppm is none -%}
+    {{ quote.daily_interest_centavos|brl }}
+  {%- else -%}
+    {% set digits = '%05d'|format(quote.daily_interest_ppm) -%}
+    {{ (digits[:-4] ~ '.' ~ digits[-4:]).rstrip('0').rstrip('.') }}%
+  {%- endif %}
+{%- endmacro %}
 {% macro payee(bill) -%}
   <strong>{{ bill.payee_name or 'Payee not listed' }}</strong>
   <span>{{ bill.payee_document|document }} · {{ bill.source|capitalize }}</span>
@@ -95,6 +106,10 @@
                     <strong>{{ quote.quote_centavos|brl }}</strong>
                     <span class="charge">Fine {{ quote.fine_centavos|brl }}</span>
                     <span class="charge">Interest {{ quote.interest_centavos|brl }}</span>
+                    {% if quote.pricing_version == 2 %}
+                      <span class="charge">Grace through {{ day(quote.charge_from) }} · {{ days(quote.days_late) }} late</span>
+                      <span class="charge">{{ days(quote.interest_days) }} of interest at {{ daily_rate(quote) }} per day</span>
+                    {% endif %}
                   </div>
                 {% endif %}
               </td>

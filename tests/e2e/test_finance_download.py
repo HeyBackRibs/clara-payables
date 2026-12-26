@@ -7,32 +7,62 @@ from tests.e2e.test_payments import _confirm
 
 
 @pytest.mark.parametrize(
-    "code,due,late,fine,interest,total,centavos",
+    "code,due,grace,pay,late,interest_days,fine,interest,total,centavos",
     [
         (
             "00190000330000000000000000000000116700000001999",
             24,
+            24,
+            28,
+            4,
             4,
             "0,40",
-            "0,04",
-            "20,43",
-            "2043",
+            "0,03",
+            "20,42",
+            "2042",
         ),
         (
             "00190000330000000000000000000000716720000010001",
             26,
+            28,
+            28,
+            0,
             0,
             "0,00",
             "0,00",
             "100,01",
             "10001",
         ),
+        (
+            "00190000330000000000000000000000716720000010001",
+            26,
+            28,
+            29,
+            1,
+            3,
+            "2,00",
+            "0,10",
+            "102,11",
+            "10211",
+        ),
     ],
 )
 def test_new_boleto_to_finance_csv(
-    site, db, registry_sends, code, due, late, fine, interest, total, centavos
+    site,
+    db,
+    registry_sends,
+    code,
+    due,
+    grace,
+    pay,
+    late,
+    interest_days,
+    fine,
+    interest,
+    total,
+    centavos,
 ):
-    site.now = site.now.replace(day=28)
+    site.now = site.now.replace(day=pay)
     db.execute("""UPDATE global_flags SET ap_payment_execution_enabled=true;
         UPDATE companies SET ap_payment_execution_enabled=true,approval_rule='none',approver_user_id=NULL""")
     db.commit()
@@ -46,9 +76,13 @@ def test_new_boleto_to_finance_csv(
     editor.get_by_label("CNPJ or CPF").fill("00000000000004")
     editor.get_by_label("Due date").fill(f"2026-12-{due}")
     editor.get_by_role("button", name="Save & review").click()
-    expect(page.locator("#quote-date")).to_have_text("28/12/2026")
+    expect(page.locator("#quote-date")).to_have_text(f"{pay}/12/2026")
     expect(page.locator("#quote-due")).to_have_text(f"{due}/12/2026")
-    expect(page.locator("#quote-rate")).to_contain_text(f"{late} days late")
+    expect(page.locator("#quote-grace")).to_have_text(f"{grace}/12/2026")
+    lateness = "1 day late" if late == 1 else f"{late} days late"
+    expect(page.locator("#quote-rate")).to_have_text(
+        f"{lateness} · {interest_days} days of interest at 0.033% per day"
+    )
     for field, amount in [
         ("quote-fine", fine),
         ("quote-interest", interest),
@@ -77,5 +111,17 @@ def test_new_boleto_to_finance_csv(
         "CONFIRMED_PAID",
     ]
     assert {row["registry_quote_centavos"] for row in rows} == {centavos}
+    for row in rows:
+        assert row["pricing_version"] == "2"
+        assert row["due_date"] == f"2026-12-{due}"
+        assert row["effective_due_date"] == f"2026-12-{grace}"
+        assert row["settlement_date"] == f"2026-12-{pay}"
+        assert row["days_late"] == str(late)
+        assert row["interest_days"] == str(interest_days)
+        assert row["fine_ppm"] == "20000"
+        assert row["daily_interest_ppm"] == "330"
+        assert row["nominal_fine_centavos"] == row["daily_interest_centavos"] == ""
+        assert row["interest_centavos"] == str(int(interest.replace(",", "")))
+        assert row["fine_centavos"] == str(int(fine.replace(",", "")))
     assert len({row["attempt_id"] for row in rows}) == 1
     assert registry_sends == ["POST"]
