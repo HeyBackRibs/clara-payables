@@ -1,6 +1,6 @@
 import pytest
 
-from tests.batches.test_charge_upgrade import _open_code
+from tests.batches.test_charge_upgrade import _open_code, _open_saturday
 
 TYPED = "00190000330000000000000000000000116700000001999"
 EARLIER = "00190000330000000000000000000000516560000001999"
@@ -170,13 +170,6 @@ def test_uploaded_saturday_bill_settles_on_time_in_printed_week_run(
         result = run.confirm(bid, form).json
         assert (result["status"], result["paid_centavos"]) == ("SETTLED", "10001")
     _paid_once(db, sends, pid, 10001, 0, 0, 10001)
-
-
-def _open_saturday(db):
-    db.execute("""UPDATE provider_calendar SET is_business_day=true,
-                  business_open_time='08:00', business_close_time='18:00',
-                  boleto_cutoff_time='17:00' WHERE business_date='2026-12-26'""")
-    db.commit()
 
 
 @pytest.mark.parametrize("pending", [False, True], ids=["submit", "approve"])

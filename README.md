@@ -44,8 +44,11 @@ each attempt, not just its final status. Match by payment, batch, bill and
 attempt IDs or the same SHA-256 key fingerprint used in reporting. Amounts
 are integer centavos and timestamps carry the São Paulo offset. The export
 distinguishes late days from interest days and shows the pricing version,
-grace date and exact rates (parts per million) or fixed charges. Empty
-fields mean not recorded, not zero. `OTHER` marks an unrecognized status,
+grace date and exact rates (parts per million) or fixed charges. For an
+`AMOUNT_CHANGED` refusal, Finance sees replacement terms only when the log
+identifies that exact quote. Otherwise the terms stay blank and the original
+logged amounts remain visible. Empty fields mean unknown, not zero.
+`OTHER` marks an unrecognized status,
 outcome or rejection; `ref:` identifies a fingerprint of a nonstandard
 legacy ID. The file excludes raw payment instructions, idempotency keys
 and payee documents. Downloading it never
@@ -223,7 +226,8 @@ exact rates, then rounds the fine and the **total** interest separately
 to centavos, with exact ties going to even. For example, R$ 19,99 paid
 14 days late costs R$ 20,48, not R$ 20,53. Existing verified fixed
 charges, including zero, take precedence. A failed lookup never verifies
-charges.
+charges. Individual and weekly reviews show the contractual fine (a rate
+or fixed amount) separately from the fine applied to that payment date.
 
 The printed due date determines the weekly selection. If it falls on a
 closed day, payment is on time through the first provider business day

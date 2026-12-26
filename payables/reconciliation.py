@@ -63,7 +63,9 @@ def download(conn: Connection, company: str) -> Response:
            FROM public.reconciliation_logs l
            LEFT JOIN public.payments p USING (company_id, bill_id, payment_id)
            LEFT JOIN public.registry_quotes q ON q.company_id=l.company_id AND q.bill_id=l.bill_id
-                AND q.quote_id=coalesce(l.changed_quote_id,p.review_quote_id)
+                -- Equal amounts do not identify the grace date or rates of a refused recheck.
+                AND q.quote_id=CASE WHEN l.rejection_code='AMOUNT_CHANGED' THEN l.changed_quote_id
+                                    ELSE p.review_quote_id END
                 AND q.quote_centavos=l.registry_quote_centavos
                 AND q.fine_centavos=l.fine_centavos AND q.interest_centavos=l.interest_centavos
            -- Before grace dates were recorded, quotes accrued from the printed date.

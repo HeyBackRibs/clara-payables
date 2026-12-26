@@ -6,7 +6,7 @@ from threading import Barrier
 import pytest
 from flask.testing import FlaskClient
 from psycopg import Connection
-from psycopg.errors import CheckViolation
+from psycopg.errors import CheckViolation, LockNotAvailable
 
 from payables.app import create_app
 from payables.db import connect
@@ -168,6 +168,79 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
     ):
         with pytest.raises(CheckViolation), db.transaction():
             db.execute(statement)
+    _assert_review_only(db)
+
+
+@pytest.mark.preflight
+def test_quote_holds_grace_calendar_through_insert_and_rechecks_equal_total(
+    client: FlaskClient, db: Connection, saved: dict, wait_for_blocked
+) -> None:
+    client.application.config["QUOTE_CLOCK"] = lambda: datetime(
+        2026, 12, 24, 15, tzinfo=UTC
+    )
+    form = {**NOW, "draft_id": saved["draft_id"]}
+    close_due = """
+        UPDATE provider_calendar SET is_business_day=false, business_open_time=NULL,
+            business_close_time=NULL, boleto_cutoff_time=NULL WHERE business_date='2026-12-21'
+    """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.transaction():
+            # Allow the pricing SELECT, but stop the INSERT before its grace trigger.
+            db.execute("LOCK TABLE registry_quotes IN SHARE MODE")
+            pending = pool.submit(client.post, QUOTE, data=form)
+            pid = wait_for_blocked(pending, db.info.backend_pid)
+            assert db.execute(
+                """SELECT relation::regclass::text, mode, granted FROM pg_locks
+                   WHERE pid=%s AND (
+                       (relation='registry_quotes'::regclass AND NOT granted)
+                       OR (relation='provider_calendar'::regclass AND mode='ShareLock'))
+                   ORDER BY granted""",
+                (pid,),
+            ).fetchall() == [
+                ("registry_quotes", "RowExclusiveLock", False),
+                ("provider_calendar", "ShareLock", True),
+            ]
+            with pytest.raises(LockNotAvailable), db.transaction():
+                db.execute("SET LOCAL lock_timeout = '100ms'")
+                db.execute(close_due)
+        first = pending.result(timeout=5)
+    assert first.status_code == 200
+    path = f"/payments/{saved['payment_id']}"
+    challenge = client.post(
+        f"{path}/code",
+        data={**CSRF, "action": "submit", "quote_id": first.json["quote_id"]},
+    )
+    assert challenge.status_code == 200
+    with db.transaction():
+        db.execute(close_due)
+    denied = client.post(
+        f"{path}/confirm",
+        data={
+            **CSRF,
+            "action": "submit",
+            "challenge_id": challenge.json["challenge_id"],
+            "code": challenge.json["mock_code"],
+        },
+    )
+    assert (denied.status_code, denied.json["error"]) == (409, "TERMS_CHANGED")
+    second = client.post(QUOTE, data=form)
+    assert second.status_code == 200
+
+    # Grace moved, but both late quotes accrue from the same printed date.
+    for response, grace, late in ((first, "2026-12-21", 3), (second, "2026-12-22", 2)):
+        quote = response.json
+        assert (quote["effective_due_date"], quote["days_late"]) == (grace, late)
+        assert (quote["interest_days"], quote["quote_centavos"]) == (3, "10210")
+    assert db.execute(
+        """SELECT CASE WHEN quote_id=%s THEN 'first' WHEN quote_id=%s THEN 'second'
+                       ELSE 'recheck' END, charge_from::text, interest_centavos, quote_centavos
+           FROM registry_quotes ORDER BY 1""",
+        (first.json["quote_id"], second.json["quote_id"]),
+    ).fetchall() == [
+        ("first", "2026-12-21", 9, 10210),
+        ("recheck", "2026-12-22", 9, 10210),
+        ("second", "2026-12-22", 9, 10210),
+    ]
     _assert_review_only(db)
 
 

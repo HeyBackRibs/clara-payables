@@ -1,8 +1,11 @@
+import csv
 from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 
 import pytest
 from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from payables import (
@@ -49,27 +52,30 @@ def legacy(_cluster, request):
         _cluster.execute("DROP DATABASE payables_charge_upgrade WITH (FORCE)")
 
 
-def _reserve(conn, fine, holiday_interest, saturday_interest):
+def _reserve(conn, fine, holiday_interest, saturday_interest, *, rates=(200, 3)):
     conn.execute("""
         UPDATE global_flags SET ap_payment_execution_enabled=true;
         UPDATE companies SET ap_payment_execution_enabled=true, approval_rule='none',
             approver_user_id=NULL, daily_limit_centavos=21000;
         INSERT INTO ledger_entries VALUES ('top-up','clara-demo',NULL,'FUNDING',1000,21000,
             '2026-12-28 09:00 America/Sao_Paulo');
-        INSERT INTO bills (company_id,bill_id,type,source,payment_code,canonical_payment_code,
-            due_date,amount_centavos,fine_centavos,daily_interest_centavos,payee_name,
-            payee_document,late_terms_verified)
-        SELECT 'clara-demo',id,'boleto','typed',code,code,due,10001,200,3,'Gráfica Ipê',
-            '00000000000004',true FROM (VALUES
-            ('holiday','00190000330000000000000000000000116710000010001',DATE '2026-12-25'),
-            ('saturday','00190000330000000000000000000000716720000010001',DATE '2026-12-26')
-        ) AS old(id,code,due);
         INSERT INTO payment_batches (company_id,batch_id,batch_idempotency_key,request_id,
             payload_hash,week_start,requested_date,effective_settlement_date,requester_user_id,
             status,item_count,total_centavos)
         VALUES ('clara-demo','legacy','batch-key',gen_random_uuid(),'review','2026-12-21',
             '2026-12-28','2026-12-28','demo-001','DRAFT',2,NULL);
     """)
+    conn.execute(
+        """INSERT INTO bills (company_id,bill_id,type,source,payment_code,canonical_payment_code,
+            due_date,amount_centavos,fine_centavos,daily_interest_centavos,payee_name,
+            payee_document,late_terms_verified)
+        SELECT 'clara-demo',id,'boleto','typed',code,code,due,10001,%s,%s,'Gráfica Ipê',
+            '00000000000004',true FROM (VALUES
+            ('holiday','00190000330000000000000000000000116710000010001',DATE '2026-12-25'),
+            ('saturday','00190000330000000000000000000000716720000010001',DATE '2026-12-26')
+        ) AS old(id,code,due)""",
+        rates,
+    )
     conn.execute(
         """INSERT INTO registry_quotes (quote_id,company_id,batch_id,bill_id,draft_id,quoted_at_sp,
             requested_date,settlement_date,is_scheduled,rail,payee_document,due_date,
@@ -242,6 +248,86 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
     assert conn.execute("""
         SELECT authorization_invalidated_at_sp IS NOT NULL FROM payment_batches
     """).fetchone() == (True,)
+
+
+def _open_saturday(db):
+    db.execute("""UPDATE provider_calendar SET is_business_day=true,
+                  business_open_time='08:00', business_close_time='18:00',
+                  boleto_cutoff_time='17:00' WHERE business_date='2026-12-26'""")
+    db.commit()
+
+
+@pytest.mark.parametrize("legacy", ["033"], indirect=True)
+@pytest.mark.parametrize("linked", [False, True], ids=["032", "v2"])
+def test_csv_requires_explicit_quote_for_equal_total_calendar_refusal(legacy, linked):
+    conn, dsn = legacy
+    with conn.transaction():
+        if linked:
+            db.migrate(conn)
+        holiday, saturday = _reserve(conn, 0, 0, 0, rates=(0, 0))
+
+    _open_saturday(conn)
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        p = dispatch.lock(conn, COMPANY, saturday.payment_id, batch_id="legacy")
+        # Both schemas calculate grace on insert, even when every charge is zero.
+        fresh = cur.execute(
+            """INSERT INTO registry_quotes (quote_id,company_id,batch_id,bill_id,draft_id,
+                quoted_at_sp,requested_date,settlement_date,is_scheduled,rail,payee_document,
+                due_date,principal_centavos,fine_centavos,daily_interest_centavos,
+                interest_centavos,quote_centavos,is_recheck)
+            SELECT gen_random_uuid(),company_id,batch_id,bill_id,draft_id,%s,requested_date,
+                settlement_date,is_scheduled,rail,payee_document,due_date,principal_centavos,
+                fine_centavos,daily_interest_centavos,interest_centavos,quote_centavos,true
+            FROM registry_quotes WHERE quote_id=%s RETURNING *""",
+            (NOW, p["review_quote_id"]),
+        ).fetchone()
+        assert conn.execute("""
+            SELECT charge_from::text, settlement_date-charge_from, quote_centavos
+            FROM registry_quotes WHERE bill_id='saturday' ORDER BY is_recheck
+        """).fetchall() == [("2026-12-28", 0, 10001), ("2026-12-26", 2, 10001)]
+        dispatch.fence(conn, p, NOW, "AMOUNT_CHANGED", fresh if linked else None)
+        dispatch.finish(conn, p, NOW, "AMOUNT_CHANGED")
+
+    with conn.transaction():
+        db.migrate(conn)
+    response = Run(conn, dsn).login("admin").get("/account/reconciliation.csv")
+    assert response.status_code == 200
+    rows = list(csv.DictReader(StringIO(response.text)))
+
+    assert len(rows) == 4
+    for claim in (holiday, saturday):
+        review, refusal = [r for r in rows if r["payment_id"] == claim.payment_id]
+        assert review["status"] == "CLAIM_ACQUIRED"
+        assert review["effective_due_date"] == "2026-12-28"
+        assert review["days_late"] == review["interest_days"] == "0"
+        assert refusal["status"] == "DEFINITIVE_FAILED"
+        assert refusal["rejection_code"] == "AMOUNT_CHANGED"
+        assert (
+            refusal["registry_quote_centavos"]
+            == refusal["principal_centavos"]
+            == "10001"
+        )
+        assert refusal["fine_centavos"] == refusal["interest_centavos"] == "0"
+        if linked and claim == saturday:
+            assert refusal["effective_due_date"] == "2026-12-26"
+            assert refusal["days_late"] == refusal["interest_days"] == "2"
+            assert refusal["daily_interest_centavos"] == "0"
+        else:
+            assert not any(
+                refusal[key]
+                for key in (
+                    "pricing_version",
+                    "due_date",
+                    "effective_due_date",
+                    "settlement_date",
+                    "days_late",
+                    "interest_days",
+                    "fine_ppm",
+                    "daily_interest_ppm",
+                    "nominal_fine_centavos",
+                    "daily_interest_centavos",
+                )
+            )
 
 
 def _accept_timeout(conn, dsn, first):

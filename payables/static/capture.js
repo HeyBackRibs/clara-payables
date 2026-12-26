@@ -123,6 +123,8 @@
       ? `${formatDate(result.requested_date)} was ${result.is_scheduled ? 'a closed day' : 'outside the provider’s payment window'}. The quote uses the next business day in São Paulo.`
       : '';
     find('quote-principal').textContent = brl(result.principal_centavos);
+    find('quote-contract-fine').textContent = result.pricing_version !== 2 ? 'Unavailable'
+      : result.fine_ppm === null ? brl(result.nominal_fine_centavos) : percent(result.fine_ppm);
     find('quote-fine').textContent = brl(result.fine_centavos);
     find('quote-interest').textContent = brl(result.interest_centavos);
     const rate = result.daily_interest_ppm === null

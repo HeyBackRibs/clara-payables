@@ -1,29 +1,30 @@
 import pytest
 from flask import session
 
-from payables import approvals, dispatch, reservation
+from payables import approvals, authorization, dispatch, reservation
 from payables.adapter import local_registry
 from payables.db import connect
 from payables.scheduler import run_due
-from tests.batches.test_charge_payment import QUOTE, SATURDAY, _open_saturday, _save
+from tests.batches.test_charge_payment import QUOTE, SATURDAY, _save
+from tests.batches.test_charge_upgrade import _open_saturday
 
 HOLIDAY = "00190000330000000000000000000000116710000010001"
 
 
-def _review(run, code, due, *, zero_rates_db=None, **timing):
+def _review(run, code, due, *, fixed_daily=None, **timing):
     run.policy("none")
     draft = run.post("/drafts").json["draft_id"]
     assert run.post(f"/drafts/{draft}/lookup", payment_code=code).status_code == 200
     saved = _save(run, draft, code, "100,01", due)
     pid = saved["payment_id"]
     settlement, total = "2026-12-29", "10214" if code == HOLIDAY else "10211"
-    if zero_rates_db is not None:
-        zero_rates_db.execute(
+    if fixed_daily is not None:
+        run.db.execute(
             """UPDATE bills SET late_terms_verified=true, fine_centavos=0,
-                      daily_interest_centavos=0 WHERE bill_id=%s""",
-            (saved["bill_id"],),
+                      daily_interest_centavos=%s WHERE bill_id=%s""",
+            (fixed_daily, saved["bill_id"]),
         )
-        zero_rates_db.commit()
+        run.db.commit()
         settlement, total = "2026-12-28", "10001"
     quote = run.post(QUOTE, draft_id=draft, canonical_payment_code=code, **timing).json
     assert quote["settlement_date"] == settlement
@@ -108,14 +109,46 @@ def _reserve(run, database_url, pid, form):
         return claim
 
 
-def test_equal_total_rate_drift_between_dispatch_and_acceptance(run, db, database_url):
-    run.now = run.now.replace(day=29)
-    pid, form = _review(run, SATURDAY, "2026-12-26", timing="now")
+@pytest.mark.parametrize(
+    "day,fixed_daily,total,old_terms,new_terms",
+    [
+        (28, 3, 10001, (None, 3), (None, 4)),
+        (29, None, 10211, (330, 3), (331, 3)),
+    ],
+    ids=["fixed-within-grace", "percentage-after-grace"],
+)
+def test_equal_total_rate_drift_between_dispatch_and_acceptance(
+    run, db, database_url, day, fixed_daily, total, old_terms, new_terms
+):
+    run.now = run.now.replace(day=day)
+    pid, form = _review(
+        run, SATURDAY, "2026-12-26", fixed_daily=fixed_daily, timing="now"
+    )
     claim = _reserve(run, database_url, pid, form)
     with run.app.app_context(), connect(database_url) as conn:
         payload, stopped = dispatch.start(conn, "clara-demo", claim)
-        assert not stopped and payload["amount_centavos"] == 10211
-    _change_rate(db)
+        assert not stopped and payload["amount_centavos"] == total
+    if fixed_daily is None:
+        _change_rate(db)
+    else:
+        db.execute(
+            """UPDATE bills SET daily_interest_centavos=4
+               WHERE bill_id=(SELECT bill_id FROM payments WHERE payment_id=%s)""",
+            (pid,),
+        )
+        db.commit()
+
+    # Check the registry's verdict independently of the adapter's amount comparisons.
+    with db.transaction(force_rollback=True):
+        payment = dispatch.lock(db, "clara-demo", pid)
+        bill = authorization.eligible_bill(db, payment)
+        audit = {}
+        authorization.check_terms(db, payment, "pay", bill, run.now, audit)
+        fresh = authorization.requote(
+            db, payment, bill, payment["requester_user_id"], run.now, audit["version"]
+        )
+        assert fresh["quote_centavos"] == total
+        assert fresh["terms_changed"] is True
     registry = local_registry(database_url, "clara-demo", run.app.config["QUOTE_CLOCK"])
     for _ in range(2):
         response = registry.post(
@@ -131,16 +164,16 @@ def test_equal_total_rate_drift_between_dispatch_and_acceptance(run, db, databas
     assert db.execute("""
         SELECT entry_type,amount_centavos FROM ledger_entries
         WHERE payment_id IS NOT NULL ORDER BY entry_type
-    """).fetchall() == [("HOLD", 10211), ("RELEASE", 10211)]
+    """).fetchall() == [("HOLD", total), ("RELEASE", total)]
     assert db.execute("""
-        SELECT l.status,q.daily_interest_ppm,q.quote_centavos
+        SELECT l.status,q.daily_interest_ppm,q.daily_interest_centavos,q.quote_centavos
         FROM reconciliation_logs l JOIN payments p USING (company_id,payment_id)
         JOIN registry_quotes q ON q.quote_id=coalesce(l.changed_quote_id,p.review_quote_id)
         ORDER BY l.status
     """).fetchall() == [
-        ("CLAIM_ACQUIRED", 330, 10211),
-        ("DEFINITIVE_FAILED", 331, 10211),
-        ("DISPATCH_STARTED", 330, 10211),
+        ("CLAIM_ACQUIRED", *old_terms, total),
+        ("DEFINITIVE_FAILED", *new_terms, total),
+        ("DISPATCH_STARTED", *old_terms, total),
     ]
 
 
@@ -166,7 +199,7 @@ def test_terms_change_after_reservation_fences_once(
 ):
     run.now = run.now.replace(day=day)
     pid, form = _review(
-        run, code, due, zero_rates_db=db if zero_rates else None, timing="now"
+        run, code, due, fixed_daily=0 if zero_rates else None, timing="now"
     )
     claim = _reserve(run, database_url, pid, form)
     change(db)

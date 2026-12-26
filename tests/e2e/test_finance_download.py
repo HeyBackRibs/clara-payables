@@ -6,6 +6,34 @@ from playwright.sync_api import expect
 from tests.e2e.test_payments import _confirm
 
 
+@pytest.mark.parametrize("day,applied", [(21, "R$ 0,00"), (24, "R$ 2,00")])
+def test_refresh_shows_new_fine_terms_for_same_applied_amount(site, db, day, applied):
+    site.now = site.now.replace(day=day)
+    site.login("operator")
+    page = site.page
+    page.get_by_role("button", name="New Payment").click()
+    page.get_by_label("Identifier").fill(
+        "00090000010000000000000000000018616670000010001"
+    )
+    page.get_by_role("button", name="Check code").click()
+    expect(page.get_by_label("Payee name")).to_have_value("Papelaria Demo")
+    page.get_by_role("button", name="Save & review").click()
+    contract = page.locator("#quote-contract-fine")
+    expect(contract).to_be_visible()
+    expect(contract).to_have_text("R$ 2,00")
+    expect(page.locator("#quote-fine")).to_have_text(applied)
+    for ppm, rate in [(20000, "2%"), (20001, "2.0001%")]:
+        db.execute(
+            """UPDATE bills SET late_terms_verified=true, fine_ppm=%s, daily_interest_ppm=330
+               WHERE bill_id='bill-1'""",
+            (ppm,),
+        )
+        db.commit()
+        page.get_by_role("button", name="Refresh quote").click()
+        expect(contract).to_have_text(rate)
+        expect(page.locator("#quote-fine")).to_have_text(applied)
+
+
 @pytest.mark.parametrize(
     "code,due,grace,pay,late,interest_days,fine,interest,total,centavos",
     [
@@ -95,6 +123,7 @@ def test_new_boleto_to_finance_csv(
     expect(page.locator("#quote-grace")).to_have_text(
         "Not needed for early payment" if pay < due else f"{grace}/12/2026"
     )
+    expect(page.locator("#quote-contract-fine")).to_have_text("2%")
     lateness = "1 day late" if late == 1 else f"{late} days late"
     expect(page.locator("#quote-rate")).to_have_text(
         f"{lateness} · {interest_days} days of interest at 0.033% per day"

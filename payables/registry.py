@@ -74,8 +74,10 @@ def quote(
     fault, charge_from, fine_ppm, daily_ppm, old_grace, rates_changed = conn.execute(
         """SELECT f.rejection_code, public.boleto_charge_date(b.due_date, %s),
                   b.fine_ppm, b.daily_interest_ppm, q.charge_from,
-                  (q.pricing_version, q.fine_ppm, q.daily_interest_ppm, q.nominal_fine_centavos)
-                  IS DISTINCT FROM (%s, b.fine_ppm, b.daily_interest_ppm, b.fine_centavos)
+                  (q.pricing_version, q.fine_ppm, q.daily_interest_ppm,
+                   q.nominal_fine_centavos, q.daily_interest_centavos)
+                  IS DISTINCT FROM (%s, b.fine_ppm, b.daily_interest_ppm,
+                                    b.fine_centavos, b.daily_interest_centavos)
            FROM public.bills b
            LEFT JOIN public.mock_quote_failures f USING (company_id, bill_id)
            LEFT JOIN public.registry_quotes q ON q.quote_id=%s
