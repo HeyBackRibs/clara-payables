@@ -748,9 +748,9 @@ def test_recover_cli_skips_legacy_and_foreign_claims(db, recover_cli):
         INSERT INTO users (company_id, user_id, email, role, password_hash)
         VALUES ('foreign', 'operator', 'operator@other.test', 'operator', 'disabled');
         INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
-            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document)
+            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document, late_terms_verified)
         SELECT 'foreign', bill_id, type, source, payment_code, canonical_payment_code,
-            due_date, amount_centavos, 0, 0, payee_document FROM bills WHERE bill_id='dashboard-3';
+            due_date, amount_centavos, 0, 0, payee_document, true FROM bills WHERE bill_id='dashboard-3';
         INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id, idempotency_key,
             payload_hash, amount_centavos, rail, entry_channel, status, attempt_id, dispatch_state,
             dispatch_owner_id, dispatch_lease_expires_at_sp, approval_rule_snapshot, submitted_at_sp,

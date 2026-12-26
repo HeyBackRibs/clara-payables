@@ -34,10 +34,14 @@ BEGIN
     NEW.charge_from := public.boleto_charge_date(NEW.due_date, NEW.settlement_date);
     IF NEW.rejection_code IS NULL THEN
         SELECT due_date, amount_centavos, fine_centavos, daily_interest_centavos,
-               fine_ppm, daily_interest_ppm INTO bill
+               fine_ppm, daily_interest_ppm,
+               coalesce(late_terms_verified, installment_id IS NOT NULL) AS verified INTO bill
         FROM public.bills WHERE company_id = NEW.company_id AND bill_id = NEW.bill_id FOR SHARE;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'Missing quote bill' USING ERRCODE = '23503';
+        END IF;
+        IF NOT bill.verified THEN
+            RAISE EXCEPTION 'Unverified boleto terms' USING ERRCODE = '23514';
         END IF;
         NEW.nominal_fine_centavos := coalesce(NEW.nominal_fine_centavos, bill.fine_centavos);
         IF (NEW.due_date, NEW.principal_centavos, NEW.nominal_fine_centavos,
