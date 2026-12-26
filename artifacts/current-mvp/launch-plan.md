@@ -111,7 +111,9 @@ Use the [instrumentation definitions](instrumentation-spec.md). Evaluate safety 
 
 **Restart:** The operator reviews paused work and reschedules or cancels schedules after schedule disablement. Recheck flags, approval, locks, balance, daily limits, quotes and calendar before release. Reserve all selected obligations atomically or none. Return stored progress for identical replays; reject changed payloads under old keys.
 
-Use same-day dispatch through the inclusive business-day cutoff. Roll later or non-business dates forward and re-quote. Block missing settlement dates with `CALENDAR_UNAVAILABLE` and missing charge dates with `DUE_CALENDAR_UNAVAILABLE`. Invalidate stale batch authorization on membership, total or term changes. Close drifted attempts with `AMOUNT_CHANGED` and release confirmed unsent holds. Require fresh submission OTP and any distinct approver's fresh OTP. Never allow self-approval.
+Use same-day dispatch through the inclusive business-day cutoff. Roll later or non-business dates forward and re-quote. Block missing settlement dates with `CALENDAR_UNAVAILABLE` and missing charge dates with `DUE_CALENDAR_UNAVAILABLE`. Invalidate unsent authorizations on membership, total or term changes. Include changes to effective due date, settlement date, rates, fixed charges or pricing version even at equal totals. Close provably unsent drifted attempts with `AMOUNT_CHANGED` and release each hold once. Require fresh submission OTP and any distinct approver's fresh OTP. Never allow self-approval.
+
+After migration 033, require fresh review for unsent legacy quotes. Reconcile pre-032 and 032 sends against their original quotes and keys. Never reprice or resend uncertain payments.
 
 Retry only definitive eligible failures. Exclude unknown, externally settled and previously paid bills. Link replacements with `supersedes_payment_id`, fresh keys, quotes, authorization and holds. Reuse unchanged authorization only for the scheduled retry below. Mark exhausted retries `FAILED`.
 
