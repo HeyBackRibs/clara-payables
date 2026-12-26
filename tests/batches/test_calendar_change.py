@@ -5,8 +5,46 @@ import pytest
 from payables.calendar import SP
 from payables.scheduler import run_due
 from payables.seed import seed
-from tests.batches.test_charge_payment import QUOTE, _paid_once, _save
+from tests.batches.test_charge_payment import QUOTE, SATURDAY, TYPED, _paid_once, _save
 from tests.batches.test_charge_upgrade import _open_code
+
+
+def test_early_weekly_batch_settles_once_without_future_calendar(run, db, sends):
+    db.execute("""
+        UPDATE global_flags SET ap_scheduled_payments_enabled=true;
+        UPDATE companies SET ap_scheduled_payments_enabled=true;
+    """)
+    run.policy("none")
+    run.now = run.now.replace(day=23)
+    bills = []
+    for code, amount, due in (
+        (TYPED, "19,99", "2026-12-24"),
+        (SATURDAY, "100,01", "2026-12-26"),
+    ):
+        draft = run.post("/drafts").json["draft_id"]
+        assert run.post(f"/drafts/{draft}/lookup", payment_code=code).status_code == 200
+        bills.append(_save(run, draft, code, amount, due)["bill_id"])
+    bid = run.review(bills, requested="2026-12-24")
+    assert run.confirm(bid, run.code(bid)).json["status"] == "SCHEDULED"
+    assert not sends
+
+    db.execute("DELETE FROM provider_calendar WHERE business_date > '2026-12-24'")
+    db.commit()
+    run.now = run.now.replace(day=24, hour=8)
+    for _ in range(2):
+        run_due(clock=lambda: run.now)
+        assert run.client.get(f"/batches/{bid}").json["status"] == "SETTLED"
+        assert sorted(sends) == [1999, 10001]
+        assert db.execute(
+            """SELECT p.status, p.schedule_paused, q.charge_from::text, l.amount_centavos
+               FROM payments p JOIN registry_quotes q ON q.quote_id=p.review_quote_id
+               JOIN ledger_entries l ON l.payment_id=p.payment_id
+               WHERE p.batch_id=%s AND l.entry_type='DEBIT' ORDER BY l.amount_centavos""",
+            (bid,),
+        ).fetchall() == [
+            ("PAID", False, "2026-12-24", 1999),
+            ("PAID", False, "2026-12-26", 10001),
+        ]
 
 
 @pytest.fixture

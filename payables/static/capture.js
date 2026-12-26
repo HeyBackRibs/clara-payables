@@ -114,7 +114,8 @@
   function displayQuote(result) {
     find('quote-payee').textContent = `${result.payee_name || 'Payee not listed'} · ${result.payee_document}`;
     find('quote-due').textContent = formatDate(result.due_date);
-    find('quote-grace').textContent = formatDate(result.effective_due_date);
+    find('quote-grace').textContent = result.settlement_date < result.due_date
+      ? 'Not needed for early payment' : formatDate(result.effective_due_date);
     find('quote-date').textContent = formatDate(result.settlement_date);
     const rollover = find('quote-rollover');
     rollover.hidden = !result.cutoff_rolled;

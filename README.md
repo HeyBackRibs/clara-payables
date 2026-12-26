@@ -232,12 +232,17 @@ after it. For example, a boleto due Friday 25 or Saturday 26 December
 Only then does interest count from the **printed** date, including closed
 days. With the mock percentages, R$ 100,01 costs **R$ 102,14** for the
 Friday bill (four interest days) or **R$ 102,11** for Saturday (three).
-Missing provider dates block the quote (`DUE_CALENDAR_UNAVAILABLE`).
+Missing provider dates needed to establish lateness block the quote
+(`DUE_CALENDAR_UNAVAILABLE`). A payment on or before the printed date
+needs no future grace calendar. Its recorded no-charge boundary is the
+printed date. Settlement still requires a valid provider business day.
 
 Before upgrading, stop the web server and workers, back up the database
 and run `uv run python -m payables init`. Restart all processes on the
 same version. Migration 033 leaves historical quotes untouched. It never
-infers percentages from old rounded amounts. Review unsent payments
+infers percentages from old rounded amounts. For example, a verified
+R$ 2,00 fine and R$ 0,03 daily charge on the Friday example yield
+R$ 102,13, not the percentage-based R$ 102,14. Review unsent payments
 again if the pricing version, grace date or terms change, even at the
 same total. One stale boleto blocks all unsent members of its batch.
 Keep the original quote and key for accepted payments, including

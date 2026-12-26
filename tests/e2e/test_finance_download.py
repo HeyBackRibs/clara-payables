@@ -24,6 +24,18 @@ from tests.e2e.test_payments import _confirm
         (
             "00190000330000000000000000000000716720000010001",
             26,
+            26,
+            24,
+            0,
+            0,
+            "0,00",
+            "0,00",
+            "100,01",
+            "10001",
+        ),
+        (
+            "00190000330000000000000000000000716720000010001",
+            26,
             28,
             28,
             0,
@@ -65,6 +77,8 @@ def test_new_boleto_to_finance_csv(
     site.now = site.now.replace(day=pay)
     db.execute("""UPDATE global_flags SET ap_payment_execution_enabled=true;
         UPDATE companies SET ap_payment_execution_enabled=true,approval_rule='none',approver_user_id=NULL""")
+    if pay < due:
+        db.execute("DELETE FROM provider_calendar WHERE business_date > '2026-12-24'")
     db.commit()
     site.login("operator")
     page = site.page
@@ -78,7 +92,9 @@ def test_new_boleto_to_finance_csv(
     editor.get_by_role("button", name="Save & review").click()
     expect(page.locator("#quote-date")).to_have_text(f"{pay}/12/2026")
     expect(page.locator("#quote-due")).to_have_text(f"{due}/12/2026")
-    expect(page.locator("#quote-grace")).to_have_text(f"{grace}/12/2026")
+    expect(page.locator("#quote-grace")).to_have_text(
+        "Not needed for early payment" if pay < due else f"{grace}/12/2026"
+    )
     lateness = "1 day late" if late == 1 else f"{late} days late"
     expect(page.locator("#quote-rate")).to_have_text(
         f"{lateness} · {interest_days} days of interest at 0.033% per day"

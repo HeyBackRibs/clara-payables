@@ -1,5 +1,7 @@
 import pytest
 
+from tests.batches.test_charge_upgrade import _open_code
+
 TYPED = "00190000330000000000000000000000116700000001999"
 EARLIER = "00190000330000000000000000000000516560000001999"
 SATURDAY = "00190000330000000000000000000000716720000010001"
@@ -84,7 +86,32 @@ def test_overdue_typed_boleto_pays_registry_terms_once(
            FROM bills WHERE bill_id=%s""",
         (saved["bill_id"],),
     ).fetchone() == (True, fine, daily)
-    pid = saved["payment_id"]
+    _confirm_twice(run, db, sends, saved["payment_id"], quote, fine, interest, total)
+
+
+def test_early_typed_boleto_pays_without_future_calendar(run, db, sends):
+    db.execute("DELETE FROM provider_calendar WHERE business_date > '2026-12-24'")
+    run.policy("none")
+    code = _open_code(1)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=code)
+    assert lookup.json["bill"] is None
+    due = "2027-01-10"
+    saved = _save(run, draft, code, "19,99", due)
+    response = run.post(
+        QUOTE, draft_id=draft, canonical_payment_code=code, timing="now"
+    )
+    assert response.status_code == 200, response.text
+    quote = response.json
+    assert quote["settlement_date"] == "2026-12-24"
+    assert quote["effective_due_date"] == due
+    assert quote["days_late"] == quote["interest_days"] == 0
+    assert quote["fine_centavos"] == quote["interest_centavos"] == "0"
+    assert quote["quote_centavos"] == "1999"
+    _confirm_twice(run, db, sends, saved["payment_id"], quote, 0, 0, 1999)
+
+
+def _confirm_twice(run, db, sends, pid, quote, fine, interest, total):
     otp = run.post(
         f"/payments/{pid}/code", action="submit", quote_id=quote["quote_id"]
     ).json

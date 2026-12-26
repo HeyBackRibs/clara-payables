@@ -34,7 +34,6 @@ def test_closed_due_dates_freeze_first_open_day_only(db: Connection) -> None:
     for due, accrued in (("2026-12-25", 12), ("2026-12-26", 9)):
         db.execute("UPDATE bills SET due_date = %s WHERE bill_id = 'bill-1'", (due,))
         for settlement, fine, interest, total in (
-            ("2026-12-25", 0, 0, 10001),
             ("2026-12-28", 0, 0, 10001),
             ("2026-12-29", 200, accrued, 10201 + accrued),
         ):
@@ -49,13 +48,13 @@ def test_closed_due_dates_freeze_first_open_day_only(db: Connection) -> None:
     assert db.execute("""
         SELECT boleto_charge_date('2026-12-26', '2026-12-25'),
                boleto_charge_date('2026-12-26', '2026-12-26')
-    """).fetchone() == (None, None)
+    """).fetchone() == (date(2026, 12, 26), date(2026, 12, 26))
 
 
 def test_unusable_calendar_cannot_be_skipped_or_overridden(db: Connection) -> None:
     assert db.execute("""
         SELECT boleto_charge_date('2026-12-25', '2026-12-27')
-    """).fetchone() == (date(2026, 12, 28),)
+    """).fetchone() == (None,)
     for change in (
         "DELETE FROM provider_calendar WHERE business_date = '2026-12-26'",
         "UPDATE provider_calendar SET boleto_cutoff_time = '24:00' WHERE business_date = '2026-12-28'",

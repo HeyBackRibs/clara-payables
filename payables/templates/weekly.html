@@ -107,7 +107,7 @@
                     <span class="charge">Fine {{ quote.fine_centavos|brl }}</span>
                     <span class="charge">Interest {{ quote.interest_centavos|brl }}</span>
                     {% if quote.pricing_version == 2 %}
-                      <span class="charge">Grace through {{ day(quote.charge_from) }} · {{ days(quote.days_late) }} late</span>
+                      <span class="charge">{% if quote.settlement_date < quote.due_date %}Early payment{% else %}Grace through {{ day(quote.charge_from) }}{% endif %} · {{ days(quote.days_late) }} late</span>
                       <span class="charge">{{ days(quote.interest_days) }} of interest at {{ daily_rate(quote) }} per day</span>
                     {% endif %}
                   </div>

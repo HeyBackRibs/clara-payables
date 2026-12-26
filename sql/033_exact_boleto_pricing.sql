@@ -1,31 +1,4 @@
--- Grace depends on the printed date's calendar, even for an early payment.
-CREATE OR REPLACE FUNCTION public.boleto_charge_date(printed date, settlement date)
-RETURNS date LANGUAGE plpgsql STABLE STRICT AS $$
-DECLARE
-    candidate date := printed;
-    day_row public.provider_calendar%ROWTYPE;
-BEGIN
-    IF NOT isfinite(printed) OR NOT isfinite(settlement) THEN
-        RETURN NULL;
-    END IF;
-    LOOP
-        SELECT * INTO day_row FROM public.provider_calendar WHERE business_date = candidate;
-        IF NOT FOUND OR day_row.timezone IS DISTINCT FROM 'America/Sao_Paulo'
-            OR day_row.boleto_cutoff_time = time '24:00' THEN
-            RETURN NULL;
-        END IF;
-        IF day_row.is_business_day THEN
-            IF day_row.boleto_cutoff_time IS NOT NULL
-                AND day_row.business_open_time < day_row.business_close_time
-                AND day_row.business_close_time < time '24:00' THEN
-                RETURN candidate;
-            END IF;
-            RETURN NULL;
-        END IF;
-        candidate := candidate + 1;
-    END LOOP;
-END;
-$$;
+-- Retain 032's grace boundary: an early payment never needs future calendar coverage.
 
 -- Round a nonnegative rate once over its entire accrual period, ties to even.
 CREATE FUNCTION public.boleto_rate_centavos(principal bigint, ppm integer, days integer DEFAULT 1)
@@ -82,6 +55,7 @@ ALTER TABLE public.registry_quotes
     ALTER COLUMN pricing_version SET DEFAULT 2,
     ADD CONSTRAINT boleto_quote_amounts CHECK (
         pricing_version IS NOT DISTINCT FROM 2
+        AND isfinite(due_date) AND isfinite(settlement_date)
         AND (fine_ppm IS NULL) = (daily_interest_ppm IS NULL)
         AND CASE WHEN rejection_code IS NULL THEN
             charge_from IS NOT NULL AND quote_centavos IS NOT NULL
