@@ -20,7 +20,7 @@
 
 | Mock request | Input and result |
 | --- | --- |
-| `POST /mock-registry/boletos/quote` | Send the boleto and payment date. Return principal plus the registry’s one-time fine and daily interest only for calendar days after the first provider business day on or after the printed due date (REQ-006), or a refusal or failure. |
+| `POST /mock-registry/boletos/quote` | Send the boleto and payment date. Quote principal alone through the first provider business day on or after the printed due date. For later settlement, add one fine and interest for all calendar days since the printed date (REQ-006). Return a refusal or failure if the registry cannot quote. |
 | `POST /mock-registry/boletos/pay` | Send the boleto, payment date, approved amount and per-boleto idempotency key. Return the payment result or error for that boleto. |
 | `GET /mock-registry/boletos/status/{idempotency_key}` | Look up the original payment result by key. Resolve uncertain outcomes before retrying. |
 
