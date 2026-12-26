@@ -21,6 +21,30 @@ def _review_week(site):
     return page
 
 
+def test_weekly_review_distinguishes_contract_and_applied_fines(site, db):
+    db.execute("""UPDATE bills SET late_terms_verified=true, fine_ppm=20000, daily_interest_ppm=330
+                  WHERE bill_id='bill-1';
+                  UPDATE bills SET fine_centavos=123 WHERE bill_id='bill-2'""")
+    db.commit()
+    page = _review_week(site)
+    paper = page.get_by_role("row").filter(has_text="Papelaria Demo")
+    packaging = page.get_by_role("row").filter(has_text="Embalagens Demo")
+    expect(paper.get_by_text("Contract fine: 2%", exact=True)).to_be_visible()
+    expect(paper).to_contain_text("Fine R$ 2,00")
+    expect(packaging).to_contain_text("Contract fine: R$ 1,23")
+    expect(packaging).to_contain_text("Fine R$ 0,00")
+
+    db.execute("""UPDATE bills SET fine_ppm=20001 WHERE bill_id='bill-1';
+                  UPDATE bills SET late_terms_verified=true, fine_ppm=20000, daily_interest_ppm=330,
+                    fine_centavos=196, daily_interest_centavos=3 WHERE bill_id='bill-2'""")
+    db.commit()
+    page.get_by_role("button", name="Review", exact=True).click()
+    expect(paper.get_by_text("Contract fine: 2.0001%", exact=True)).to_be_visible()
+    expect(paper).to_contain_text("Fine R$ 2,00")
+    expect(packaging).to_contain_text("Contract fine: 2%")
+    expect(packaging).to_contain_text("Fine R$ 0,00")
+
+
 @pytest.mark.usefixtures("stage_zero")
 def test_weekly_preview_with_execution_off_and_cutoff_rollover(site):
     site.now = site.now.replace(hour=17)

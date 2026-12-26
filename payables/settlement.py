@@ -47,6 +47,15 @@ def attempted(conn, p, now):
     )
 
 
+_LOG_SQL = """INSERT INTO reconciliation_logs
+    (log_id, company_id, bill_id, payment_id, batch_id, attempt_id, idempotency_key,
+     attempt_number, registry_quote_centavos, principal_centavos, fine_centavos,
+     interest_centavos, status, provider_outcome, rejection_code, created_at_sp, settled_at_sp{})
+    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s{})"""
+_LOG_REVIEW = _LOG_SQL.format("", "")
+_LOG_DRIFT = _LOG_SQL.format(", changed_quote_id", ", %s")
+
+
 def _append(conn, p, now, status, provider, error, settled, quote):
     log_id = str(uuid4())
     if quote is None:
@@ -59,33 +68,29 @@ def _append(conn, p, now, status, provider, error, settled, quote):
     else:
         total, principal = quote["quote_centavos"], quote["principal_centavos"]
         fine, interest = quote["fine_centavos"], quote["interest_centavos"]
-    conn.execute(
-        """INSERT INTO reconciliation_logs
-           (log_id, company_id, bill_id, payment_id, batch_id, attempt_id, idempotency_key,
-            attempt_number, registry_quote_centavos, principal_centavos, fine_centavos,
-            interest_centavos, status, provider_outcome, rejection_code, created_at_sp,
-            settled_at_sp, clearing_cogs_centavos)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL)""",
-        (
-            log_id,
-            p["company_id"],
-            p["bill_id"],
-            p["payment_id"],
-            p["batch_id"],
-            p["attempt_id"],
-            p["idempotency_key"],
-            p["attempt_number"],
-            total,
-            principal,
-            fine,
-            interest,
-            status,
-            provider,
-            error,
-            now,
-            settled,
-        ),
+    fields = (
+        log_id,
+        p["company_id"],
+        p["bill_id"],
+        p["payment_id"],
+        p["batch_id"],
+        p["attempt_id"],
+        p["idempotency_key"],
+        p["attempt_number"],
+        total,
+        principal,
+        fine,
+        interest,
+        status,
+        provider,
+        error,
+        now,
+        settled,
     )
+    if quote is None:
+        conn.execute(_LOG_REVIEW, fields)
+    else:
+        conn.execute(_LOG_DRIFT, (*fields, quote["quote_id"]))
     return log_id, status, total
 
 

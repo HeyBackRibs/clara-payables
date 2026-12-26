@@ -34,10 +34,14 @@ def _failed_unsent(db, bid, total):
 
 
 @pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("equal_total", [False, True])
 def test_later_boleto_changes_before_first_acceptance(
-    run, db, database_url, reserved, sends, started
+    run, db, database_url, reserved, sends, started, equal_total
 ):
-    # Both are overdue on the next provider business day. Change only the second fine.
+    # Both are overdue. One ppm rounds to zero even over the entire four-day period.
+    if equal_total:
+        db.execute("""UPDATE bills SET late_terms_verified=true,
+            fine_ppm=0, daily_interest_ppm=0 WHERE bill_id='bill-2'""")
     run.now += timedelta(days=1)
     db.execute("UPDATE companies SET daily_limit_centavos=20012")
     db.execute(
@@ -55,7 +59,10 @@ def test_later_boleto_changes_before_first_acceptance(
                     conn, "clara-demo", first, batch_id=bid
                 )
                 assert not stopped
-        db.execute("UPDATE bills SET fine_centavos=1 WHERE bill_id='bill-2'")
+        if equal_total:
+            db.execute("UPDATE bills SET daily_interest_ppm=1 WHERE bill_id='bill-2'")
+        else:
+            db.execute("UPDATE bills SET fine_centavos=1 WHERE bill_id='bill-2'")
         db.commit()
         if started:
             registry.post(

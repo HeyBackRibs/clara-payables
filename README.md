@@ -42,8 +42,13 @@ For Finance, sign in as **Admin** and open **Digital Account → Overview →
 Download reconciliation CSV**. The download includes each observation of
 each attempt, not just its final status. Match by payment, batch, bill and
 attempt IDs or the same SHA-256 key fingerprint used in reporting. Amounts
-are integer centavos and timestamps carry the São Paulo offset. Empty
-fields mean not recorded, not zero. `OTHER` marks an unrecognized status,
+are integer centavos and timestamps carry the São Paulo offset. The export
+distinguishes late days from interest days and shows the pricing version,
+grace date and exact rates (parts per million) or fixed charges. For an
+`AMOUNT_CHANGED` refusal, Finance sees replacement terms only when the log
+identifies that exact quote. Otherwise the terms stay blank and the original
+logged amounts remain visible. Empty fields mean unknown, not zero.
+`OTHER` marks an unrecognized status,
 outcome or rejection; `ref:` identifies a fingerprint of a nonstandard
 legacy ID. The file excludes raw payment instructions, idempotency keys
 and payee documents. Downloading it never
@@ -209,29 +214,49 @@ demo company. Verify existing rows as well as gaps against your provider:
 the supplied 31 December row is **open until 17:00 São Paulo**, not closed.
 On a business day, the cutoff is
 inclusive. After it or on a closed day the quote uses the next business
-day. Interest counts calendar days, including weekends. The sample XML
-settling on 24 December costs R$ 100,01 plus R$ 2,00 once and three
-days of R$ 0,03 interest: **R$ 102,10**.
+day. The seeded sample XML carries fixed charges. Settling it on
+24 December costs R$ 100,01 plus R$ 2,00 once and three days of
+R$ 0,03 interest: **R$ 102,10**.
 
 This is the [REQ-006](artifacts/current-mvp/prd.md#canonical-requirements-registry-frozen-ids)
 mock formula, not a live bank tariff. At the first successful review of
 a new typed or uploaded boleto, the mock registry supplies a one-time
-fine of 2% and daily interest of 0.033% of principal. Each is rounded
-half up to the nearest centavo before accrual. An existing verified rate,
-including zero, takes precedence. A failed lookup never verifies charges.
+fine of 2% and daily interest of 0.033% of principal. It stores those
+exact rates, then rounds the fine and the **total** interest separately
+to centavos, with exact ties going to even. For example, R$ 19,99 paid
+14 days late costs R$ 20,48, not R$ 20,53. Existing verified fixed
+charges, including zero, take precedence. A failed lookup never verifies
+charges. Individual and weekly reviews show the contractual fine (a rate
+or fixed amount) separately from the fine applied to that payment date.
 
 The printed due date determines the weekly selection. If it falls on a
 closed day, payment is on time through the first provider business day
 after it. For example, a boleto due Friday 25 or Saturday 26 December
-2026 incurs no charges on Monday 28. Tuesday 29 is one day late. After
-that grace period, count all calendar days. Missing provider dates
-needed to establish lateness block the quote (`DUE_CALENDAR_UNAVAILABLE`).
+2026 incurs no charges on Monday 28. Tuesday 29 is one day late.
+Only then does interest count from the **printed** date, including closed
+days. With the mock percentages, R$ 100,01 costs **R$ 102,14** for the
+Friday bill (four interest days) or **R$ 102,11** for Saturday (three).
+Missing provider dates needed to establish lateness block the quote
+(`DUE_CALENDAR_UNAVAILABLE`). A payment on or before the printed date
+needs no future grace calendar. Its recorded no-charge boundary is the
+printed date. Settlement still requires a valid provider business day.
 
-When upgrading, keep the original quote and key for accepted payments,
-including timeouts. Never send them again. Review unsent payments again
-if their rates are still unverified, even when the total stays the same.
-One such boleto blocks every unsent member of its batch. A changed
-charge date also invalidates a saved weekly review.
+Before upgrading, stop the web server and workers, back up the database
+and run `uv run python -m payables init`. Restart all processes on the
+same version. Migration 033 leaves historical quotes untouched. It never
+infers percentages from old rounded amounts. For example, a verified
+R$ 2,00 fine and R$ 0,03 daily charge on the Friday example yield
+R$ 102,13, not the percentage-based R$ 102,14. Review unsent payments
+again if the pricing version, grace date or terms change, even at the
+same total. One stale boleto blocks all unsent members of its batch.
+Keep the original quote and key for accepted payments, including
+timeouts. Reconcile them without sending again. To stop new sends,
+turn off execution and continue reconciling outstanding holds.
+
+With the private `bills.csv`, `payments.csv` and `provider_calendar.csv`
+in `data/`, run `uv run pytest -q -s tests/replay_pricing.py` to
+compare each successful Clara cobrança settlement to the registry formula.
+The replay uses a disposable database and prints aggregate differences only.
 
 For failure testing, run this on a disposable database before reviewing
 the sample draft:

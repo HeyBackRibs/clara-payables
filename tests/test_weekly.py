@@ -27,6 +27,11 @@ def test_review_binding_requires_all_quotes_and_distinguishes_equal_totals():
         "payee_document": "1",
         "principal_centavos": 10001,
         "due_date": "2026-12-21",
+        "effective_due_date": "2026-12-21",
+        "pricing_version": 2,
+        "nominal_fine_centavos": 200,
+        "fine_ppm": None,
+        "daily_interest_ppm": None,
         "fine_centavos": 200,
         "daily_interest_centavos": 3,
         "interest_centavos": 9,
@@ -39,6 +44,10 @@ def test_review_binding_requires_all_quotes_and_distinguishes_equal_totals():
     for change in (
         {"bill_id": "c"},
         {"payee_document": "3"},
+        {"pricing_version": None},
+        {"effective_due_date": "2026-12-22"},
+        {"fine_ppm": 20000, "daily_interest_ppm": 330},
+        {"nominal_fine_centavos": 201},
         {"fine_centavos": 197, "daily_interest_centavos": 4, "interest_centavos": 12},
     ):
         assert reviewed_terms([first, {**second, **change}], day)[1] != digest

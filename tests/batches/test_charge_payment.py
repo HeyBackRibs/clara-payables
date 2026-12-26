@@ -1,5 +1,8 @@
 import pytest
 
+from tests.batches.test_charge_upgrade import _open_code, _open_saturday
+from tests.batches.test_outcomes import _blocked
+
 TYPED = "00190000330000000000000000000000116700000001999"
 EARLIER = "00190000330000000000000000000000516560000001999"
 SATURDAY = "00190000330000000000000000000000716720000010001"
@@ -40,9 +43,9 @@ def _paid_once(db, sends, pid, principal, fine, interest, total):
 @pytest.mark.parametrize(
     "code, due, pay_day, days_late, verified, fine, daily, interest, total",
     [
-        (TYPED, "2026-12-24", 28, 4, False, 40, 1, 4, 2043),
+        (TYPED, "2026-12-24", 28, 4, False, 40, 1, 3, 2042),
         (TYPED, "2026-12-24", 28, 4, True, 0, 0, 0, 1999),
-        (EARLIER, "2026-12-10", 24, 14, False, 40, 1, 14, 2053),
+        (EARLIER, "2026-12-10", 24, 14, False, 40, 1, 9, 2048),
     ],
 )
 def test_overdue_typed_boleto_pays_registry_terms_once(
@@ -76,12 +79,40 @@ def test_overdue_typed_boleto_pays_registry_terms_once(
     assert (forged.status_code, forged.json["error"]) == (400, "INVALID_FORM")
     quote = run.post(QUOTE, **review).json
     assert (quote["days_late"], quote["quote_centavos"]) == (days_late, str(total))
+    assert (quote["fine_ppm"], quote["daily_interest_ppm"]) == (
+        (None, None) if verified else (20000, 330)
+    )
     assert db.execute(
         """SELECT late_terms_verified, fine_centavos, daily_interest_centavos
            FROM bills WHERE bill_id=%s""",
         (saved["bill_id"],),
     ).fetchone() == (True, fine, daily)
-    pid = saved["payment_id"]
+    _confirm_twice(run, db, sends, saved["payment_id"], quote, fine, interest, total)
+
+
+def test_early_typed_boleto_pays_without_future_calendar(run, db, sends):
+    db.execute("DELETE FROM provider_calendar WHERE business_date > '2026-12-24'")
+    run.policy("none")
+    code = _open_code(1)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=code)
+    assert lookup.json["bill"] is None
+    due = "2027-01-10"
+    saved = _save(run, draft, code, "19,99", due)
+    response = run.post(
+        QUOTE, draft_id=draft, canonical_payment_code=code, timing="now"
+    )
+    assert response.status_code == 200, response.text
+    quote = response.json
+    assert quote["settlement_date"] == "2026-12-24"
+    assert quote["effective_due_date"] == due
+    assert quote["days_late"] == quote["interest_days"] == 0
+    assert quote["fine_centavos"] == quote["interest_centavos"] == "0"
+    assert quote["quote_centavos"] == "1999"
+    _confirm_twice(run, db, sends, saved["payment_id"], quote, 0, 0, 1999)
+
+
+def _confirm_twice(run, db, sends, pid, quote, fine, interest, total):
     otp = run.post(
         f"/payments/{pid}/code", action="submit", quote_id=quote["quote_id"]
     ).json
@@ -115,7 +146,10 @@ def saturday_approval(run, db, sends):
                   q.due_date::text, q.charge_from::text, q.settlement_date::text,
                   q.fine_centavos, q.interest_centavos, q.quote_centavos
            FROM bills b JOIN registry_quotes q USING (company_id, bill_id)
-           WHERE q.batch_id=%s AND NOT q.is_recheck""",
+           WHERE q.batch_id=%s AND NOT q.is_recheck
+             AND b.fine_ppm=20000 AND b.daily_interest_ppm=330
+             AND q.fine_ppm=b.fine_ppm AND q.daily_interest_ppm=b.daily_interest_ppm
+             AND q.nominal_fine_centavos=200 AND q.pricing_version=2""",
         (bid,),
     ).fetchall() == [
         ("upload", 200, 3, "2026-12-26", "2026-12-28", "2026-12-28", 0, 0, 10001)
@@ -139,11 +173,64 @@ def test_uploaded_saturday_bill_settles_on_time_in_printed_week_run(
     _paid_once(db, sends, pid, 10001, 0, 0, 10001)
 
 
-def _open_saturday(db):
-    db.execute("""UPDATE provider_calendar SET is_business_day=true,
-                  business_open_time='08:00', business_close_time='18:00',
-                  boleto_cutoff_time='17:00' WHERE business_date='2026-12-26'""")
+@pytest.mark.parametrize("action", ["submit", "approve"])
+@pytest.mark.parametrize("fine, daily", [(20001, 330), (20000, 331)])
+def test_weekly_confirmation_rejects_same_centavo_rate_drift(
+    run, db, sends, action, fine, daily
+):
+    run.now = run.now.replace(day=29)
+    draft = run.post("/drafts").json["draft_id"]
+    assert run.post(f"/drafts/{draft}/lookup", payment_code=SATURDAY).status_code == 200
+    saved = _save(run, draft, SATURDAY, "100,01", "2026-12-26")
+    bid = run.review([saved["bill_id"]], requested="2026-12-29")
+    receipts = []
+    if action == "approve":
+        submit = run.code(bid)
+        assert run.confirm(bid, submit).json["status"] == "PENDING_APPROVAL"
+        receipts.append(("submit", submit["challenge_id"]))
+        run.login("approver")
+    form = run.code(bid, action)
+    db.execute(
+        "UPDATE bills SET fine_ppm=%s, daily_interest_ppm=%s WHERE bill_id=%s",
+        (fine, daily, saved["bill_id"]),
+    )
     db.commit()
+
+    _blocked(db, run.confirm(bid, form), "AMOUNT_CHANGED")
+    assert not sends
+    status = "DRAFT" if action == "submit" else "PENDING_APPROVAL"
+    assert db.execute(
+        """SELECT b.status, p.status, b.authorization_invalidated_at_sp IS NOT NULL,
+                  p.authorized_at_sp, b.dispatched_at_sp
+           FROM payment_batches b JOIN payments p USING (company_id)
+           WHERE b.batch_id=%s AND p.payment_id=%s""",
+        (bid, saved["payment_id"]),
+    ).fetchone() == (status, status, True, None, None)
+    assert db.execute(
+        "SELECT challenge_id, code_digest FROM payment_otp WHERE batch_id=%s", (bid,)
+    ).fetchall() == [(None, None)]
+    assert (
+        db.execute(
+            "SELECT action, challenge_id::text FROM authorization_receipts WHERE batch_id=%s",
+            (bid,),
+        ).fetchall()
+        == receipts
+    )
+    assert db.execute(
+        """SELECT accepted, rejection_code FROM boundary_audit_logs
+           WHERE batch_id=%s AND action=%s""",
+        (bid, f"batch_{action}_confirm"),
+    ).fetchall() == [(False, "AMOUNT_CHANGED")]
+    charges = (10001, 200, 3, 200, 10, 10211)
+    assert db.execute(
+        """SELECT is_recheck, fine_ppm, daily_interest_ppm, principal_centavos,
+                  nominal_fine_centavos, daily_interest_centavos, fine_centavos,
+                  interest_centavos, quote_centavos
+           FROM registry_quotes WHERE batch_id=%s
+             AND (NOT is_recheck OR fine_ppm<>20000 OR daily_interest_ppm<>330)
+           ORDER BY is_recheck""",
+        (bid,),
+    ).fetchall() == [(False, 20000, 330, *charges), (True, fine, daily, *charges)]
 
 
 @pytest.mark.parametrize("pending", [False, True], ids=["submit", "approve"])

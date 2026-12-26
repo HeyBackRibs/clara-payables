@@ -5,6 +5,9 @@ from psycopg import Connection, errors
 @pytest.fixture(autouse=True)
 def workspace(db: Connection) -> None:
     db.execute("""
+        INSERT INTO provider_calendar (business_date, is_business_day, business_open_time,
+            business_close_time, boleto_cutoff_time, timezone)
+        VALUES ('2026-06-01', true, '08:00', '18:00', '17:00', 'America/Sao_Paulo');
         INSERT INTO companies (company_id, name, document_cnpj, segment, size, user_count,
             approval_rule, pays_by_file_other_bank, daily_limit_centavos, balance_centavos)
         SELECT id, id, '00000000000000', 'retail', 'small', 1, 'none', false, 10000, 0
@@ -12,9 +15,9 @@ def workspace(db: Connection) -> None:
         INSERT INTO users (company_id, user_id, email, role, password_hash)
         SELECT company_id, 'operator', 'operator@clara.test', 'operator', 'disabled' FROM companies;
         INSERT INTO bills (company_id, bill_id, type, source, payment_code, canonical_payment_code,
-            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document)
+            due_date, amount_centavos, fine_centavos, daily_interest_centavos, payee_document, late_terms_verified)
         SELECT company_id, company_id, 'boleto', 'typed', repeat('1', 47), repeat('1', 47),
-            '2026-06-01', 100, 0, 0, '00000000000000' FROM companies;
+            '2026-06-01', 100, 0, 0, '00000000000000', true FROM companies;
         INSERT INTO payment_batches (company_id, batch_id, batch_idempotency_key, payload_hash,
             week_start, requested_date, effective_settlement_date, requester_user_id, status,
             item_count, request_id)

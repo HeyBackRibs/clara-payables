@@ -103,10 +103,19 @@
   date?.addEventListener('change', clearQuote);
 
   const formatDate = iso => iso.split('-').reverse().join('/');
+  const days = count => `${count} ${count === 1 ? 'day' : 'days'}`;
+
+  function percent(ppm) {
+    const digits = String(ppm).padStart(5, '0');
+    const fraction = digits.slice(-4).replace(/0+$/, '');
+    return `${digits.slice(0, -4)}${fraction ? '.' + fraction : ''}%`;
+  }
 
   function displayQuote(result) {
     find('quote-payee').textContent = `${result.payee_name || 'Payee not listed'} · ${result.payee_document}`;
     find('quote-due').textContent = formatDate(result.due_date);
+    find('quote-grace').textContent = result.settlement_date < result.due_date
+      ? 'Not needed for early payment' : formatDate(result.effective_due_date);
     find('quote-date').textContent = formatDate(result.settlement_date);
     const rollover = find('quote-rollover');
     rollover.hidden = !result.cutoff_rolled;
@@ -114,9 +123,13 @@
       ? `${formatDate(result.requested_date)} was ${result.is_scheduled ? 'a closed day' : 'outside the provider’s payment window'}. The quote uses the next business day in São Paulo.`
       : '';
     find('quote-principal').textContent = brl(result.principal_centavos);
+    find('quote-contract-fine').textContent = result.pricing_version !== 2 ? 'Unavailable'
+      : result.fine_ppm === null ? brl(result.nominal_fine_centavos) : percent(result.fine_ppm);
     find('quote-fine').textContent = brl(result.fine_centavos);
     find('quote-interest').textContent = brl(result.interest_centavos);
-    find('quote-rate').textContent = `${result.days_late} ${result.days_late === 1 ? 'day' : 'days'} late × ${brl(result.daily_interest_centavos)} per day`;
+    const rate = result.daily_interest_ppm === null
+      ? brl(result.daily_interest_centavos) : percent(result.daily_interest_ppm);
+    find('quote-rate').textContent = `${days(result.days_late)} late · ${days(result.interest_days)} of interest at ${rate} per day`;
     find('total-label').textContent = 'Total Requested';
     find('draft-total').textContent = brl(result.quote_centavos);
     find('bill-details').hidden = true;

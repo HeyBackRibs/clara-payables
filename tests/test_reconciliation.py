@@ -116,6 +116,14 @@ def test_export_payment_history(client, db, failure, status, outcome):
     _login(client)
     rows = list(csv.DictReader(StringIO(client.get(URL).text)))
     assert {row["payment_id"] for row in rows} == {pid}
+    for row in rows:
+        assert row["pricing_version"] == "2"
+        assert row["due_date"] == row["effective_due_date"] == "2026-12-21"
+        assert row["settlement_date"] == "2026-12-24"
+        assert row["days_late"] == row["interest_days"] == "3"
+        assert row["fine_ppm"] == row["daily_interest_ppm"] == ""
+        assert row["nominal_fine_centavos"] == "200"
+        assert row["daily_interest_centavos"] == "3"
     assert {(r["log_id"], r["bill_id"], r["attempt_id"]) for r in rows} == set(
         db.execute(
             "SELECT log_id, bill_id, attempt_id FROM reconciliation_logs WHERE payment_id=%s",
@@ -226,6 +234,16 @@ def test_export_preserves_each_observation_and_protects_text(client, db):
         "clearing_cogs_centavos": "",
         "created_at_sp": "2026-12-24T12:00:00-03:00",
         "settled_at_sp": "2026-12-24T12:00:00-03:00",
+        "pricing_version": "",
+        "due_date": "",
+        "effective_due_date": "",
+        "settlement_date": "",
+        "days_late": "",
+        "interest_days": "",
+        "fine_ppm": "",
+        "daily_interest_ppm": "",
+        "nominal_fine_centavos": "",
+        "daily_interest_centavos": "",
     }
     assert rows[0]["settled_at_sp"] == ""
     failed = rows[-1]

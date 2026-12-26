@@ -49,16 +49,36 @@ def _cell(column, value):
 
 def download(conn: Connection, company: str) -> Response:
     rows = conn.execute(
-        """SELECT log_id, batch_id, bill_id, payment_id, attempt_id, attempt_number,
-                  encode(sha256(convert_to(idempotency_key, 'UTF8')), 'hex') AS idempotency_fingerprint,
-                  registry_quote_centavos, principal_centavos, fine_centavos, interest_centavos,
-                  status, rejection_code, provider_outcome, clearing_cogs_centavos,
-                  created_at_sp, settled_at_sp
-           FROM public.reconciliation_logs WHERE company_id = %s
-           ORDER BY created_at_sp, payment_id,
-                    CASE status WHEN 'CLAIM_ACQUIRED' THEN 0 WHEN 'DISPATCH_STARTED' THEN 1
+        """SELECT l.log_id, l.batch_id, l.bill_id, l.payment_id, l.attempt_id, l.attempt_number,
+                  encode(sha256(convert_to(l.idempotency_key, 'UTF8')), 'hex') AS idempotency_fingerprint,
+                  l.registry_quote_centavos, l.principal_centavos, l.fine_centavos, l.interest_centavos,
+                  l.status, l.rejection_code, l.provider_outcome, l.clearing_cogs_centavos,
+                  l.created_at_sp, l.settled_at_sp,
+                  q.pricing_version, q.due_date, q.charge_from AS effective_due_date, q.settlement_date,
+                  days_late, CASE WHEN q.pricing_version = 2 AND days_late > 0
+                                  THEN q.settlement_date - q.due_date ELSE days_late END AS interest_days,
+                  q.fine_ppm, q.daily_interest_ppm,
+                  CASE WHEN q.fine_ppm IS NULL THEN q.nominal_fine_centavos END AS nominal_fine_centavos,
+                  CASE WHEN q.daily_interest_ppm IS NULL THEN q.daily_interest_centavos END AS daily_interest_centavos
+           FROM public.reconciliation_logs l
+           LEFT JOIN public.payments p USING (company_id, bill_id, payment_id)
+           LEFT JOIN public.registry_quotes q ON q.company_id=l.company_id AND q.bill_id=l.bill_id
+                -- Equal amounts do not identify the grace date or rates of a refused recheck.
+                AND q.quote_id=CASE WHEN l.rejection_code='AMOUNT_CHANGED' THEN l.changed_quote_id
+                                    ELSE p.review_quote_id END
+                AND q.quote_centavos=l.registry_quote_centavos
+                AND q.fine_centavos=l.fine_centavos AND q.interest_centavos=l.interest_centavos
+           -- Before grace dates were recorded, quotes accrued from the printed date.
+           CROSS JOIN LATERAL (
+               SELECT CASE WHEN q.quote_centavos IS NOT NULL
+                           THEN greatest(0, q.settlement_date - coalesce(q.charge_from, q.due_date))
+                      END AS days_late
+           ) d
+           WHERE l.company_id = %s
+           ORDER BY l.created_at_sp, l.payment_id,
+                    CASE l.status WHEN 'CLAIM_ACQUIRED' THEN 0 WHEN 'DISPATCH_STARTED' THEN 1
                          WHEN 'UNKNOWN_TIMEOUT' THEN 2 WHEN 'REVERSED' THEN 4 ELSE 3 END,
-                    log_id""",
+                    l.log_id""",
         (company,),
     )
     output = StringIO(newline="")

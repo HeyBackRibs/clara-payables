@@ -6,7 +6,7 @@ from threading import Barrier
 import pytest
 from flask.testing import FlaskClient
 from psycopg import Connection
-from psycopg.errors import CheckViolation
+from psycopg.errors import CheckViolation, LockNotAvailable
 
 from payables.app import create_app
 from payables.db import connect
@@ -113,6 +113,7 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
             "payee_name": "Papelaria Demo",
             "payee_document": "00000000000002",
             "due_date": "2026-12-21",
+            "effective_due_date": "2026-12-21",
             "requested_date": date,
             "settlement_date": date,
             "cutoff_rolled": False,
@@ -120,7 +121,12 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
             "principal_centavos": "10001",
             "fine_centavos": str(fine),
             "daily_interest_centavos": "3",
+            "nominal_fine_centavos": "200",
+            "fine_ppm": None,
+            "daily_interest_ppm": None,
+            "pricing_version": 2,
             "days_late": late,
+            "interest_days": late,
             "interest_centavos": str(interest),
             "quote_centavos": str(total),
         }
@@ -131,6 +137,8 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
         SELECT quote_id::text, settlement_date::text, fine_centavos, interest_centavos, quote_centavos
         FROM registry_quotes WHERE requested_date = settlement_date AND NOT is_scheduled
           AND principal_centavos = 10001 AND rejection_code IS NULL AND quote_cogs_centavos IS NULL
+          AND fine_ppm IS NULL AND daily_interest_ppm IS NULL AND nominal_fine_centavos = 200
+          AND pricing_version = 2 AND charge_from = due_date
     """).fetchall()
     assert {key: terms for key, *terms in rows} == expected
     events = db.execute("""
@@ -160,6 +168,79 @@ def test_pay_now_requotes_without_overwriting_prior_terms(
     ):
         with pytest.raises(CheckViolation), db.transaction():
             db.execute(statement)
+    _assert_review_only(db)
+
+
+@pytest.mark.preflight
+def test_quote_holds_grace_calendar_through_insert_and_rechecks_equal_total(
+    client: FlaskClient, db: Connection, saved: dict, wait_for_blocked
+) -> None:
+    client.application.config["QUOTE_CLOCK"] = lambda: datetime(
+        2026, 12, 24, 15, tzinfo=UTC
+    )
+    form = {**NOW, "draft_id": saved["draft_id"]}
+    close_due = """
+        UPDATE provider_calendar SET is_business_day=false, business_open_time=NULL,
+            business_close_time=NULL, boleto_cutoff_time=NULL WHERE business_date='2026-12-21'
+    """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db.transaction():
+            # Allow the pricing SELECT, but stop the INSERT before its grace trigger.
+            db.execute("LOCK TABLE registry_quotes IN SHARE MODE")
+            pending = pool.submit(client.post, QUOTE, data=form)
+            pid = wait_for_blocked(pending, db.info.backend_pid)
+            assert db.execute(
+                """SELECT relation::regclass::text, mode, granted FROM pg_locks
+                   WHERE pid=%s AND (
+                       (relation='registry_quotes'::regclass AND NOT granted)
+                       OR (relation='provider_calendar'::regclass AND mode='ShareLock'))
+                   ORDER BY granted""",
+                (pid,),
+            ).fetchall() == [
+                ("registry_quotes", "RowExclusiveLock", False),
+                ("provider_calendar", "ShareLock", True),
+            ]
+            with pytest.raises(LockNotAvailable), db.transaction():
+                db.execute("SET LOCAL lock_timeout = '100ms'")
+                db.execute(close_due)
+        first = pending.result(timeout=5)
+    assert first.status_code == 200
+    path = f"/payments/{saved['payment_id']}"
+    challenge = client.post(
+        f"{path}/code",
+        data={**CSRF, "action": "submit", "quote_id": first.json["quote_id"]},
+    )
+    assert challenge.status_code == 200
+    with db.transaction():
+        db.execute(close_due)
+    denied = client.post(
+        f"{path}/confirm",
+        data={
+            **CSRF,
+            "action": "submit",
+            "challenge_id": challenge.json["challenge_id"],
+            "code": challenge.json["mock_code"],
+        },
+    )
+    assert (denied.status_code, denied.json["error"]) == (409, "TERMS_CHANGED")
+    second = client.post(QUOTE, data=form)
+    assert second.status_code == 200
+
+    # Grace moved, but both late quotes accrue from the same printed date.
+    for response, grace, late in ((first, "2026-12-21", 3), (second, "2026-12-22", 2)):
+        quote = response.json
+        assert (quote["effective_due_date"], quote["days_late"]) == (grace, late)
+        assert (quote["interest_days"], quote["quote_centavos"]) == (3, "10210")
+    assert db.execute(
+        """SELECT CASE WHEN quote_id=%s THEN 'first' WHEN quote_id=%s THEN 'second'
+                       ELSE 'recheck' END, charge_from::text, interest_centavos, quote_centavos
+           FROM registry_quotes ORDER BY 1""",
+        (first.json["quote_id"], second.json["quote_id"]),
+    ).fetchall() == [
+        ("first", "2026-12-21", 9, 10210),
+        ("recheck", "2026-12-22", 9, 10210),
+        ("second", "2026-12-22", 9, 10210),
+    ]
     _assert_review_only(db)
 
 
@@ -195,16 +276,16 @@ def closed_due(
     return {**NOW, "draft_id": draft, "canonical_payment_code": code}, due
 
 
-def test_mock_rolls_late_charge_start_not_printed_due_date(
+def test_fixed_terms_accrue_from_printed_date_only_after_grace(
     client: FlaskClient, db: Connection, closed_due: tuple[dict, int]
 ) -> None:
     form, due = closed_due
     # The new due day is inclusive through the provider cutoff (20:00 UTC).
-    for day, second, effective, late, fine, interest, total in (
-        (due, 0, 28, 0, "0", "0", "10001"),
-        (28, 0, 28, 0, "0", "0", "10001"),
-        (28, 1, 29, 1, "200", "3", "10204"),
-        (29, 0, 29, 1, "200", "3", "10204"),
+    for day, second, effective, late in (
+        (due, 0, 28, 0),
+        (28, 0, 28, 0),
+        (28, 1, 29, 1),
+        (29, 0, 29, 1),
     ):
         instant = datetime(2026, 12, day, 20, 0, second, tzinfo=UTC)
         client.application.config["QUOTE_CLOCK"] = lambda instant=instant: instant
@@ -214,11 +295,15 @@ def test_mock_rolls_late_charge_start_not_printed_due_date(
         assert quote["due_date"] == f"2026-12-{due}"
         assert quote["requested_date"] == f"2026-12-{day}"
         assert quote["settlement_date"] == f"2026-12-{effective}"
+        days = 29 - due if late else 0
+        assert quote["effective_due_date"] == "2026-12-28"
         assert quote["days_late"] == late
-        assert quote["fine_centavos"] == fine
+        assert quote["interest_days"] == days
+        assert quote["fine_ppm"] is quote["daily_interest_ppm"] is None
+        assert quote["fine_centavos"] == ("200" if late else "0")
         assert quote["daily_interest_centavos"] == "3"
-        assert quote["interest_centavos"] == interest
-        assert quote["quote_centavos"] == total
+        assert quote["interest_centavos"] == str(3 * days)
+        assert quote["quote_centavos"] == str(10201 + 3 * days if late else 10001)
     assert db.execute(
         "SELECT due_date::text FROM bills WHERE bill_id = 'closed-due'"
     ).fetchone() == (f"2026-12-{due}",)
@@ -255,8 +340,9 @@ def test_missing_due_calendar_day_blocks_until_repaired(
     assert quote["settlement_date"] == "2026-12-29"
     assert quote["days_late"] == 1
     assert quote["fine_centavos"] == "200"
-    assert quote["interest_centavos"] == "3"
-    assert quote["quote_centavos"] == "10204"
+    assert quote["interest_days"] == 29 - due
+    assert quote["interest_centavos"] == str(3 * (29 - due))
+    assert quote["quote_centavos"] == str(10201 + 3 * (29 - due))
     assert db.execute("SELECT review_quote_id::text FROM payments").fetchall() == [
         (quote["quote_id"],)
     ]
@@ -585,19 +671,41 @@ def test_only_owner_can_review_and_link_legacy_payment_draft(
 
 @pytest.mark.preflight
 @pytest.mark.parametrize(
-    ("day", "late", "fine", "interest", "total"),
-    [(24, 0, 0, 0, 1999), (28, 4, 40, 4, 2043)],
+    "principal,due,grace,day,second,settled,late,days,nominal,daily,interest,total",
+    [
+        (1999, "12-24", "12-24", 24, 0, 24, 0, 0, 40, 1, 0, 1999),
+        (1999, "12-24", "12-24", 28, 0, 28, 4, 4, 40, 1, 3, 2042),
+        (1999, "12-10", "12-10", 24, 0, 24, 14, 14, 40, 1, 9, 2048),
+        (10001, "12-26", "12-28", 28, 0, 28, 0, 0, 200, 3, 0, 10001),
+        (10001, "12-26", "12-28", 28, 1, 29, 1, 3, 200, 3, 10, 10211),
+        (10001, "12-25", "12-28", 28, 1, 29, 1, 4, 200, 3, 13, 10214),
+        (157425, "10-14", "10-14", 20, 0, 20, 6, 6, 3148, 52, 312, 160885),
+        (244975, "09-06", "09-08", 21, 0, 21, 13, 15, 4900, 81, 1213, 251088),
+    ],
 )
 def test_manual_bill_gets_registry_terms_on_first_successful_review(
     client: FlaskClient,
     db: Connection,
+    principal: int,
+    due: str,
+    grace: str,
     day: int,
+    second: int,
+    settled: int,
     late: int,
-    fine: int,
+    days: int,
+    nominal: int,
+    daily: int,
     interest: int,
     total: int,
 ) -> None:
-    code = "00190000330000000000000000000000116700000001999"
+    code = "00190000330000000000000000000000900000000000000"
+    month = int(due[:2])
+    settlement = f"2026-{month:02}-{settled:02}"
+    fine = nominal if late else 0
+    client.application.config["QUOTE_CLOCK"] = lambda: datetime(
+        2026, month, day, 20, 0, second, tzinfo=UTC
+    )
     draft = client.post("/drafts", data=CSRF).json["draft_id"]
     form = {**CSRF, "payment_code": code}
     lookup = client.post(f"/drafts/{draft}/lookup", data=form)
@@ -606,15 +714,12 @@ def test_manual_bill_gets_registry_terms_on_first_successful_review(
     fields = {
         "payee_name": "Gráfica Ipê",
         "payee_document": "00000000000004",
-        "amount": "19,99",
-        "due_date": "2026-12-24",
+        "amount": f"{principal // 100},{principal % 100:02}",
+        "due_date": f"2026-{due}",
     }
     saved = client.post(f"/drafts/{draft}/save", data={**form, **fields})
     assert saved.status_code == 200
     review = {**NOW, "draft_id": draft, "canonical_payment_code": code}
-    client.application.config["QUOTE_CLOCK"] = lambda: datetime(
-        2026, 12, day, 16, tzinfo=UTC
-    )
     bill = (saved.json["bill_id"],)
     db.execute(
         """INSERT INTO mock_quote_failures (company_id, bill_id, rejection_code)
@@ -624,8 +729,9 @@ def test_manual_bill_gets_registry_terms_on_first_successful_review(
     db.commit()
     _reject(client, review, 504, "REGISTRY_TIMEOUT")
     assert db.execute(
-        "SELECT late_terms_verified FROM bills WHERE bill_id = %s", bill
-    ).fetchone() == (False,)
+        "SELECT late_terms_verified, fine_ppm, daily_interest_ppm FROM bills WHERE bill_id = %s",
+        bill,
+    ).fetchone() == (False, None, None)
     assert db.execute("SELECT review_quote_id FROM payments").fetchall() == [(None,)]
     _assert_review_only(db)
 
@@ -636,22 +742,42 @@ def test_manual_bill_gets_registry_terms_on_first_successful_review(
     quote = response.json
     assert quote["bill_id"] == saved.json["bill_id"]
     assert quote["due_date"] == fields["due_date"]
-    assert quote["settlement_date"] == f"2026-12-{day}"
+    assert quote["effective_due_date"] == f"2026-{grace}"
+    assert quote["settlement_date"] == settlement
+    assert quote["cutoff_rolled"] is bool(second)
     assert quote["days_late"] == late
-    assert quote["principal_centavos"] == "1999"
+    assert quote["interest_days"] == days
+    assert quote["pricing_version"] == 2
+    assert (quote["fine_ppm"], quote["daily_interest_ppm"]) == (20000, 330)
+    assert quote["principal_centavos"] == str(principal)
+    assert quote["nominal_fine_centavos"] == str(nominal)
     assert quote["fine_centavos"] == str(fine)
-    assert quote["daily_interest_centavos"] == "1"
+    assert quote["daily_interest_centavos"] == str(daily)
     assert quote["interest_centavos"] == str(interest)
     assert quote["quote_centavos"] == str(total)
     assert db.execute(
-        """SELECT late_terms_verified, fine_centavos, daily_interest_centavos
-           FROM bills WHERE bill_id = %s""",
+        """SELECT late_terms_verified, fine_centavos, daily_interest_centavos,
+                  fine_ppm, daily_interest_ppm FROM bills WHERE bill_id = %s""",
         bill,
-    ).fetchone() == (True, 40, 1)
+    ).fetchone() == (True, nominal, daily, 20000, 330)
     assert db.execute("""
-        SELECT settlement_date::text, fine_centavos, interest_centavos, quote_centavos
-        FROM registry_quotes WHERE rejection_code IS NULL
-    """).fetchall() == [(f"2026-12-{day}", fine, interest, total)]
+        SELECT due_date::text, charge_from::text, settlement_date::text,
+               nominal_fine_centavos, daily_interest_centavos, fine_centavos,
+               interest_centavos, quote_centavos
+        FROM registry_quotes WHERE rejection_code IS NULL AND pricing_version = 2
+          AND fine_ppm = 20000 AND daily_interest_ppm = 330
+    """).fetchall() == [
+        (
+            f"2026-{due}",
+            f"2026-{grace}",
+            settlement,
+            nominal,
+            daily,
+            fine,
+            interest,
+            total,
+        )
+    ]
     _assert_review_only(db)
 
 
