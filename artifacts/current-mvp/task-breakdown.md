@@ -4,6 +4,10 @@
 
 An operator reviews one week of `boleto de cobrança` bills in one local Clara Conta workspace. The team authorizes one updated total, dispatches each boleto once and reconciles each result. The [PRD](prd.md) defines the English screens, transitions, mock requests and event fields.
 
+These tasks cover the mock only. It cannot move real funds. The [90-day proposal](../clara-session/exec-one-pager.md) sets separate gates for new features in the ongoing [production pilot](launch-plan.md#production-pilot). Local acceptance cannot establish live safety or authorize payments.
+
+Keep the hourly and zero-floor stops in both environments. The [additional rolling count stop](instrumentation-spec.md#guardrail-metrics) applies only to production, not TASK-015 or TASK-017.
+
 Before TASK-007 through TASK-015 begin, Engineering Lead must sign off on four [engineering design](../../docs/engineering/current-mvp-design.md) contracts. They cover payment, attempt and batch state machines; transaction boundaries and concurrency guarantees; dispatch ownership and crash recovery; event durability and reconciliation.
 
 ## Milestones & Vertical Slices
@@ -18,12 +22,12 @@ Before TASK-007 through TASK-015 begin, Engineering Lead must sign off on four [
 
 ## Tasks & Stories
 
-Each prerequisite names a task in this table. Use integer BRL centavos throughout, including formatting. All clocks use `America/Sao_Paulo`. The examples below specify deterministic fixtures, not observed results.
+Each prerequisite names a task in this table. Use integer BRL centavos throughout, including formatting. All clocks use `America/Sao_Paulo`. Keep historical controls separate from deterministic acceptance and rehearsal fixtures.
 
 | Task | Action · owner | Prerequisites | Requirements | Acceptance criteria |
 | --- | --- | --- | --- | --- |
 | TASK-001 | Seed and secure the workspace · Engineering | None | REQ-001, REQ-018 | Given one company, when users enter email, password and role at Login, then operator, approver and admin see only their company. Reject foreign company IDs on every read and write. Seed invoices, installments, weekly bills, utility and Pix exclusions, and Brazilian holidays. |
-| TASK-002 | Reconcile historical imports · Data | TASK-001 | REQ-001, REQ-011, REQ-017 | Given 40 historical companies, when the adapter maps all seven fixture headers, then accepted and quarantined rows reconcile to source counts and centavos. Preserve composite keys across colliding bill IDs. Quarantine unknown enums. Keep utility, mobile, DDA and two_approvers history read-only. Reject unsupported policy writes with UNSUPPORTED_APPROVAL_POLICY. Grant no sessions or operational payments. |
+| TASK-002 | Reconcile historical imports · Data | TASK-001 | REQ-001, REQ-011, REQ-017 | Given 40 historical companies, when the adapter maps all seven exports, then reconcile rows and centavos to the historical controls below. Preserve composite keys across colliding bill IDs. Test unknown enum quarantine separately with fixtures. Keep utility, mobile, DDA and two_approvers history read-only. Reject unsupported policy writes with UNSUPPORTED_APPROVAL_POLICY. Grant no sessions or operational payments. |
 | TASK-003 | Inspect funds and payments · Engineering | TASK-001 | REQ-002, REQ-003, REQ-007 | Given 20000 posted and 10210 held, when the user unmasks Available Balance, then Digital Account and Payments show R$ 97,90. Show Pay and append-only HOLD, RELEASE, DEBIT and REVERSAL rows with entry ID, payment ID, amount and timestamp. Sum PROCESSING plus SCHEDULED for Sent for Payment and PENDING_APPROVAL for Pending Approval. Verify Overview, Pending Approval and Drafts counts, payee name/document search and status, rail and due-date filters. Only admins can download the company reconciliation CSV in Digital Account. Deny direct access to other roles. Check São Paulo timestamps and integer centavos; exclude raw keys, payment codes and personal data. |
 | TASK-004 | Capture one payable · Engineering | TASK-003 | REQ-004, REQ-005 | Given + New Payment, when an operator types or uploads the same formatted 47-digit boleto, then both sources resolve to one company obligation by canonical_payment_code. Keep draft_id and source, persist Save Draft and mark Cancel as CANCELED. Accept PDF/XML/PNG/JPG through 10 MB inclusive. Explain oversized, unsupported and extraction failures. Reject Pix with PIX_RAIL_DISABLED, 48 digits with UNSUPPORTED_UTILITY_BILL and other invalid lengths with INVALID_PAYMENT_CODE. |
 | TASK-005 | Review a date-specific quote · Payments | TASK-004 | REQ-006, REQ-007, REQ-008, REQ-009 | Given a typed or uploaded boleto without verified charges, when reviewing Pay Now or a permitted Schedule Date, then call POST /mock-registry/boletos/quote. Save synthetic rates on first successful review: 20000 ppm fine (2%) and 330 ppm daily interest (0.033%). Round the one-time fine and total interest separately to centavos using half-even rounding. Never round daily before accrual. Preserve verified fixed centavos, including zeros. Show payee, principal, fine, interest, printed and effective due dates, settlement date, days late, interest days and Total Requested. At the calendar cutoff on a business day keep today. One second later or on a holiday, skip closed dates and re-quote the next business day. Missing settlement dates block with CALENDAR_UNAVAILABLE. Missing dates needed for late charges block with DUE_CALENDAR_UNAVAILABLE. Quote timeout creates no hold or debit. |
@@ -37,8 +41,25 @@ Each prerequisite names a task in this table. Use integer BRL centavos throughou
 | TASK-013 | Deny unsupported rails · Payments | TASK-007, TASK-012 | REQ-005, REQ-014 | Given any flag combination, including ap_pix_rail_enabled on, reject Pix with PIX_RAIL_DISABLED and utilities with UNSUPPORTED_UTILITY_BILL. Exercise individual and batch capture, review, confirmation, approval, scheduled execution and retry. Try a Pix key alongside a valid boleto. Require rejection evidence, no unauthorized hold or send, and pix_entitlement_verified_at_dispatch false on boleto dispatches. |
 | TASK-014 | Reconcile adoption and economics · Product + Data | TASK-002, TASK-011 | REQ-003, REQ-017, REQ-019 | Given duplicate events, replacements, external settlements and reversals, when analysts replay the [instrumentation fixtures](instrumentation-spec.md), then Pilot adoption and Pilot economics match the checks below. Finance + Treasury reconcile daily snapshots and unique costs against the [P&L model](pnl-model.md). Separate operating contribution from full 90-day Net Contribution. |
 | TASK-015 | Stop unsafe execution · Payments on-call | TASK-013 | REQ-014, REQ-015, REQ-016, REQ-018 | Given the rate trigger or any zero-floor trigger, when it first qualifies, then prove automatic denial and failed-controller manual fallback in separate deterministic tests. Apply the rollback matrix, timing and denial checks below to each trigger. Check the master before batch release and every individual, member, scheduled and retry send. Pause unreserved PENDING_APPROVAL and SCHEDULED work without debit. For each provably unsent reservation, transition PROCESSING to FAILED with rejection_code EXECUTION_PAUSED_BY_FLAG and post exactly one RELEASE. Never cancel PROCESSING items. Keep uncertain sends in PROCESSING with their HOLD until GET /mock-registry/boletos/status/{idempotency_key} resolves them. Require terminal outcomes, zero centavo delta, passing regressions and Product plus Engineering sign-off before re-enabling. |
-| TASK-016 | Qualify the local run · Engineering Lead | TASK-014, TASK-015 | REQ-001, REQ-010, REQ-018, REQ-019 | Given Stage 0 with all rehearsal flags off, when the team tests all three roles, then verify isolation and zero rehearsal dispatches. Before Stage 1, Engineering Lead attaches passing isolated automated evidence for all four design contracts. Include the full TASK-015 rollback matrix with separate flag state and 300-second pass and 301-second fail cases. Test centavos, cutoff, OTP, concurrency, drift, timeouts and crash recovery. Require zero duplicate debits and zero centavo delta. Product Design tests 8 operators and 4 approvers on rollover, overdue quotes, OTP and utility rejection before Stage 1. Require at least 90% unassisted completion and zero wrong-date approvals. |
+| TASK-016 | Qualify the local run · Engineering Lead | TASK-014, TASK-015 | REQ-001, REQ-010, REQ-018, REQ-019 | Given Stage 0 with all rehearsal flags off, when the team tests all three roles, then verify isolation and zero rehearsal dispatches. Before Stage 1, Engineering Lead attaches passing isolated automated evidence for all four design contracts. Include the full TASK-015 rollback matrix with separate flag state and 300-second pass and 301-second fail cases. Test centavos, cutoff, OTP, concurrency, drift, timeouts and crash recovery. Require zero duplicate debits and zero centavo delta. Product Design tests 8 operators and 4 approvers on rollover, overdue quotes, OTP, Pix and utility rejection before Stage 1. Require at least 90% unassisted completion and zero wrong-date approvals. |
 | TASK-017 | Rehearse weekly promotion · Product Lead | TASK-016 | REQ-017, REQ-018, REQ-019 | Given Stage 0 passes, when Stage 1 runs both policies, then reconcile every result across at least 50 eligible standard first attempts. Require at least 200 in Stage 2 plus correct outcomes for every separate fault case, scheduled batch and individual Pix denial check. Run both Stage 2 operational drills outside standard samples, separately from TASK-015 tests. Require independent proof of denial within 5 minutes of each first qualifying breach and recovery per the table below. In Stage 3 reconcile 13 weekly runs over 90 days against member events, batch totals, ledger, logs and seven CSV fixtures. Keep one workspace. |
+
+**Historical controls · TASK-002 and TASK-014**
+
+Reproduce the [pilot baseline](instrumentation-spec.md#pilot-baseline) separately from fixture runs. Use 3 August through 31 October 2026 inclusive for the 90-day window. Do not count historical records toward stage samples or trigger rollback from these aggregates.
+
+Keep all seven historical exports read-only, including `requests.csv`. Record new feedback in a separate restricted rollout feedback log. The historical 17:00 cutoff is not a default. Use each date’s inclusive `provider_calendar` cutoff in `America/Sao_Paulo`. Block sends if required calendar data is missing.
+
+| Task | Scope | Observed control |
+| --- | --- | --- |
+| 002 | Full import | The adapter accepted 13,058 rows and quarantined none. Of 40 companies, 19 use files. Approval policies: 26 none, 10 one_approver and 4 two_approvers. |
+| 002 | Full financial files | 2,481 invoices and 4,016 installments each total R$12,684,545.35. The 4,130 bills total R$12,831,794.71. The 2,148 payment attempts total R$7,318,849.45, not settled TPV. |
+| 002 | Calendar and requests | The 153 dates from 1 August through 31 December include 104 business days with a 17:00 cutoff. Of 90 requests from 38 companies over 1 August–31 October, 89 fall inside the window. |
+| 014 | Legacy Total Observed Share diagnostic | Keep `(company_id, bill_id)` for `clara_payables_share_of_wallet_pct`: 270,199,717 / 792,338,273 centavos = 34.10% (899 of 2,342 IDs). |
+| 014 | Canonical historical comparison | Collapse 277 in-window aliases out of 518 overall by company and validated canonical cobrança code. Keep other bill IDs distinct. Reconcile 259,941,231 / 699,336,259 centavos (37.17%) across types. Standard boletos alone yield 146,757,801 / 583,365,642 centavos (25.16%) across 1,598 obligations, the [proposed North Star baseline](prd.md#goals). Neither measures Eligible-Rail Share. |
+| 014 | Clara settlements by settlement date | Reconcile `settled_tpv_brl` to R$2,751,008.31 principal across 916 paid IDs, including 17 due later. Charges add R$5,040.37. Split 452 standard boletos, 129 utilities and 335 Pix. |
+| 014 | Weekly activity | Across all types, 6 of 12 full weeks reached 32 companies. Including 26–31 October gives 7 of 13. Standard boletos alone never reached 32. |
+| 014 | Standard boleto attempt proxy | By canonical obligation, 335/446 settled first (75.11%) and 443/446 eventually (99.33%). Reconcile 80 cutoff, 23 amount, 6 provider and 2 approver failures. Neither ratio certifies dispatch performance. |
 
 **Shared acceptance cases**
 
@@ -63,12 +84,12 @@ Each prerequisite names a task in this table. Use integer BRL centavos throughou
 
 | Task | Fixture or boundary | Expected decision |
 | --- | --- | --- |
-| 014 | Bills due in the rolling 90-day window | Count principal once per company and bill. Divide Clara Conta PAID principal excluding REVERSED by all principal and multiply by 100. Include external payments in Total Observed Share. Filter both sums by due-date eligibility for Eligible-Rail Share. |
+| 014 | Legacy report: bills due in the rolling 90-day window | Count principal once per company and bill. Divide Clara Conta PAID principal excluding REVERSED by all principal and multiply by 100. Include external payments in Total Observed Share. Filter both sums by due-date eligibility for Eligible-Rail Share. |
 | 014 | Weekly settlement, draft and approval pairs | Compare distinct paying companies against 32 of 40 and unique draft submission conversion against 80%. Count each one_approver batch once. Sum business-window overlap only and compare the median against at most 8 business hours. Never substitute boleto cutoff for closing time. |
 | 014 | One operator abandons the modal before choosing a source. Another switches from typed to upload and submits. | Count two distinct draft_id starts and one submission (50%). Join the submitted bill to its source at submission. Track upload presence by draft separately. Never drop the abandoned start or double-count the switch. |
 | 014 | Daily 23:59 snapshots and repeated cost events | Use unique settled principal for settled_tpv_brl, daily balances for avg_float_balance_brl and verified attribution and spread for float_yield_revenue_brl. Sum variable_rail_and_registry_cogs_brl once per cost_event_id. Return INSUFFICIENT_DATA for missing required inputs or zero denominators. |
 | 015, 017 | First execution per company and bill across replacements | Exclude user-canceled drafts and ALREADY_PAID_ELSEWHERE. Apply late status to the original attempt_id and dispatch window. Never substitute retry success. Separate injected faults from standard traffic without removing genuine failures. |
-| 015, 017 | PRD thresholds: 95.0% promotion and 90.0% rollback | Pass the rate gate at 95.0% or higher. Hold below 95.0%, including 90.0%. Hold for missing evidence, any unresolved attempt, insufficient stage volume or any failed guardrail. |
+| 015, 017 | Mock promotion: 50 eligible standard first attempts in Stage 1 and 200 in Stage 2 at minimum | Pass the rate gate at 95.0% or higher. Hold below 95.0%, including 90.0%. Hold for missing evidence, any unresolved attempt, insufficient stage volume or any failed guardrail. |
 | 015 | Rolling 60 minutes by original dispatch time | Require 20 resolved eligible standard first attempts. Divide unreversed PAID by all resolved first attempts. A reversal removes a success, not an attempt. Exclude unsent reservations. Disable the master within 5 minutes below 90.0% at or above that floor. At 17/19 hold without rate rollback. |
 | 015 | 17 PAID + 3 PROCESSING versus 17 PAID + 3 definitive FAILED | With 17 resolved, block promotion and monitor timeouts without rate rollback. Show unresolved count, age and held centavos. Flag attempts beyond provider SLA separately. With 20 resolved at 85%, roll back within 5 minutes. |
 | 015 | A boundary accepts a 48-digit utility without dispatch | Increment utility_bill_leakage_count and roll back within 5 minutes. Missing boundary evidence returns INSUFFICIENT_DATA and blocks promotion. |
@@ -83,7 +104,7 @@ Each prerequisite names a task in this table. Use integer BRL centavos throughou
 
 ## Dependencies & Critical Path
 
-Critical path: 001 → 003 → 004 → 005 → 006 → (007 and 008) → 009 → 010 → 011 → 012 → 013 → 015 → 016 → 017. Run 002 alongside 003. Start 014 after 002 and 011; join its reports with 015 before qualification. Use local fixtures for missing exports, never as pilot evidence.
+Critical path: 001 → 003 → 004 → 005 → 006 → (007 and 008) → 009 → 010 → 011 → 012 → 013 → 015 → 016 → 017. Run 002 alongside 003. Start 014 after 002 and 011; join its reports with 015 before qualification. Never fill pilot evidence gaps with local fixtures.
 
 ## Feature Flag & Instrumentation Hooks
 
@@ -141,13 +162,48 @@ In TASK-004, emit `ap_payment_draft_started` when the New Payment modal opens. U
 
 ## Out of Scope
 
-Exclude live payments, external OTP delivery, additional workspaces, mobile, DDA capture, email ingestion, TED, multi-tier approval and all Pix payments. The [intake gates](intake-brief.md) block live execution. This backlog authorizes no spending.
+Exclude live payments, external OTP delivery, additional workspaces, mobile, DDA capture, email ingestion, TED, multi-tier approval and all Pix payments. The [intake gates](intake-brief.md) apply to new production features. This backlog authorizes no spending.
 
 ## Assumptions & Evidence Gaps
 
 - ASSUMPTION: Local extraction reads test metadata or barcodes. The 08:00 run and 12:00 retry describe mock behavior only.
-- EVIDENCE GAP: Seven CSV exports, actual headers, historical attempts, rates and timestamps await verification.
-- EVIDENCE GAP: Missing calendar hours require INSUFFICIENT_DATA for approval time until provider hours or verified equivalents arrive.
-- EVIDENCE GAP: Usability results, Treasury attribution, spread and vendor costs remain open under the [four risk checks](opportunity-assessment.md).
+- EVIDENCE GAP: Nine additional PAID records across three companies total R$ 102,641.49. Match provider and ledger entries under TASK-002 and TASK-014. Preserve source IDs and verify debits and reversals.
+- EVIDENCE GAP: In TASK-014, return `INSUFFICIENT_DATA` only for measures missing their own inputs. Keep verified historical totals and labeled proxies visible.
+- EVIDENCE GAP: TASK-016 requires observed usability results under the [four risk checks](opportunity-assessment.md).
 
-*Last Updated: 2026-12-23*
+| Evidence needed | Owner and completion check |
+| --- | --- |
+| Eligibility | Data joins company Pix permissions on each due date for Eligible-Rail Share only. Keep 81 unknown standard boleto outcomes separate from 1,080 external settlements. Both count toward the proposed `standard_boleto_share_pct` denominator. |
+| Conversion and turnaround | Product pairs draft starts with submissions and approvals with verified business hours. Never substitute cutoff for closing hours. |
+| Dispatch and safety | Payments reconciles dispatches, flags, quotes, calendar decisions, boundary logs, outcomes and ledger entries. The 155 attempts on 145 historical utilities do not measure operational acceptance. |
+| Actual economics | Finance and Treasury reconcile daily balances, attribution, spread and unique cost events. Keep [modeled break-even](pnl-model.md#unit-economics--breakeven) separate. |
+
+**Commercial evidence for the proposed [production pilot](launch-plan.md#production-pilot) and GA only**
+
+These checks do not change mock acceptance or authorize spending.
+
+| Boundary | Evidence and expected decision |
+| --- | --- |
+| Days 1–90 | Finance reconciles R$ 0 for every Payables feature across all 40 firms, including all four two-approver firms. Apply no waiver tests, paid trials or retroactive charges. |
+| Before production P0 | Require Product and Risk sign-off on the [additional live stop](instrumentation-spec.md#guardrail-metrics). Prove automatic denial and independent fallback within five minutes of the third definitive failure or reversal. Test rolling windows of up to 20 consecutive resolved eligible standard first dispatches across exposed firms and stages without time expiry. |
+| Production P0 · Day 14 stretch | Expand from 3 → 10 → 40 firms. Freeze each roster before exposure using the highest verified upcoming payable volumes among eligible opt-ins. Keep experiment assignments independent. Require at least 20 eligible standard first actual dispatches per stage. Resolve all outcomes and pass all [production gates](launch-plan.md#production-pilot) before advancing. Never pool stage samples. The [historical proxy](instrumentation-spec.md#pilot-baseline) suggests about 74 days, not a dispatch forecast. |
+| Experiment timing | Start no earlier than Week 3 and only after the 40-firm stage clears. Verify zero pricing prompts from Day 1 through three full weeks of testing. Delay expansion and Preview if volume slips. Keep measuring Days 1–90 without automatic extension or charging. |
+| [Experiment scope](launch-plan.md#production-pilot) | Check disjoint rosters: 10 Core, 19 Liquidity and 4 Governance firms. The other seven firms receive P0 only. Add no Governance approvers or value-based restrictions in Core or Liquidity. Retain beneficiary, funding, authorization, registry and execution checks in every arm. |
+| Liquidity | Count one gap per firm and payment date if approval or D−1 shows a shortfall. For `none`, use final submission as approval. Measure peak shortfall through the final pre-release check without the linked Pix credits. Require cleared, unreversed credits covering that peak by the inclusive provider cutoff to count a funded gap. Never reuse credits. Require full funds for release. Missing evidence blocks promotion. |
+| After testing · Week 6 at the earliest | Check Core and Liquidity adoption and safety gates independently. Expand only with evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution. |
+| Pro Preview | Block invitations before Week 6 or before three full test weeks are complete. Governance must pass all safety checks and the [full Governance gate, including request maturity](instrumentation-spec.md#input-leading-metrics). Then invite only eligible firms and record [future terms](prd.md#pro-preview-and-ga-pricing) disclosure before explicit opt-in. Enable advanced governance in Preview only after opt-in, even for the original four. |
+| Decline, timeout or exit | Payments verifies that every mandatory authorization still applies. Reject dispatch without it. |
+| [Switching and demand](instrumentation-spec.md#pro-preview-measurement) | Data compares supplier switching before and after each invitation, including declines. Show never-invited firms and the overall North Star without causal claims. Separate opt-ins, repeat use, stated fee versus waiver preference, consolidation intent, realized incremental balances and actual paid GA conversions. |
+| GA after Day 90 | Keep Core and the basic NF-e match badge free. Require multi-level governance and full automated NF-e and payment receipt accounting export to launch together at GA. Require separate, explicit acceptance of paid terms from an authorized customer. Verify no automatic conversion or charge on delay, refusal or missing consent. |
+| [Monthly Pro billing](pnl-model.md#revenue--value-drivers) | Block billing until Finance and Legal define the Clara Corporate Card activity window and reversal rules. For a consenting Pro company, verify R$ 0 at exactly R$ 100,000 monthly average Clara Conta balance. At R$ 99,999.99, verify R$ 390 without active Card spend and R$ 0 with it. Apply only one waiver if both qualify. Reassess each month. |
+
+### Discovery only
+
+This section covers evidence collection, not production expansion. The [PRD proposals](prd.md#proposed-changes-for-validation) do not change acceptance criteria. Keep migration 033 pricing, one batch date and one authorization.
+
+| Related work | Evidence to collect before changing scope |
+| --- | --- |
+| Pricing (005) | Historical quote replay matches 452/452 standard boleto settlements (R$ 0.00 delta). Payments must still confirm general pricing rules with the provider. |
+| Weekly selection (008) | In Week 1, Product guides 6–8 consenting Core firms through dry-runs on real upcoming DDA queues. Record CIP/Núclea `sacado eletrônico` opt-in per CNPJ before queue access. Ask why 92 of 93 multi-item company-weeks spanned multiple payment days. Test date edits and fresh consent with distinct operator and approver roles in rehearsal. |
+
+*Last Updated: 2026-12-26*

@@ -6,6 +6,51 @@ by default. The demo uses the supplied August–December 2026 business days
 and boleto cutoffs in `America/Sao_Paulo`. The 08:00–18:00 business hours
 and four January rollover dates are simulated.
 
+## Clara session materials
+
+- [90-day plan](artifacts/clara-session/exec-one-pager.md) · [Print-ready HTML](artifacts/clara-session/Clara-Payables-Plan.html). Open the downloaded HTML locally and select **Print / PDF** for the single A4 page.
+- [Pilot analysis](artifacts/clara-payables-pilot-analysis.md) · [Offline charts and tables](artifacts/clara-payables-pilot-analysis.html). This appendix summarizes aggregate findings, assumptions and the proposed experiments. It contains no source records or verbatim customer notes.
+- [Product requirements](artifacts/current-mvp/prd.md) · [Measurement](artifacts/current-mvp/instrumentation-spec.md) · [Economics](artifacts/current-mvp/pnl-model.md) · [Rollout](artifacts/current-mvp/launch-plan.md).
+- [Reviewed AI session history](docs/ai-sessions/index.html). Download the directory to browse the conversation offline.
+- [Where the AI got it wrong: PR #34](#where-the-ai-got-it-wrong-pr-34). Follow the original bug, the missed case and the fix.
+
+The plan describes a proposed production rollout. It does not enable real payments or billing in the local demo. The presentation and appendix work offline without the private CSVs.
+
+## Where the AI got it wrong: PR #34
+
+In [PR #34](https://github.com/HeyBackRibs/clara-payables/pull/34), the AI fixed
+overdue interest but broke **early payments**. In the regression test, the
+mock refused a R$ 19,99 payment on 24 December 2026 with `409 DUE_CALENDAR_UNAVAILABLE`.
+The boleto was due on 10 January 2027, beyond the test calendar's last day.
+The settlement date was valid. The future grace date could not affect the price.
+
+1. **Mistake — [f22d49d](https://github.com/HeyBackRibs/clara-payables/commit/f22d49d0bc1cca7af89e68e447b5aa0ffdc2f415).**
+   Migration 033 replaced the existing calendar function and looked up the
+   printed due date even when settlement came first.
+2. **How we caught it — [5dc8b13](https://github.com/HeyBackRibs/clara-payables/commit/5dc8b1363a9537281616f51d4abca803ec85d58a).**
+   [All 903 CI tests passed](https://github.com/HeyBackRibs/clara-payables/actions/runs/51998013007)
+   and the [local replay](tests/replay_pricing.py) matched all 452 historical
+   settlements. Neither covered a valid payment with a due date outside the
+   calendar. [Reviewing that boundary before merge](docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html#entry-323)
+   exposed the regression. Running the two tests from the fix against this revision
+   reproduces both failures:
+   the individual quote returns 409 and the weekly run stays `SCHEDULED`.
+3. **Fix — [e8b7643](https://github.com/HeyBackRibs/clara-payables/commit/e8b764308b98d035bad9e141634b4670275a8cf3).**
+   Reuse [migration 032's boundary](sql/032_boleto_charge_date.sql). Check
+   the settlement calendar, but require grace evidence only after the printed
+   due date. Both regressions pass: repeat confirmation debits exactly 1,999
+   centavos once, and rerunning the scheduler never pays either member twice.
+
+Run the two regression tests with the local test database fixtures, without
+pilot files. See [all PR #34 commits](https://github.com/HeyBackRibs/clara-payables/pull/34/commits)
+for the subsequent review fixes.
+
+```sh
+uv run pytest -q \
+  tests/batches/test_charge_payment.py::test_early_typed_boleto_pays_without_future_calendar \
+  tests/batches/test_calendar_change.py::test_early_weekly_batch_settles_once_without_future_calendar
+```
+
 ## Start the demo
 
 Use `uv`, Python 3.12 and a running local PostgreSQL 16 server. From the project
@@ -703,8 +748,12 @@ time, not tool arguments, results, hidden context or raw session files.
 listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
 filename without `.jsonl`. An optional `@messageID` ends the snapshot at
 that message. Subsequent space-separated message IDs are exclusions. The
-build snapshot omits pilot findings and stops at the integrated test report.
-Do not list worker sessions. A missing local source keeps its archived page
+reviewed snapshot ends at the reconciled pilot analysis. It includes the
+pricing correction, aggregate findings and the commercial decision. Messages
+containing source records or direct pilot references are excluded. Earlier
+figures in the dialogue reflect work in progress; use the plan and appendix
+above for the final assumptions. Do not list worker sessions.
+A missing local source keeps its archived page
 only if the sanitizer and selection are unchanged. Restore the original
 source to regenerate an outdated page. Removing a name retires that page on
 refresh. To withdraw the last page, empty the list and run
