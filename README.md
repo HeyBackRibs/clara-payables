@@ -12,8 +12,44 @@ and four January rollover dates are simulated.
 - [Pilot analysis](artifacts/clara-payables-pilot-analysis.md) · [Offline charts and tables](artifacts/clara-payables-pilot-analysis.html). This appendix summarizes aggregate findings, assumptions and the proposed experiments. It contains no source records or verbatim customer notes.
 - [Product requirements](artifacts/current-mvp/prd.md) · [Measurement](artifacts/current-mvp/instrumentation-spec.md) · [Economics](artifacts/current-mvp/pnl-model.md) · [Rollout](artifacts/current-mvp/launch-plan.md).
 - [Reviewed AI session history](docs/ai-sessions/index.html). Download the directory to browse the conversation offline.
+- [Where the AI got it wrong: PR #34](#where-the-ai-got-it-wrong-pr-34). Follow the original bug, the missed case and the fix.
 
 The plan describes a proposed production rollout. It does not enable real payments or billing in the local demo. The presentation and appendix work offline without the private CSVs.
+
+## Where the AI got it wrong: PR #34
+
+In [PR #34](https://github.com/HeyBackRibs/clara-payables/pull/34), the AI fixed
+overdue interest but broke **early payments**. In the regression test, the
+mock refused a R$ 19,99 payment on 24 December 2026 with `409 DUE_CALENDAR_UNAVAILABLE`.
+The boleto was due on 10 January 2027, beyond the test calendar's last day.
+The settlement date was valid. The future grace date could not affect the price.
+
+1. **Mistake — [f22d49d](https://github.com/HeyBackRibs/clara-payables/commit/f22d49d0bc1cca7af89e68e447b5aa0ffdc2f415).**
+   Migration 033 replaced the existing calendar function and looked up the
+   printed due date even when settlement came first.
+2. **How we caught it — [5dc8b13](https://github.com/HeyBackRibs/clara-payables/commit/5dc8b1363a9537281616f51d4abca803ec85d58a).**
+   [All 903 CI tests passed](https://github.com/HeyBackRibs/clara-payables/actions/runs/51998013007)
+   and the [local replay](tests/replay_pricing.py) matched all 452 historical
+   settlements. Neither covered a valid payment with a due date outside the
+   calendar. [Reviewing that boundary before merge](docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html#entry-323)
+   exposed the regression. Running the two tests from the fix against this revision
+   reproduces both failures:
+   the individual quote returns 409 and the weekly run stays `SCHEDULED`.
+3. **Fix — [e8b7643](https://github.com/HeyBackRibs/clara-payables/commit/e8b764308b98d035bad9e141634b4670275a8cf3).**
+   Reuse [migration 032's boundary](sql/032_boleto_charge_date.sql). Check
+   the settlement calendar, but require grace evidence only after the printed
+   due date. Both regressions pass: repeat confirmation debits exactly 1,999
+   centavos once, and rerunning the scheduler never pays either member twice.
+
+Run the two regression tests with the local test database fixtures, without
+pilot files. See [all PR #34 commits](https://github.com/HeyBackRibs/clara-payables/pull/34/commits)
+for the subsequent review fixes.
+
+```sh
+uv run pytest -q \
+  tests/batches/test_charge_payment.py::test_early_typed_boleto_pays_without_future_calendar \
+  tests/batches/test_calendar_change.py::test_early_weekly_batch_settles_once_without_future_calendar
+```
 
 ## Start the demo
 
