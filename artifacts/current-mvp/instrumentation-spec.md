@@ -214,11 +214,19 @@ Before exposure, Finance and Treasury freeze the no-feature comparison for the s
 
 Require both a positive incremental settlement count and positive unrounded unit contribution. Hold on missing evidence, unresolved outcomes or an incomplete test window. Never fill future days or substitute modeled inputs. Recompute on corrections. The separate recurring-supplier switching and safety gates still apply.
 
-**Recurring supplier switching.** Before each arm starts, freeze company and verified supplier pairs using the preceding 90 calendar days. Require two or more distinct standard boletos due per pair in that period. Use the [recurrence rule](opportunity-assessment.md#go-to-market-strategy) without a ticket ceiling. This test does not depend on Preview invitations.
+**Recurring supplier switching.** ASSUMPTION: Product must confirm the 90-calendar-day baseline immediately preceding each arm and the strictly positive net principal threshold before exposure. Freeze company and verified supplier pairs with at least two distinct standard boletos due in that baseline. Use the [recurrence rule](opportunity-assessment.md#go-to-market-strategy) without a ticket ceiling. This test does not depend on Preview invitations.
 
-For each pair, compare that baseline with the arm's completed exposure days using printed due dates. Count each canonical obligation once. Use reconciled, unreversed Clara settlements and confirmed external registry settlements. Exclude charges and never infer routing from a missing attempt. Hold for missing coverage, conflicting routes or unresolved routing of a comparison item. Do not drop a loss or change the North Star population.
+Use printed due dates and count each canonical obligation once, excluding charges. Divide each pair's unreversed Clara principal by **all standard principal due for that pair in the baseline**, including external and unpaid bills. Use exact ratios.
 
-Multiply each pair's current principal due by its baseline fraction of principal settled at Clara. Subtract this expected amount from its actual current Clara principal. Sum signed differences across the frozen pairs without rounding. Pairs with no current bills contribute zero. Require strictly positive net principal in each arm independently. No comparable volume means no promotion.
+For the current comparison, select obligations due on the firm's completed exposure days. Exclude obligations already settled or irrevocably routed through any bank before that firm's recorded arm activation. Apply this exclusion to **both actual and expected principal**, not to the baseline or the [North Star](#north-star-metric). Verify timing against dated settlement and routing evidence.
+
+In both periods, credit only reconciled, unreversed Clara settlements. Confirmed external settlements and registry-confirmed open or unpaid items at the reporting timestamp contribute zero Clara principal. Keep their principal due. Never infer unpaid status from a missing attempt. Hold the comparison for missing coverage or conflicting routes. Recompute affected comparisons after late settlements, reversals or corrections. Keep original decisions and independent execution safety holds intact.
+
+Multiply each pair's comparable current principal due by its baseline Clara fraction. Subtract this expected amount from actual Clara principal on those same obligations. Sum signed differences without rounding. Pairs without comparable current bills contribute zero. Require strictly positive net principal per arm; no comparable volume means no promotion.
+
+**Early settlement:** A firm starts Core on Day 15. Clara paid a R$1,000 boleto on Day 14, due Day 16. Count it in the North Star, but add nothing to either side of the Core comparison. If it is the only current bill, hold expansion.
+
+**Confirmed unpaid:** R$100 paid at Clara and R$100 confirmed open give a 50% baseline share. On R$200 of comparable current principal paid at Clara, expected principal is R$100 and net switching is +R$100. If Clara later settles the open baseline bill, recompute the share at 100% and the net shift at zero. The switching gate then fails.
 
 **Example:** Two R$100 payments switch from exclusively external suppliers to Clara. One R$10,000 payment switches from a Clara-only supplier to another bank. Count rises by one; principal falls R$9,800. Hold even if unit contribution passes.
 
