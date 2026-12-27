@@ -200,7 +200,17 @@ Use restricted production records keyed by opaque company ID. Timestamp eligibil
 
 ### Pilot economics
 
-Use the [90-day P&L](pnl-model.md) settlement window separately from the due cohort. Divide centavo sums by 100 for BRL.
+**Interim expansion decision.** Evaluate Core and Liquidity separately after [three full test weeks](#input-leading-metrics), no earlier than Week 6. Use completed São Paulo calendar days of feature exposure through the day before each decision. Include every exposed firm, even without settlements. For an on-time full-arm launch on Day 15, the first window is Days 15–35. A delayed start shifts that window, not Day 90.
+
+Before exposure, Finance and Treasury freeze the no-feature comparison for the same firms and dates. Keep P0 in both scenarios. Compare the following on identical firm-days, preserving negative differences:
+
+1. Sum each day's actual minus expected AP prefunding at the reconciled 23:59 close. Multiply each daily difference by that day's realized annual net spread divided by 360, then sum. Never apply attribution twice.
+2. Subtract actual minus expected variable costs incurred over those days, including failed work. Use the cost ledger below.
+3. Divide by actual minus expected unique, unreversed Clara standard boleto settlements over those days. Count each canonical obligation once per company. Exclude shared costs, build and Pro revenue.
+
+Require both a positive incremental settlement count and positive unrounded unit contribution. Hold on missing evidence, unresolved outcomes or an incomplete test window. Never fill future days or substitute modeled inputs. Recompute on corrections. The separate recurring-supplier switching and safety gates still apply.
+
+**Final reporting.** Use the full [90-day P&L](pnl-model.md) settlement window separately from the due cohort. Divide centavo sums by 100 for BRL. Do not extrapolate interim results or add them to these totals.
 
 | Driver | Calculation and evidence |
 | --- | --- |
@@ -230,7 +240,7 @@ Apply the following checks per stage and continuously during execution. Separate
 
 **Rollback decision:** Group eligible standard first attempts by original dispatch time. Exclude provably unsent reservations. Compute 100 × unreversed `PAID` / resolved attempts. Keep definitive failures and subsequently reversed settlements in the denominator. Never credit a successful replacement to the original attempt. Independently of stage promotion, trigger rate rollback below 90.0% with >= 20 resolved eligible dispatches in any rolling 60 minutes. Apply [safety stops](#alert-thresholds) immediately without a volume floor.
 
-**Additional production count stop.** Require Product and Risk sign-off before [P0](launch-plan.md#production-pilot). Never apply this rule to mock rehearsals. Across all exposed pilot firms, start at live enablement or the last signed incident restart. Order resolved eligible standard first actual dispatches by original dispatch timestamp, then ascending `attempt_id` for ties. Skip unresolved attempts. At every position, examine that dispatch and up to 19 preceding resolved dispatches. No time expiry or stage reset applies.
+**Additional production count stop.** Require Product and Risk sign-off before [P0](launch-plan.md#production-pilot). Never apply this rule to mock rehearsals. Across all exposed pilot firms, start at live enablement or the last signed incident restart. Identify each attempt by `(company_id, attempt_id)`. Order resolved eligible standard first actual dispatches by original dispatch instant, then `attempt_id`, then `company_id`, all ascending. Compare IDs bytewise in UTF-8. Skip unresolved attempts. At every position, examine that dispatch and up to 19 preceding resolved dispatches. No time expiry or stage reset applies.
 
 Stop on the third definitive failure or reversal in any such window, even before 20 resolutions. Count each affected attempt once. On late resolution, insert the attempt in dispatch order. On reversal or correction, update its outcome in place. Recheck every affected window, not just the newest one. Retain earlier incident histories and evaluate their corrections within their original boundaries. Preserve stage samples across restart. Never clear an incident automatically.
 
@@ -333,6 +343,8 @@ Follow the [launch plan](launch-plan.md). Evaluate hourly windows by dispatch ti
 - At 3 firms, two failures among five resolutions hold promotion. A third on dispatch six stops execution.
 - At 10 firms, one failure in the previous stage’s last ten plus two in the next ten triggers rollback.
 - With two failures in an older window, reverse a paid member after 20 newer successes. Recompute and stop immediately.
+- **Tie exception:** Fail dispatches 1 and 10 among 19. Give the next two the same instant and `attempt_id` across firms A and B. Resolve B as paid first. A's failure then sorts twentieth and triggers the stop.
+- **Reverse outcomes:** Resolve A as paid first. B fails at position 21, outside the first failure's window. No count stop. If B fails while A remains unresolved, B is temporarily twentieth. Stop immediately; later insertion of A cannot restart execution.
 - Inject each breach with automation working and stalled. Verify denial within five minutes through automation and independent fallback respectively.
 
 Follow [incident recovery](launch-plan.md#quantitative-rollback-triggers) for restart. Never delete or hide failed samples. Preserve the closed incident and record any new breach separately.
