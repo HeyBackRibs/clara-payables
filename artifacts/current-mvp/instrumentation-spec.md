@@ -127,7 +127,13 @@ Use one consistent ledger snapshot per reading, in centavos. For each date, calc
 
 Verify inbound Pix self-funding and link each qualifying ledger credit by unique ID to one open firm-date gap. Never reuse it across dates or gaps. Count only cleared credits after gap detection through the last pre-release funding check, no later than the payment date’s cutoff. For unreleased gaps, record the final funding check at cutoff. Use that date’s `provider_calendar.boleto_cutoff_time` inclusive in `America/Sao_Paulo`. The [historical 17:00 cutoff](#pilot-baseline) is not a default. Without calendar evidence, do not send.
 
-Let `C` be this gap's linked credits already posted at the reading, net of reversals then known. Exclude them once before allocating funds: `shortfall = max(0, O − max(0, F − C − A))`. Preserve unrelated movements. Take the largest shortfall across approval, D−1 when applicable and the final check. Reconcile each snapshot to the ledger.
+**Peak need without linked Pix.** Let `C` be this gap's linked credits through the reading, net of reversals then known. Let `M` be the matching holds and debits subtracted from this date's obligations in step 1. Include earlier batches on this date, even after settlement. Never count both a hold and its replacement debit.
+
+For measurement only, restore `M` to both demand and resources before removing `C`. This keeps linked funds already spent on the schedule in the calculation. Preserve unrelated movements and earlier dates' priority.
+
+`shortfall = max(0, (O + M) − max(0, F + M − C − A))`
+
+Take the largest shortfall across approval, D−1 when applicable and the final check. Reconcile each snapshot to the ledger. Never restore `M` to spendable funds or use this calculation to authorize a release.
 
 Require unreversed linked credits covering that peak and `available >= O` at the final check. Verify matching coverage for earlier releases. Never add credits to `F` again. Recompute coverage after late reversals. Count documented abandonment without funding as a miss. Missing required readings, ledger coverage, allocation evidence or cutoff yield `INSUFFICIENT_DATA` and block promotion.
 
@@ -145,6 +151,7 @@ Only 1/4 (25%) passes funding, below 35%. If the fourth credit clears exactly at
 **Allocation checks, separate from those four gaps:**
 
 - **Two batches on one date:** Two R$100 payments share R$100 free. One linked R$100 Pix closes the R$100 gap. After the first hold, `O` and `F` both equal R$100. After its debit replaces that hold, both still equal R$100. The peak remains R$100 and the gap counts as funded once.
+- **Another approval on that date:** Start with two R$100 payments, no funds and then R$200 linked Pix. Approve a third R$100 payment before or after the first R$100 hold. In reais, `(O, F, M)` changes from `(300, 200, 0)` to `(200, 100, 100)`. Both give R$300 peak need with `C = 200` and `A = 0`. A later unrelated R$100 deposit provides enough cash but fails the Pix test. Another linked R$100 instead meets both tests.
 - **Monday and Tuesday:** With R$500 free and R$500 due each day, only Tuesday opens a R$500 gap. Before Monday's hold, Tuesday has `F = A = R$500`. After the hold or debit, `F = A = R$0`. Either way, Tuesday has zero available.
 
 ### Existing workflow diagnostics
