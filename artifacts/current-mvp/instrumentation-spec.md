@@ -117,13 +117,19 @@ From Week 6 at earliest, automatically expand passing Core and Liquidity feature
 
 ### Liquidity funding
 
-Aggregate scheduled obligations by firm and payment date across batches. Compare the scheduled total with actual free Clara balance at approval and D−1. Either positive shortfall opens one gap; retain it even after funding or abandonment. A final check alone cannot open a gap.
+At each approval or reapproval, evaluate the firm's entire approved schedule across batches in ascending payment-date order. Include the newly authorized obligations. For `none`, use final submission. Take D−1 readings at 09:00 `America/Sao_Paulo` on the preceding calendar day, including weekends. This proposed observation time does not set dispatch hours. If approval comes later, including on payment day, use approval instead of a retrospective D−1 reading. Always check funding immediately before each release.
+
+Use one consistent ledger snapshot per reading, in centavos. For each date, calculate:
+
+1. `O`: outstanding scheduled principal and charges for that date. Exclude canceled items. Subtract matching active holds or posted debits exactly once. A debit replaces its hold. A released hold no longer covers a still-scheduled obligation.
+2. `A`: sum of `O` for all earlier dates. `F` is free Clara balance, already net of holds and debits. Allocate `available = max(0, F − A)` to the current date before considering later dates. Do not subtract holds or debits from `F` again.
+3. At approval or D−1, `O > available` opens one firm-date gap. Offer the Pix top-up. Retain the gap after funding or abandonment. A release check alone cannot open a gap.
 
 Verify inbound Pix self-funding and link each qualifying ledger credit by unique ID to one open firm-date gap. Never reuse it across dates or gaps. Count only cleared credits after gap detection through the last pre-release funding check, no later than the payment date’s cutoff. For unreleased gaps, record the final funding check at cutoff. Use that date’s `provider_calendar.boleto_cutoff_time` inclusive in `America/Sao_Paulo`. The [historical 17:00 cutoff](#pilot-baseline) is not a default. Without calendar evidence, do not send.
 
-At each reading, subtract the linked credits already reflected in free balance, net of reversals then posted. Preserve every other movement, including unrelated deposits, debits and holds. Reconcile timestamps, scheduled totals and balances to ledger entries. The binding amount is the largest positive difference between scheduled total and this adjusted balance across approval, D−1 and the final check.
+Let `C` be this gap's linked credits already posted at the reading, net of reversals then known. Exclude them once before allocating funds: `shortfall = max(0, O − max(0, F − C − A))`. Preserve unrelated movements. Take the largest shortfall across approval, D−1 when applicable and the final check. Reconcile each snapshot to the ledger.
 
-Require both unreversed linked credits covering that peak and actual final free funds covering the entire scheduled total. Never add credits back to actual funds. Recompute coverage after late reversals. Count documented abandonment without funding as a miss. Missing required readings, ledger coverage, allocation evidence or cutoff yield `INSUFFICIENT_DATA` and block promotion.
+Require unreversed linked credits covering that peak and `available >= O` at the final check. Verify matching coverage for earlier releases. Never add credits to `F` again. Recompute coverage after late reversals. Count documented abandonment without funding as a miss. Missing required readings, ledger coverage, allocation evidence or cutoff yield `INSUFFICIENT_DATA` and block promotion.
 
 **Illustrative [Liquidity gate](#input-leading-metrics) cases:** Assume complete records and four distinct gaps.
 
@@ -135,6 +141,11 @@ Require both unreversed linked credits covering that peak and actual final free 
 | Cutoff | R$100 clears just after cutoff for a R$100 gap. Count a miss. |
 
 Only 1/4 (25%) passes funding, below 35%. If the fourth credit clears exactly at cutoff with full funds verified then, 2/4 (50%) meets the funding gate.
+
+**Allocation checks, separate from those four gaps:**
+
+- **Two batches on one date:** Two R$100 payments share R$100 free. One linked R$100 Pix closes the R$100 gap. After the first hold, `O` and `F` both equal R$100. After its debit replaces that hold, both still equal R$100. The peak remains R$100 and the gap counts as funded once.
+- **Monday and Tuesday:** With R$500 free and R$500 due each day, only Tuesday opens a R$500 gap. Before Monday's hold, Tuesday has `F = A = R$500`. After the hold or debit, `F = A = R$0`. Either way, Tuesday has zero available.
 
 ### Existing workflow diagnostics
 
