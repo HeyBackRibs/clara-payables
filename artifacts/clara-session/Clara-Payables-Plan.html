@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Clara Conta | A weekly payment run for Brazilian businesses</title>
-<style>
+<style id="plan-style">
 @page { size:A4; margin:0; }
 * { box-sizing:border-box; }
 :root { --ink:#10263e; --copy:#1e344c; --blue:#164ce0; --green:#006d63; --sea:#6ce0c1; --muted:#485d75; --fine:#c8d5df; --fog:#f0f5fa; }
@@ -191,6 +191,8 @@ footer b {color:var(--green);font-weight:720;}
 (function(){
  const $=s=>document.querySelector(s);
  const doc=$('.paper'), mode=$('#edit'), fit=$('#fit');
+ const script=document.currentScript, fonts=script.previousElementSibling;
+ const controls=$('.review').outerHTML;
  const parts='header .brand span, h1, h2, h3, p, th, td, .stat .tag, .stat b, .checks .tag, .check, footer span, footer b';
  const measure=()=>{
   const excess=doc.getBoundingClientRect().height>1123;
@@ -210,7 +212,16 @@ footer b {color:var(--green);font-weight:720;}
  $('#print').onclick=()=>{toggle(false);window.print()};
  $('#save').onclick=()=>{
    toggle(false);
-   const page='<!doctype html>\n'+document.documentElement.outerHTML;
+   // Export the handout, not browser sidebars or reviewer annotations.
+   const head=['meta[charset]','meta[name="viewport"]','title','#plan-style']
+     .map(selector=>$(selector).outerHTML).join('\n');
+   const page=`<!doctype html>
+<html lang="en"><head>${head}</head><body>
+${controls}
+${doc.outerHTML}
+${fonts.outerHTML}
+${script.outerHTML}
+</body></html>`;
    const link=document.createElement('a');
    const url=URL.createObjectURL(new Blob([page],{type:'text/html;charset=utf-8'}));
    link.download='Clara-Payables-Plan-Edited.html';
@@ -225,4 +236,4 @@ footer b {color:var(--green);font-weight:720;}
 </script>
 
 
-</body><div id="codex-browser-sidebar-comments-root" style="position: fixed; inset: 0px; pointer-events: none; z-index: 2147483647;"></div></html>
+</body></html>
