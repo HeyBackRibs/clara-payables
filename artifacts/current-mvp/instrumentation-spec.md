@@ -108,7 +108,7 @@ Freeze disjoint firm IDs before feature exposure: Core 10, Liquidity 19, Governa
 | Arm | Live evidence and denominator | Independent promotion gate |
 | --- | --- | --- |
 | Workflow Core | Active = distinct exposed firms with at least one eligible standard boleto due during exposure in the test window. Use **all active firms** for both ratios. From run and settlement records, count those completing at least two distinct batches, each spanning multiple payment dates. Count each run once after all dated releases settle, not per release or retry. Separately count unique active firms explicitly stating they require a file after the Import CNAB prompt. A click alone does not count. | >= 50% repeat completion **and** < 20% CNAB reliance |
-| Liquidity | Divide gaps fully funded by linked inbound self-funding Pix through the inclusive cutoff by all [firm-date gaps](#liquidity-funding). Record Open Finance ITP interest only after insufficient-funds abandonment. Neither prompt clicks nor QR creation count as funding. | >= 35% of gaps |
+| Liquidity | Divide [closed firm-date gaps](#liquidity-funding) fully funded by linked inbound self-funding Pix through cutoff by all closed gaps. Record Open Finance ITP interest only after insufficient-funds abandonment. Neither prompt clicks nor QR creation count as funding. | >= 35% of closed gaps |
 | Governance | Group requests requiring two approvers by submission week. Across the test window, take one duration per fully approved request, from submission to final distinct approval. Use verified business hours below. Report pending, canceled and rejected requests separately. Audit **every** decision and release against maker identity, both approvers and the firm’s configured value tiers (e.g., CFO sign-off at >= R$50,000). Block unsupported mandates within Governance. | Median <= 8 business hours and zero maker-checker bypasses |
 
 Honor existing policies. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Add no Governance approvers or value-based restrictions in Core or Liquidity, including single-user and `none` accounts. Always enforce beneficiary, funding, authorization, registry and execution checks.
@@ -116,6 +116,10 @@ Honor existing policies. For Liquidity firms with `none`, use final submission a
 From Week 6 at earliest, automatically expand passing Core and Liquidity features within prior approvals only while live safety gates hold. Require recurring supplier payments to shift to Clara at positive measured [incremental unit contribution](#pilot-economics). Offer Governance only through [opt-in Pro Preview](#pro-preview-measurement) under its own gates and approvals. Hold failing or unmeasurable features independently. Disable exposure without reversing final payments. Keep CNAB and ITP prompts non-executing; never accept files or initiate debits through them.
 
 ### Liquidity funding
+
+**Decision cohort.** Include every gap opened during Liquidity exposure once the payment date's inclusive provider cutoff has passed. Count by original firm and date, including abandonment misses. Keep future gaps pending outside both counts, even if funded early. Revisit them at each decision. Missing calendar evidence, incomplete required observations for closed gaps or no closed gaps mean `INSUFFICIENT_DATA`. Do not wait for observations not yet due.
+
+**Example:** At the start of Day 36, one of two closed gaps has funding. A third opened on Day 34 for Day 40. Score 1/2 (50%), not 1/3. Include the third only after its Day 40 cutoff. An unfunded third gap then gives 1/3, below 35%. Recheck the gate on each close or correction; hold further expansion if it fails.
 
 At each approval or reapproval, evaluate the firm's entire approved schedule across batches in ascending payment-date order. Include the newly authorized obligations. For `none`, use final submission. Take D−1 readings at 09:00 `America/Sao_Paulo` on the preceding calendar day, including weekends. This proposed observation time does not set dispatch hours. If approval comes later, including on payment day, use approval instead of a retrospective D−1 reading. Always check funding immediately before each release.
 
@@ -209,6 +213,14 @@ Before exposure, Finance and Treasury freeze the no-feature comparison for the s
 3. Divide by actual minus expected unique, unreversed Clara standard boleto settlements over those days. Count each canonical obligation once per company. Exclude shared costs, build and Pro revenue.
 
 Require both a positive incremental settlement count and positive unrounded unit contribution. Hold on missing evidence, unresolved outcomes or an incomplete test window. Never fill future days or substitute modeled inputs. Recompute on corrections. The separate recurring-supplier switching and safety gates still apply.
+
+**Recurring supplier switching.** Before each arm starts, freeze company and verified supplier pairs using the preceding 90 calendar days. Require two or more distinct standard boletos due per pair in that period. Use the [recurrence rule](opportunity-assessment.md#go-to-market-strategy) without a ticket ceiling. This test does not depend on Preview invitations.
+
+For each pair, compare that baseline with the arm's completed exposure days using printed due dates. Count each canonical obligation once. Use reconciled, unreversed Clara settlements and confirmed external registry settlements. Exclude charges and never infer routing from a missing attempt. Hold for missing coverage, conflicting routes or unresolved routing of a comparison item. Do not drop a loss or change the North Star population.
+
+Multiply each pair's current principal due by its baseline fraction of principal settled at Clara. Subtract this expected amount from its actual current Clara principal. Sum signed differences across the frozen pairs without rounding. Pairs with no current bills contribute zero. Require strictly positive net principal in each arm independently. No comparable volume means no promotion.
+
+**Example:** Two R$100 payments switch from exclusively external suppliers to Clara. One R$10,000 payment switches from a Clara-only supplier to another bank. Count rises by one; principal falls R$9,800. Hold even if unit contribution passes.
 
 **Final reporting.** Use the full [90-day P&L](pnl-model.md) settlement window separately from the due cohort. Divide centavo sums by 100 for BRL. Do not extrapolate interim results or add them to these totals.
 
