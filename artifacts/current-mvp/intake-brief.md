@@ -6,10 +6,32 @@
 - Public Clara docs detail payment creation, approvals, and statuses ([Clara Payment Guide](https://ajuda.clara.com/hc/pt-br/articles/42531424668307-Como-fa%C3%A7o-um-pagamento-pela-Clara)). Clara Conta charges R$ 0 boleto/Pix transfer fees ([Clara Conta Digital](https://ajuda.clara.com/hc/pt-br/articles/22006122601491-Informa%C3%A7%C3%B5es-e-vantagens-da-Conta-Digital-da-Clara)); platform subscription pricing stays separate.
 - Repository guardrails in `.omp/AGENTS.md` mandate integer centavos (`BRL`), `America/Sao_Paulo` timestamps, `provider_calendar.csv` cut-offs, idempotency, feature flags, and immutable logs.
 
+### Pilot evidence received
+
+The seven files in `data/` describe a historical sample through 31 October 2026, not the mock's results. The [pilot baseline](instrumentation-spec.md#pilot-baseline) uses 3 August–31 October inclusive in `America/Sao_Paulo`. The import accepted all 13,058 rows without quarantine.
+
+| Evidence | What it establishes | What it does not establish |
+| --- | --- | --- |
+| `companies.csv` | All 40 companies paid through Clara and elsewhere, per `payments.csv`. Nineteen report using bank files elsewhere. | Whether any specific payment used a file or why it went elsewhere |
+| `invoices.csv` + `installments.csv` | 2,481 invoices reconcile to 4,016 installments and R$ 12,684,545.35 in each file. | Complete supplier spend. Do not add the two totals. |
+| `bills.csv` + `payments.csv` | 4,130 bill IDs, 2,148 attempts. Clara settled 25.16% of unique standard boleto principal due. | A complete cross-bank history for Pix or utilities, or proof of ledger debits |
+| `provider_calendar.csv` | 153 dates, 1 August–31 December. All 104 business days have a 17:00 cutoff. | Business opening and closing hours, or January provider coverage |
+| `requests.csv` | 90 Portuguese notes across 38 companies, split 45 each between Sales and Customer Happiness. | Independent votes, confirmed incidents or willingness to switch |
+
+**Decision:** Use [the weekly run](../clara-session/exec-one-pager.md) to move supplier payments from existing banks to Clara Conta. Build P0 and validate real queues together. Test workflow, liquidity and governance in parallel. Evaluate [unit contribution](pnl-model.md) in the pilot and fixed-cost recovery across Clara Brazil’s broader business customer base.
+
+### Commercial decision for the production pilot
+
+The [pilot terms](./prd.md#pro-preview-and-ga-pricing) cover all 40 firms, including the four with two approvers. Every Payables feature costs R$ 0 for 90 days, regardless of balance or Card spend. This keeps fees out of the switching test.
+
+From Week 6, offer **Pro Preview** only after [Governance passes](launch-plan.md#production-pilot). Explain the [GA price and waiver](pnl-model.md#revenue--value-drivers) before explicit opt-in. Measure repeat use, stated preferences and actual balance changes separately. Preview is not consent to pay.
+
+After Day 90, offer paid Pro only when multi-level governance and automated NF-e and receipt accounting exports ship together. Require fresh acceptance at general availability (GA). Keep Core and basic NF-e matching free. Never remove mandatory approvals.
+
 ### Approved Mock Scope (Stakeholder Decisions)
 
 - Model 1 company workspace on Clara Conta with `operator`, `approver`, and `admin` roles. Use English web labels and defer mobile.
-- Keep `company_id` for the 7 future CSV exports covering 40 selected companies. Evaluate that business cohort over 90 days.
+- Use `company_id` for the [90-day cohort](instrumentation-spec.md#pilot-baseline) of 40 historical companies. The exports grant no workspace access.
 - **P0 weekly boleto batch payment run**: Collect the week's `boleto de cobrança` bills. Dispatch the approved batch once for the updated total and show a result for each boleto.
 - Retain typed and uploaded boletos, immediate and scheduled. Reject Pix and 48-digit utility bills everywhere.
 - Apply `none` or `one_approver` and 5-digit OTP. Forbid self-approval.
@@ -34,57 +56,63 @@
 
 - STAKEHOLDER CLAIM: Finance teams juggle fragmented bank portals, spreadsheets, and ad-hoc approvals for supplier bills.
 - STAKEHOLDER CLAIM: Building a local mock of Current MVP accelerates pilot diagnostics before engineering builds Wave 2 features.
-- STAKEHOLDER CLAIM: Future pilot exports will include 7 CSV files covering 40 companies and 90 Portuguese support notes (`requests.csv`).
-- STAKEHOLDER CLAIM: Forthcoming CSV exports will contain fields for DDA sources, mobile entry, external bank payments, and 2-approver policies.
+- STAKEHOLDER CLAIM: Bank-file workflows explain why finance teams prefer their main bank. The [segment comparison](opportunity-assessment.md#target-market--user-segment) supports an association, not causality.
 
 ## Assumptions & Evidence Gaps
 
-- EVIDENCE GAP: Observed 90-day pilot bill TPV awaits `bills.csv`. Include unique bills with `bills.due_date` in the pilot window.
-- ASSUMPTION: Clara Conta pays 20% of CDI ([Clara Conta Digital](https://ajuda.clara.com/hc/pt-br/articles/22006122601491-Informa%C3%A7%C3%B5es-e-vantagens-da-Conta-Digital-da-Clara)) and retains an 8.0% annual net spread.
-- EVIDENCE GAP: Historical pilot configuration and baseline `clara_payables_share_of_wallet_pct` remain unknown until CSV exports arrive in `./data/`.
-- EVIDENCE GAP: Exact CSV column names, key formats, historical attempt semantics, and rejection code enums remain unverified.
-- EVIDENCE GAP: Observed first-attempt settlement success rate and qualitative pilot blockers await `payments.csv` and `requests.csv`.
-- EVIDENCE GAP: Treasury net spread, CIP/Pix clearing fees, and support handling costs await Finance and Operations evidence.
+- ASSUMPTION: The team estimates about 16 net AI-assisted engineering hours for the original MVP. Through #34, `git log --first-parent` records 33 merged PRs. At `8fee600`, `tokei payables sql tests` counts 31,071 code lines, excluding comments and blank lines.
+- ASSUMPTION: [Cohort switching](opportunity-assessment.md#what-must-change-to-reach-the-targets) supports 42–45% in Week 6 and 46–49% in the week ending Day 90. Target 38–41% of cumulative principal across all 90 days.
+- EVIDENCE GAP: Obtain draft, approval, eligibility, dispatch, ledger and boundary evidence before certifying incomplete scores.
+- EVIDENCE GAP: Treasury must verify incremental balances and spread. Finance must verify clearing, support and build costs.
 
 ## Contradictions
 
 - **Rail boundary**: Only `boleto de cobrança` is payable in the single-company workspace. Reject Pix and utilities at individual and batch ingestion and execution regardless of flags.
-- **Resolved — Provisional CSV columns vs. Current MVP UI**: Stakeholder notes describe `DDA`, `mobile`, and `two_approvers` in future CSVs. Current MVP UI covers web, typed/upload entry, and 0 or 1 approver. The provisional relational model retains those fields read-only.
+- **History vs. scope:** The exports include DDA, mobile, two-approver policies, Pix and 129 paid utilities. Keep them read-only. Investigate the utility classifications without treating them as approved behavior.
+- **Identity:** Match 44-digit DDA and 47-digit entered forms within company. Preserve the original bill IDs for audit. Retain the old all-instrument report only for reconciliation.
+- **Proposal vs. mock:** The next release targets one multi-date authorization, separate from the existing single-date demo. Incoming Pix funds the account only. The [proposals](prd.md#proposed-changes-for-validation) do not authorize supplier Pix or change the mock.
 - **Resolved — Full commercial pack vs. concise memo rule**: `.omp/AGENTS.md` favors concise business-case memos. Stakeholder explicitly requested a full commercial documentation pack for Current MVP with clear `EVIDENCE GAP:` markers.
 
 ## Blocking Questions (One-Way Doors)
 
 - **Reversible Decisions (`TWO-WAY DOOR` — Closed for Mock)**:
   - Swappable local mocks for boleto quotes and settlement, provider calendar, and 5-digit OTP.
-  - English UI copy and provisional 7-CSV adapter schema for local simulation.
-- **Open Live-Execution Gates (`ONE-WAY DOOR` — Required Before Any Live Money Movement)**:
-  - **External Vendor Contracts**: Finance and Legal must approve CIP SLAs, clearing fees, and settlement liability before live disbursements.
+  - English UI copy and a separate seven-file adapter for historical analysis.
+- **New production features (`ONE-WAY DOOR` — verify applicable controls before exposure)**:
+  - **DDA enrollment:** Record [CIP/Núclea](https://www.nuclea.com.br/dda-em-alta/) *sacado eletrônico* opt-in per CNPJ before queue access, including dry-runs. Viewing a bill never authorizes payment. Bind each required signer’s OTP to the batch, dates, beneficiaries and amounts. Retain auditable mandates and renew consent after changes.
+  - **Safeguarding:** Legal must confirm Clara IP obligations under [BCB Resolution 80, article 22](https://www.bcb.gov.br/estabilidadefinanceira/exibenormativo?numero=80&tipo=Resolu%C3%A7%C3%A3o+BCB). Protect electronic money and reserve cleared funds before dispatch. Prohibit intraday overdrafts. Never treat customer funds as unrestricted working capital.
+  - **Settlement:** Verify indirect CIP/SILOC clearing via a liquidating bank, including SLA, cutoff, finality, fees and liability. BTG Pactual is an example, not a confirmed partner. Refresh `provider_calendar.csv` before relying on any future cutoff.
+  - **PLD/FT:** Apply [BCB Circular 3,978](https://normativos.bcb.gov.br/Lists/Normativos/Attachments/50905/Circ_3978_v6_L.pdf) risk controls. Match registry payee CNPJ to NF-e issuer. Require independent beneficiary evidence for unlinked DDAs. Of 78 across all dates, 59 matured (R$ 206,409.35). Investigate mismatches, including legitimate assignments. This matching rule is a product control.
+  - **Inbound funding:** Before enabling the QR, verify payer identity, cleared receipts and applicable [PJ Pix limits](https://bcb.gov.br/meubc/faqs/s/pix). The ITP interest prompt collects no bank credentials and grants no mandate.
   - **Treasury Float & Attribution Verification**: Treasury must verify net CDI spread and incremental AP float balances before approving live pilot economics.
-  - **Production Reconciliation & Ledger Sign-Off**: Risk and Accounting must approve production debit, reversal, and crash-recovery procedures before enabling live funds.
+  - **Production Reconciliation & Ledger Sign-Off**: Risk and Accounting must approve debit, reversal and recovery procedures for new payment paths.
+
+**Outside this pilot:** A future interbank debit requires separate [Open Finance participation and initiation authority](https://www.bcb.gov.br/estabilidadefinanceira/openfinance_participantes), customer consent and limit checks. The pilot never initiates that debit.
 
 ## Stage Diagnosis
 
-- **Current Stage**: Define transitioning into Deliver for the reversible Current MVP web mock (`bet_size: new_product_or_major_bet`; `commercial_bet: true`).
-- **Readiness Status**: Scope contradictions and reversible mock design choices are closed. Live-money `ONE-WAY DOOR` gates stay open and block production execution.
-- **Discovery Dependency**: Pilot CSVs will calibrate observable adoption metrics. Finance, Treasury, and Engineering must separately validate live unit economics.
+- **Current stage:** The existing 40-company pilot settled [R$ 2,756,048.68 across rails](pnl-model.md#money-metric-expectations--sources). Continue payments during the [Weeks 1–2 production canary](launch-plan.md#production-pilot): 3 → 10 → 40 firms by Day 14. In Week 1, Product guides 6–8 Core firms through dry-runs on real upcoming DDA queues.
+- **P0 promotion:** Each stage needs at least 20 eligible standard first actual dispatches of its own. Resolve all outcomes and require >= 95.0% settlement, zero duplicate payouts and R$ 0.00 ledger drift. Hold promotion past Day 14 if any gate fails. The separate local mock never moves real funds.
+- **From Week 6:** Expand each Core or Liquidity feature only after it passes its [own gates](launch-plan.md#production-pilot). Require evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution.
 
 ## Recommended Artifacts & Next Steps
 
-1. Complete Stage 1 baseline documents under `artifacts/current-mvp/`: `intake-brief.md`, `opportunity-assessment.md`, `pnl-model.md`, and `prd.md`.
-2. Pass automated writing, grounding, contract, and P&L arithmetic validation across all 4 Stage 1 documents.
-3. Complete 1 independent quality review across all Stage 1 documents and resolve every critical and warning finding.
-4. Obtain written Product Owner sign-off on Stage 1 documents and frozen canonical requirements, flags, events, and metrics.
-5. Produce 3 downstream delivery documents in parallel: `task-breakdown.md`, `instrumentation-spec.md`, and `launch-plan.md`.
-6. Pass cross-document traceability, flag, event, and money-metric alignment checks plus 1 final independent review.
+1. Audit nine extra paid records ([R$ 102,641.49](./instrumentation-spec.md#pilot-baseline)) against debits, registry receipts, reversals and refunds. Investigate duplicate-payment complaints from two firms across banks separately. Neither source proves a loss.
+2. Historical quote replay matches 452/452 standard boleto settlements (R$ 0.00 delta). Confirm general issuer terms separately. Investigate 11 scheduled standard boleto attempts with `AFTER_CUTOFF`.
+3. Explain why 129 historical 48-digit utility bills settled on the boleto rail for R$ 141,233.22. Keep them outside live scope.
+4. Trace 363 due NF-e installments without bills (R$ 1,092,919.29). Do not assume arrears or add them to the denominator.
+5. Obtain actual balances for all 3,600 company-days. Separate new prefunding from existing balances and measure realized net spread.
 
 ## Action Items & Owners
 
 | Action | Owner | Milestone | Exit Criterion |
 | --- | --- | --- | --- |
-| Finalize Stage 1 pack (`intake-brief`, `opportunity-assessment`, `pnl-model`, `prd`) | Product Lead | Pre-Approval Gate | Zero critical or warning validation, P&L, or independent review findings |
-| Approve Stage 1 scope, frozen canonical IDs, and mock boundaries | Product Owner | Stage 1 Sign-Off | Written approval authorizing downstream delivery documentation |
-| Produce `task-breakdown.md`, `instrumentation-spec.md`, and `launch-plan.md` | Delivery Team | Stage 2 Pack Gate | 100% requirement traceability and zero cross-document flag or event drift |
-| Ingest 7 pilot CSV exports into `./data/` and measure baselines | Data + Product Lead | Post-CSV Delivery | Verified pilot TPV, wallet share, rejection rates, and request themes |
-| Approve live P&L, vendor liability, ledger invariants, reversals, and recovery | Finance + Treasury + Legal + Risk + Accounting + Eng | Pre-Live Money Gate | Signed live P&L, vendor SLA/liability contracts, and production ledger/reconciliation sign-off |
+| Reconcile financial exceptions | Payments + Accounting | Before expansion | Registry and ledger outcomes for each candidate repeat; boundary evidence for utilities |
+| Guide real payment preparation | Product + Design | Week 1 | Identify funding, trust and authorization barriers on upcoming DDA items |
+| Verify registry pricing | Product + Payments | Before contract change | Provider confirms grace period, accrual start and rounding against dated examples |
+| Close measurement gaps | Data + Product | Before promotion | Reconcile the [task evidence](task-breakdown.md) with event coverage and verified provider hours |
+| Separate adoption from pricing | Product + Data + Finance | Day 90 | Verify zero Payables fees and compare switching before and after each invitation, including declines |
+| Confirm the Pro offer | Finance + Legal | Before GA billing | Finalize Card activity and reversal rules, waiver disclosures and separate consent for the full bundle |
+| Approve live P&L, vendor liability, ledger invariants, reversals, and recovery | Finance + Treasury + Legal + Risk + Accounting + Eng | Before new exposure | Signed live P&L, vendor SLA/liability contracts, and production ledger/reconciliation sign-off |
 
-*Last Updated: 2026-12-23*
+*Last Updated: 2026-12-26*

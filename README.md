@@ -6,6 +6,15 @@ by default. The demo uses the supplied August–December 2026 business days
 and boleto cutoffs in `America/Sao_Paulo`. The 08:00–18:00 business hours
 and four January rollover dates are simulated.
 
+## Clara session materials
+
+- [90-day plan](artifacts/clara-session/exec-one-pager.md) · [Print-ready HTML](artifacts/clara-session/Clara-Payables-Plan.html). Open the downloaded HTML locally and select **Print / PDF** for the single A4 page.
+- [Pilot analysis](artifacts/clara-payables-pilot-analysis.md) · [Offline charts and tables](artifacts/clara-payables-pilot-analysis.html). This appendix summarizes aggregate findings, assumptions and the proposed experiments. It contains no source records or verbatim customer notes.
+- [Product requirements](artifacts/current-mvp/prd.md) · [Measurement](artifacts/current-mvp/instrumentation-spec.md) · [Economics](artifacts/current-mvp/pnl-model.md) · [Rollout](artifacts/current-mvp/launch-plan.md).
+- [Reviewed AI session history](docs/ai-sessions/index.html). Download the directory to browse the conversation offline.
+
+The plan describes a proposed production rollout. It does not enable real payments or billing in the local demo. The presentation and appendix work offline without the private CSVs.
+
 ## Start the demo
 
 Use `uv`, Python 3.12 and a running local PostgreSQL 16 server. From the project
@@ -703,8 +712,12 @@ time, not tool arguments, results, hidden context or raw session files.
 listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
 filename without `.jsonl`. An optional `@messageID` ends the snapshot at
 that message. Subsequent space-separated message IDs are exclusions. The
-build snapshot omits pilot findings and stops at the integrated test report.
-Do not list worker sessions. A missing local source keeps its archived page
+reviewed snapshot ends at the reconciled pilot analysis. It includes the
+pricing correction, aggregate findings and the commercial decision. Messages
+containing source records or direct pilot references are excluded. Earlier
+figures in the dialogue reflect work in progress; use the plan and appendix
+above for the final assumptions. Do not list worker sessions.
+A missing local source keeps its archived page
 only if the sanitizer and selection are unchanged. Restore the original
 source to regenerate an outdated page. Removing a name retires that page on
 refresh. To withdraw the last page, empty the list and run

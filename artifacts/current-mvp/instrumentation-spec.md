@@ -2,13 +2,17 @@
 
 ## Overview
 
-Measure the [weekly boleto run](prd.md) in one local Clara Conta workspace with operator, approver and admin roles. Keep standard runs, deliberate fault cases and read-only pilot imports in separate datasets. Assign fixtures before execution. Never remove unexpected failures or infer pilot adoption from simulations. No live payments or spending approvals follow from these results.
+The [90-day proposal](../clara-session/exec-one-pager.md) adds features to the ongoing 40-company [production pilot](launch-plan.md#production-pilot). New features require legal, safety, provider and Finance clearance. The proposal authorizes neither payments nor spending. The [weekly boleto run](prd.md) models one local workspace with operator, approver and admin roles. It cannot move real funds. Separate standard runs, deliberate faults, historical imports, rehearsals, sandbox and live evidence. Assign fixtures before execution. Never remove unexpected failures or infer adoption from simulations.
 
 Use `America/Sao_Paulo` throughout. Record each report's source, coverage, window and as-of timestamp. Recompute affected windows after late outcomes and reversals. Preserve the original gate decisions. Use integer BRL centavos, exact ratios for comparisons and Decimal for display. Return `INSUFFICIENT_DATA` for missing inputs, incomplete coverage or zero denominators; never substitute zero.
 
 ## North Star Metric
 
-Calculate `clara_payables_share_of_wallet_pct` daily across the 40 pilot companies. For closing date D, select `bills.due_date` from D−89 through D inclusive. Group by `(company_id, bill_id)` before joining outcomes. Count immutable `bills.amount_centavos` once, never quotes, penalties, retry amounts or batch totals.
+**Proposal: `standard_boleto_share_pct`.** Across all 40 firms, select standard cobrança by printed `bills.due_date`. Map DDA, upload and typed aliases to one validated 44/47-digit code per company. Join outcomes through those aliases. Divide principal with confirmed, unreversed Clara Conta `PAID` settlement by **all** unique standard principal due, times 100. Include external, unknown and unpaid obligations in the denominator, even when CIP blocks dispatch. Count `bills.amount_centavos` once per canonical key. Exclude charges, retries, utilities and Pix.
+
+Day 1 starts the production P0 canary. Target 42–45% at Week 6 and 46–49% at Day 90, each over the last seven due dates inclusive. Target 38–41% cumulatively over Days 1–90. Divide period sums, never average weekly percentages. Compare with the [25.16% baseline](#pilot-baseline); file use and rollout cohorts do not establish causality.
+
+**Existing report, diagnostic only:** `clara_payables_share_of_wallet_pct` retains its daily 40-company window from D−89 through D inclusive. Group by `(company_id, bill_id)` before joining outcomes. Count immutable principal once per bill ID.
 
 | View | Denominator | Numerator | Result |
 | --- | --- | --- | --- |
@@ -19,7 +23,97 @@ Use effective-dated company entitlement records for read-only pilot analytics. N
 
 **Illustrative example:** Clara pays 6,000 centavos of boleto principal. Another bank pays a 2,000-centavo boleto. A utility adds 2,000 centavos. Total Observed Share equals 60%; Eligible-Rail Share equals 75%. Reversing the Clara payment reduces both numerators to zero without changing either denominator.
 
+## Pilot baseline
+
+Follow [Internal pilot reporting](../../README.md#internal-pilot-reporting) in a fresh, dedicated database. Use `--through 2026-10-31` for both import and report. The 90 days cover 3 August through 31 October 2026 inclusive in São Paulo. Use outcomes from the loaded snapshot. Do not mix mock events into this history.
+
+**Import receipt:** All seven files contributed 13,058 accepted rows and zero quarantined rows.
+
+| File | Rows | Full export context |
+| --- | ---: | --- |
+| Companies | 40 | 19 use other-bank files and 21 do not. Approval rules: 26 none, 10 one, 4 two. |
+| Invoices | 2,481 | R$12,684,545.35 |
+| Installments | 4,016 | R$12,684,545.35; matches invoices |
+| Bills | 4,130 | R$12,831,794.71 before normalization |
+| Payments | 2,148 | R$7,318,849.45 across all attempts, not settled TPV |
+| Provider calendar | 153 | 1 August–31 December; 104 business days, 17:00 cutoff, no verified opening or closing hours |
+| Requests | 90 | 38 companies across 1 August–31 October; 89 requests fall inside the 90 days |
+
+### Due principal
+
+Select bills by printed due date. For normalized views, map bills and outcomes to the same canonical key before grouping. For the legacy report, retain `(company_id, bill_id)`. Left join one Clara settlement indicator per key. Keep unpaid bills.
+
+| View | Clara / total centavos | Clara / total count | Share by value |
+| --- | ---: | ---: | ---: |
+| Standard cobrança only, normalized obligations (North Star) | 146,757,801 / 583,365,642 | 437 / 1,598 | **25.16%** |
+| Total Observed Share, legacy bill IDs | 270,199,717 / 792,338,273 | 899 / 2,342 | 34.10% |
+| All types, normalized obligations | 259,941,231 / 699,336,259 | 890 / 2,065 | 37.17% |
+
+- Neither normalized view measures Eligible-Rail Share.
+- Only standard boletos show payments at other banks. All-type shares describe visible obligations, not the full cross-bank wallet. Use standard boletos for the external comparison.
+- Convert validated 44-digit barcodes to 47 digits for matching. Retain other types and unverified codes by ID only in all-type views.
+- Count principal once per obligation and credit any confirmed Clara settlement once. The import contains 518 extra bill IDs, including 277 due in this window. No matches conflict on payee, installment, amount or due date. Withhold normalized results on any such conflict.
+- Other banks settled 1,080 normalized standard boletos due in the window (R$4,109,328.16). All came only from DDA and show no Clara attempt. Another 81 (R$256,750.25) lack a known settlement. File users show 9.47% normalized standard boleto share versus 47.55% for other companies.
+
+### Settlements and activity
+
+Select unreversed Clara `PAID` rows by `settled_at_sp`, **without a due-date filter**. Join back to all bills by company and bill ID for principal and type. Count each paid ID once for TPV. Count distinct companies per week, not attempts.
+
+- `settled_tpv_brl`: 275,100,831 centavos (R$2,751,008.31) across 916 IDs, averaging R$3,003.28. These include 17 due after October, outside the wallet numerator. Gross payments total R$2,756,048.68 including R$5,040.37 in charges.
+- The boleto rail accounts for 581 settlements: 452 standard boletos and 129 utilities. Pix accounts for 335. Other banks separately show 1,083 settlements, including three due after October.
+
+| `weekly_active_paying_companies` out of 40 | Weeks 1–6 from 3 August | Weeks 7–12 from 14 September | Week 13, 26–31 October (partial) | Full weeks at >= 32 |
+| --- | --- | --- | ---: | ---: |
+| All types | 1, 11, 6, 24, 25, 34 | 31, 33, 35, 35, 35, 35 | 37 | 6/12 |
+| Standard boleto only | 0, 0, 1, 12, 14, 25 | 20, 22, 21, 24, 25, 24 | 24 | 0/12 |
+
+Including the partial week, all types reach 32 in 7/13 weeks. Standard boletos alone never reach 32. Do not attribute historical Pix or utility activity to the MVP.
+
+### Attempt proxy and missing evidence
+
+The export records 1,065 Clara attempts: 916 `PAID`, 135 `REJECTED` and 14 `FAILED`. Order Clara rows by `attempted_at` across each obligation's history. Compare the earliest status with any eventual `PAID` status. Keep retries in the history, never as new first attempts. If tied first timestamps yield different outcomes, withhold the affected proxy until the source confirms order. Do not break ties by arbitrary IDs.
+
+| Historical grouping | First row paid | Eventually paid |
+| --- | ---: | ---: |
+| Company + bill ID | 778/920 | 916/920 |
+| Normalized, all types | 771/911 (84.63%) | 907/911 |
+| Normalized, standard boleto | 335/446 (75.11%) | 443/446 (99.33%) |
+
+First standard boleto misses comprise 80 `AFTER_CUTOFF`, 23 `AMOUNT_BELOW_UPDATED_VALUE`, 6 `PROVIDER_ERROR` and 2 `REJECTED_BY_APPROVER`. The export includes refusals before execution. Neither first-row nor eventual success proves eligible dispatch performance.
+
+Return `INSUFFICIENT_DATA` for the following measures. Historical signals neither pass gates nor trigger rollback.
+
+| Measure | Missing evidence and investigation leads |
+| --- | --- |
+| Eligible-Rail Share | No company Pix entitlement history on due dates. |
+| Conversion and approval turnaround | No complete draft starts, submissions, approval pairs or verified business hours. |
+| First-attempt success and cutoff accuracy | No verified dispatch sequence, boundary decisions or flag history. A cutoff rejection alone cannot establish rollover accuracy. |
+| Duplicate payouts | Nine extra Clara `PAID` records across three companies total R$102,641.49. Reconcile ledger debits and reversals. Complaints from two firms alone do not confirm cross-bank duplicates. |
+| Utility leakage | 145 historical 48-digit bills show 155 attempts and 129 payments (R$141,233.22). Imports do not establish operational acceptance. |
+| Pricing and coverage | Historical quote replay matches 452/452 standard boleto settlements (R$ 0.00 delta). Confirm general pricing rules with the provider. Audit 11 scheduled `AFTER_CUTOFF` cases against dispatch logs. Investigate 363 due NF-e installments without bills (R$1,092,919.29); never impute boleto principal. Of 78 unlinked DDAs across all dates, 59 matured (R$206,409.35). |
+| Actual float, yield, costs and contributions | No Treasury balance series, attribution, verified spread or complete cost ledger. Keep [incremental scenarios](pnl-model.md) separate. |
+
 ## Input (Leading) Metrics
+
+**P0 production canary, Weeks 1–2.** Target 3 → 10 → 40 firms by Day 14 under all [production safety and permission gates](launch-plan.md#production-pilot). Record CIP/Núclea `sacado eletrônico` opt-in per CNPJ before DDA queue access, including guided dry-runs.
+
+**Stage sample.** Select each firm's first actual dispatch per canonical standard boleto across its full history before applying the [eligibility rules](#guardrail-metrics). Assign each eligible dispatch to the active P0 stage by original dispatch time and firm exposure. Count all qualifying production dispatches from stage entry through the decision. Apply late outcomes to their original dispatches. Never pool stages or count retries, historical imports, rehearsals, sandbox or injected traffic.
+
+**Promotion.** Each stage, including 40 firms, needs >= 20 eligible standard first actual dispatches, not 20 firms. Require all outcomes to resolve, >= 95.0% unreversed `PAID`, zero duplicate payouts and R$ 0.00 per-item ledger drift. Hold below the floor or with any unresolved outcome, even on Day 14. For example, 19/19 holds; 19/20 with one definitive failure meets the volume and rate gates only. This floor applies neither to individual feature arms nor to the separate 50/200 mock samples.
+
+**Live feature canaries, Weeks 3–5.** Freeze disjoint firm IDs before feature exposure: Core 10, Liquidity 19, Governance 4, P0 only 7. Prevent cross-arm user exposure. Keep assignment, exposure, eligibility and outcome timestamps by opaque ID in restricted records. Show counts alongside rates. Exclude Week 1 guided dry-runs and Day 14 P0 coverage from feature results.
+
+| Arm | Live evidence and denominator | Independent promotion gate |
+| --- | --- | --- |
+| Workflow Core | Active = distinct exposed firms with at least one eligible standard boleto due during exposure in the test window. Use **all active firms** for both ratios. From run and settlement records, count those completing at least two distinct batches, each spanning multiple payment dates. Count each run once after all dated releases settle, not per release or retry. Separately count unique active firms explicitly stating they require a file after the Import CNAB prompt. A click alone does not count. | >= 50% repeat completion **and** < 20% CNAB reliance |
+| Liquidity | Compare scheduled total with free Clara balance at approval and D−1. Count one gap per firm and payment date if either reading shows a shortfall. Of all such gaps, count the fraction that linked inbound self-funding Pix credits fully cover before cutoff. Verify posted credits in the ledger. Never reuse credits. Record Open Finance ITP interest only after insufficient-funds abandonment. Neither prompt clicks nor QR creation count as funding. | >= 35% of gaps |
+| Governance | Group requests requiring two approvers by submission week. Across the test window, take one duration per fully approved request, from submission to final distinct approval. Use verified business hours below. Report pending, canceled and rejected requests separately. Audit **every** decision and release against maker identity, both approvers and the firm’s configured value tiers (e.g., CFO sign-off at >= R$50,000). Block unsupported mandates within Governance. | Median <= 8 business hours and zero maker-checker bypasses |
+
+Honor existing policies. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Never add approvals or blocks to single-user or `none` accounts in Core or Liquidity.
+
+From Week 6, automatically expand passing Core and Liquidity features within prior approvals only while live safety gates hold. Require recurring supplier payments to shift to Clara at positive measured [incremental unit contribution](#pilot-economics). Offer Governance only through [opt-in Pro Preview](#pro-preview-measurement) under its own gates and approvals. Hold failing or unmeasurable features independently. Disable exposure without reversing final payments. Keep CNAB and ITP prompts non-executing; never accept files or initiate debits through them.
+
+**Existing workflow diagnostics.** Keep these targets separate from live feature gates. A paying company differs from an active Core firm.
 
 | Metric | Grain, calculation and source | Target |
 | --- | --- | --- |
@@ -37,6 +131,30 @@ For each business date, intersect `[submission, approval)` with `[business_open_
 
 **Illustrative example:** Three members share one approval. Two hours before close plus one hour after the next business opening contribute one three-hour observation.
 
+### Pro Preview measurement
+
+Keep Weeks 1–5 free of pricing prompts. From Week 6, invite eligible firms only after Governance passes its median and bypass tests and all safety and evidence gates hold. Disclose [future terms](prd.md#pro-preview-and-ga-pricing) before explicit opt-in. Never enroll firms automatically, including the four Governance firms. Audit mandatory approvals through decline, timeout and exit. Preview covers advanced governance, not full export. Keep the basic NF-e match badge free.
+
+Use restricted production records keyed by opaque company ID. Timestamp eligibility, first delivered invitation, terms disclosure, response, opt-in and exit. Retain the terms version and subsequent changes without restarting exposure. Report cumulative counts and denominators weekly through Day 90 by original arm. Break down invitee outcomes by first invitation week. These measures add no promotion gates.
+
+| Signal | Calculation |
+| --- | --- |
+| Reach and opt-in | Divide invited firms by all firms ever eligible through cutoff. Divide firms explicitly opting in after disclosure by all invited firms. Retain exits in uptake. Split remaining invitees into declines, timeouts and pending decisions. |
+| Repeat use | Divide firms completing advanced approvals in at least two distinct pilot weeks by all opt-ins. Count each fully authorized request once at final approval during Preview. Exclude canary use, retries and duplicate batch members. Show firms with less than two weeks of observation separately. |
+| Nonbinding preference | Divide each latest stated choice by all invitees: pay R$ 390/month, seek a balance waiver, seek a Card waiver, neither, or no response. Ask separately about moving balances to Clara. Show yes, no and no response over the same denominator. Neither answer authorizes billing. |
+| Funding and balances | From invitation through cutoff, report firms with fresh external funding over all invitees and net BRL from unique posted credits after reversals. Exclude internal transfers. Separately average daily closing Clara Conta balances per firm from the next full day through cutoff. Compare with Treasury’s no-offer estimate for the same days. Sum signed differences across invitees, including nonfunders. Show coverage and separate existing balances from incremental estimates. Never count a balance-day twice across AP float and waiver economics. |
+| Supplier switching | Split North Star principal by printed due date before, on and after each firm's first invitation date, regardless of response. Keep never-invited firms separate. Show Clara and total principal and their ratio per group. Reconcile sums to the unchanged 40-firm measure. Do not infer causality. |
+
+**Billing audit.** Daily, reconcile all 40 firms against Payables invoices and collections for service on Days 1–90. Require R$ 0 per firm for every feature without waiver tests. Flag any fee before credits or refunds, including later backbilling. Preview participation, repeat use, preference and funding never count as paid conversions.
+
+**GA only.** Keep Core free. After Day 90, require both multi-level governance and full automated accounting export of NF-e and payment receipts. Verify separate explicit acceptance of paid terms by an authorized customer before activation. Never charge for delay, silence or refusal. Block billing until Finance defines the Card activity window and reversal rules.
+
+- Report acceptances over all firms receiving GA offers by first offer month. Show former Preview participants separately.
+- Each month, split active Pro company-months into balance only, Card only, both or neither. Count each once.
+- Use monthly average Clara Conta balance >= R$ 100,000 or active Clara Corporate Card spend. Automatically waive R$ 390 only while either qualifies.
+- Reconcile R$ 0 waivers and R$ 390 invoices separately. Show unpaid invoices and reversals.
+- Count each firm once at its first fully collected, unreversed Pro fee, even after earlier waivers. Divide payers through cutoff by all firms in each GA offer cohort.
+
 ### Pilot economics
 
 Use the [90-day P&L](pnl-model.md) settlement window separately from the due cohort. Divide centavo sums by 100 for BRL.
@@ -44,16 +162,19 @@ Use the [90-day P&L](pnl-model.md) settlement window separately from the due coh
 | Driver | Calculation and evidence |
 | --- | --- |
 | `settled_tpv_brl` | Sum original principal once per unique Clara bill with `settled_at_sp` in the window and current `PAID` status. Remove reversals. Divide by settled bill count for average ticket. Report settlement counts and percentages by rail. |
-| `avg_float_balance_brl` | Reconcile daily 23:59 posted snapshots to the ledger. Sum Treasury-identified AP prefunding across companies each day, then average all 90 daily totals. Exclude unrelated balances. Compute implied float days as average AP float × 90 / settled TPV. |
+| `avg_float_balance_brl` | Reconcile each firm's daily 23:59 posted snapshot to its ledger. Sum Treasury-identified AP prefunding across companies each day, then average all 90 daily totals. Exclude unrelated balances. Compute implied float days as average AP float × 90 / settled TPV. |
 | `float_yield_revenue_brl` | Multiply average AP float by Treasury's incremental fraction versus the no-AP counterfactual, annual net spread and 90 / 360. Apply attribution once. Exclude direct payment fees and card retention. |
 | `variable_rail_and_registry_cogs_brl` | Sum one expense per `cost_event_id` by incurred date, including unsuccessful work. Divide by settled count for unit COGS. Match upload, quote and clearing costs to the cost ledger; never add log copies. |
-| Contribution | Subtract variable costs from yield for gross profit. Subtract recurring OpEx for operating contribution, then upfront build for Net Contribution. Use Finance actuals separately from scenarios. |
+| Incremental unit contribution | Divide incremental AP yield less incremental variable costs by additional unique standard settlements versus the Finance-approved counterfactual. Require positive incremental count and contribution. Keep shared OpEx and build separate. |
+| Contribution | Subtract variable costs from yield for gross profit. Subtract recurring OpEx for operating contribution, then upfront build for Net Contribution. Include no pilot Pro revenue. Never double-count balance yield or credit card retention. |
+
+**ASSUMPTION:** Model R$2.45 per DDA settlement and 8% annual net spread on a 360-day basis. Break-even needs 2.20 incremental float days for Core and 2.90 days for the full external mix. At constant mix, 47.2% exit share implies R$1.29M and 338 extra settlements per quarter, not ramp-period results. See [unit economics](pnl-model.md#unit-economics--breakeven).
 
 Finance must supply a unique cost ledger with opaque `cost_event_id`, company, incurred timestamp, component, source reference and integer centavos. Include refused calls, timeouts, status lookups, retries, storage and support even without settlement events. Reuse the charge ID across records, not across distinct charges. Treat unverified amounts as unknown, not free.
 
 ## Guardrail Metrics
 
-Apply the following checks per stage and continuously during execution. Separate standard performance from fault expectations. Enforce safety across both datasets.
+Apply the following checks per stage and continuously during execution. Separate standard performance from fault expectations. Enforce safety across both datasets. For live gates, group dispatch history across all canonical aliases. Require zero duplicate payouts, R$ 0.00 per-item ledger drift and >= 95.0% eligible first-attempt settlement success. Never pool sandbox and live samples.
 
 | Metric | Observation and calculation | Target |
 | --- | --- | --- |
@@ -64,7 +185,7 @@ Apply the following checks per stage and continuously during execution. Separate
 
 **Provisional stage rate:** Keep unresolved `PROCESSING` attempts in the denominator, not the numerator. Show their count, age since dispatch and held centavos. Block promotion on any unresolved attempt. Poll status with the original key and flag ages above the provider SLA separately. Never resend unknown, settled or externally paid obligations.
 
-**Rollback decision:** Group eligible standard first attempts by original dispatch time. Exclude provably unsent reservations. Compute 100 × unreversed `PAID` / resolved attempts. Keep definitive failures and subsequently reversed settlements in the denominator. Never credit a successful replacement to the original attempt. Apply the PRD's 90.0% rollback threshold separately from its 95.0% promotion threshold.
+**Rollback decision:** Group eligible standard first attempts by original dispatch time. Exclude provably unsent reservations. Compute 100 × unreversed `PAID` / resolved attempts. Keep definitive failures and subsequently reversed settlements in the denominator. Never credit a successful replacement to the original attempt. Independently of stage promotion, trigger rate rollback below 90.0% with >= 20 resolved eligible dispatches in any rolling 60 minutes. Apply [safety stops](#alert-thresholds) immediately without a volume floor.
 
 For TASK-004 through TASK-009, persist restricted boundary audit records for acceptance and rejection, even without dispatch. Capture normalized rail classification without raw codes, decision timestamp, boundary, requested and effective dates, action, calendar version and flag snapshot. Count any accepted 48-digit utility at ingestion. Missing boundary evidence yields `INSUFFICIENT_DATA` and blocks promotion.
 
@@ -74,7 +195,7 @@ If one boleto settles at cutoff, block the next member one second later. Preserv
 
 ## Event Taxonomy
 
-Prefix business keys with company_id. The envelope and member context below apply to every row.
+The existing mock events below do not establish live exposure, multi-date completion, prompt responses, funding or dual approval. Require independent live records for each gate. Prefix business keys with company_id. The envelope and member context below apply to every row.
 
 | Event | Producer and trigger | Business key | Required properties |
 | --- | --- | --- | --- |
@@ -135,8 +256,9 @@ Never export raw idempotency keys, personal data, raw reasons, OTPs, credentials
 | Dashboard | Owner | Operator view and action |
 | --- | --- | --- |
 | Payment safety | Payments on-call | Refresh on each decision and outcome. Show stage, rolling counts, eligibility exclusions, holds, flags, cutoff discrepancies and ledger differences. Drill from batch to bill and attempt before retrying definitive eligible failures only. |
-| Pilot adoption | Product + Data | Show weekly activation, conversion by source, approval duration and backlog, both rolling shares and their centavo sums. Split by segment and other-bank file use. Investigate gaps with categorized request themes. |
+| Pilot adoption | Product + Data | Show trailing seven-day and cumulative standard shares with centavo sums, arm gates, weekly activation, conversion by source, approval duration and backlog. Split by segment and file use. Keep legacy views separate. Investigate gaps with categorized request themes. |
 | Pilot economics | Finance + Treasury | Show daily float coverage, 90-day principal, ticket, rail mix, unit costs, yield and both contributions. Separate illustrative scenarios from observations. |
+| Pro Preview | Product + Data + Finance | Show invitation cohorts, switching, uptake, repeat use, preferences, funding and incremental balances. Investigate any pilot fee immediately. Separate GA waivers and collections. |
 
 ## Alert Thresholds
 
@@ -145,11 +267,11 @@ Follow the [launch plan](launch-plan.md). Evaluate rolling windows by dispatch t
 | Trigger | Owner and action |
 | --- | --- |
 | < 90.0% success with >= 20 resolved eligible standard first attempts in any rolling 60 minutes | Payments on-call: automatically set `ap_payment_execution_enabled = false` within 5 minutes. |
-| >= 1 duplicate, utility acceptance, any Pix acceptance or dispatch, other safety breach, cutoff accuracy < 100% or any nonzero ledger delta | Same automatic stop within 5 minutes, without a volume floor. Verify master and `ap_scheduled_payments_enabled` at dispatch. Reject Pix on all paths regardless of flags. |
+| >= 1 duplicate, utility acceptance, supplier Pix acceptance or dispatch, other safety breach, cutoff accuracy < 100% or any nonzero ledger delta | Stop unsent work automatically within 5 minutes without a volume floor. Keep an independent manual stop. Verify master and `ap_scheduled_payments_enabled` at dispatch. Reject Pix on every AP path regardless of flags. Live inbound self-funding sits outside AP. |
 | Stage success < 95.0%, unresolved attempts, missing gate evidence, failed guardrail or insufficient volume | Engineering freezes promotion, including 90.0% to below 95.0% and low-volume misses. Keep reconciling after a stop. Require terminal outcomes, zero delta, passing regressions and Product plus Engineering approval before restart. |
-| Stage prerequisites | Stage 0: flags off, zero sends. Stage 1: both policies and >= 50 eligible standard first attempts. Stage 2: >= 200 eligible standard first attempts plus every separate fault case correct. Stage 3: reconcile 13 weekly runs over 90 days and seven-file fixtures. Require >= 95.0% wherever execution applies. |
+| Mock stage prerequisites only | Stage 0: flags off, zero sends. Stage 1: both policies and >= 50 eligible standard first attempts. Stage 2: >= 200 eligible standard first attempts plus every separate fault case correct. Stage 3: reconcile 13 weekly runs over 90 days and seven-file fixtures. Require >= 95.0% wherever execution applies. |
 | Weekly active < 32, conversion < 80.0% or median > 8.0 business hours | Product + Data investigate adoption. Product Design blocks onboarding below 90% unassisted completion or above zero wrong-date approvals across 8 operators and 4 approvers. |
-| Illustrative Base TPV < R$ 8,574,000 recurring or < R$ 51,429,000 full recovery | Finance + Treasury review actual inputs. Flag operating losses and hold scale for negative 90-day Net Contribution. Apply [risk gates](opportunity-assessment.md) and [live approvals](intake-brief.md) separately. |
+| Share below target or missing/nonpositive incremental unit contribution | Product, Finance and Treasury investigate conversion and measured unit economics before scale. Test shared OpEx recovery at general availability, not as a pilot veto. Keep [risk gates](opportunity-assessment.md) and [live approvals](intake-brief.md) separate. |
 
 **Rolling-window tests:** Use eligible standard first attempts in one hour.
 
@@ -162,13 +284,13 @@ Follow the [launch plan](launch-plan.md). Evaluate rolling windows by dispatch t
 
 ## Assumptions & Evidence Gaps
 
-- ASSUMPTION: Apply the rolling sample floor to resolved attempts in rehearsal. Product must confirm this rule before live use.
+- ASSUMPTION: Apply the rolling sample floor to resolved attempts in rehearsal. Product must confirm this rule before applying it to new production features.
 - EVIDENCE GAP: Verify the provider timeout SLA before setting the overdue alert. Show unresolved attempts immediately.
 - ASSUMPTION: Use consecutive seven-day pilot weeks from day one. Label the final partial week separately.
 - ASSUMPTION: Attribute later submissions and approvals to their start cohorts through the report timestamp.
-- EVIDENCE GAP: Pilot CSVs, historical eligibility, settlement provenance, attempt ordering, wallet baseline and percentage target remain unavailable.
+- EVIDENCE GAP: Confirm live exposure records, both balance readings, explicit file requirements and final approval identities before scoring canaries.
 - EVIDENCE GAP: Payment exports alone cannot recover abandoned drafts, submission times, full approval histories or missing provider hours.
 - EVIDENCE GAP: Frozen events lack complete boundary observations, flag history, ledger entries and refusal costs. Require independent operational evidence.
-- EVIDENCE GAP: Verify cost rates, Treasury attribution, balance history, spread and provider calendars before reporting affected results.
+- EVIDENCE GAP: Verify cost rates, Treasury attribution, balance history and spread. Do not extrapolate the supplied calendar beyond 31 December 2026.
 
-*Last Updated: 2026-12-23*
+*Last Updated: 2026-12-26*
