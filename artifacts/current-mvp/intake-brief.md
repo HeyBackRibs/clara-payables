@@ -91,8 +91,8 @@ After Day 90, offer paid Pro only when multi-level governance and automated NF-e
 
 ## Stage Diagnosis
 
-- **Current stage:** The existing 40-company pilot settled [R$ 2,756,048.68 across rails](pnl-model.md#money-metric-expectations--sources). Continue payments during the [Weeks 1–2 production canary](launch-plan.md#production-pilot): 3 → 10 → 40 firms by Day 14. In Week 1, Product guides 6–8 Core firms through dry-runs on real upcoming DDA queues.
-- **P0 promotion:** Each stage needs at least 20 eligible standard first actual dispatches of its own. Resolve all outcomes and require >= 95.0% settlement, zero duplicate payouts and R$ 0.00 ledger drift. Hold promotion past Day 14 if any gate fails. The separate local mock never moves real funds.
+- **Current stage:** The existing 40-company pilot settled [R$ 2,756,048.68 across rails](pnl-model.md#money-metric-expectations--sources). Keep payments running during the [Weeks 1–2 production canary](launch-plan.md#production-pilot). Reaching 3 → 10 → 40 firms by Day 14 requires exceptional volume. At historical average volume, allow about 54, 16 and 4 days respectively. In Week 1, Product guides 6–8 Core firms through dry-runs on real upcoming DDA queues.
+- **P0 promotion:** Each stage needs at least 20 eligible standard first actual dispatches of its own. Resolve all outcomes and require >= 95.0% settlement, zero duplicate payouts and R$ 0.00 ledger drift. Hold promotion past Day 14 if any gate fails. Defer experiments until all three stages pass. Keep the original 90-day clock. The separate local mock never moves real funds.
 - **From Week 6:** Expand each Core or Liquidity feature only after it passes its [own gates](launch-plan.md#production-pilot). Require evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution.
 
 ## Recommended Artifacts & Next Steps
@@ -109,6 +109,7 @@ After Day 90, offer paid Pro only when multi-level governance and automated NF-e
 | --- | --- | --- | --- |
 | Reconcile financial exceptions | Payments + Accounting | Before expansion | Registry and ledger outcomes for each candidate repeat; boundary evidence for utilities |
 | Guide real payment preparation | Product + Design | Week 1 | Identify funding, trust and authorization barriers on upcoming DDA items |
+| Approve live stops | Product + Risk | Before P0 | Verify [low-volume, hourly and safety triggers](instrumentation-spec.md#guardrail-metrics), automatic stop and independent manual fallback |
 | Verify registry pricing | Product + Payments | Before contract change | Provider confirms grace period, accrual start and rounding against dated examples |
 | Close measurement gaps | Data + Product | Before promotion | Reconcile the [task evidence](task-breakdown.md) with event coverage and verified provider hours |
 | Separate adoption from pricing | Product + Data + Finance | Day 90 | Verify zero Payables fees and compare switching before and after each invitation, including declines |

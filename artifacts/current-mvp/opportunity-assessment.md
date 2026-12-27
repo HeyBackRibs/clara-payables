@@ -44,9 +44,11 @@ The [due-date cohort](instrumentation-spec.md#pilot-baseline) includes 1,598 dis
 
 - **Workflow:** Group external obligations by company and Monday of the printed due week. In Core, 449/457 bills fall in 93 multi-item company-weeks. Of those, 92 span multiple settlement dates. Confirm that operators run two weeks through Clara without exporting a file.
 - **Trust:** Clara settled 4.63% of DDA-only principal, excluding items with an upload or typed copy. Across the full export, 518 pairs represent the same boleto in both formats. Nine obligations show two Clara settlements each. Audit R$ 102,641.49 of extra records against debits, reversals and refunds. Check cross-bank complaints from two firms separately; the notes do not identify the affected obligations. Source: `requests.csv` and `payments.csv`.
-- **Authority:** The four two-approver firms show 0.85% Clara share and R$ 471,269.98 outside. Other banks settled five of six boletos at or above R$ 50,000, worth R$ 313,149.89. These overlap segments. Of 40 companies, 22 list one user. Invite signers only in Governance. Never add approvals or blocks to single-user or `none` firms in Core or Liquidity. Source: `companies.csv`, `bills.csv` and `payments.csv`.
+- **Authority:** The four two-approver firms show 0.85% Clara share and R$ 471,269.98 outside. Other banks settled five of six boletos at or above R$ 50,000, worth R$ 313,149.89. These overlap segments. Of 40 companies, 22 list one user. Invite signers only in Governance. Add no Governance approvers or value-based restrictions in Core or Liquidity. Keep all beneficiary, funding, authorization, registry and execution checks, including for single-user and `none` firms. Source: `companies.csv`, `bills.csv` and `payments.csv`.
 
-**H2 · Cash sits elsewhere.** The other 19 firms use no bank file and require at most one approver. Clara settled R$ 1,140,181.63 of R$ 2,363,937.27 due (48.23%). Other banks settled R$ 1,071,616.11. Cash constraints can also limit H1. Compare funding gaps at approval and D−1 against actual incoming Pix credits, cutoff and settlement. For `none`, use final submission as the approval point without adding a signer. A QR click proves no transfer. Source: `companies.csv`, `bills.csv` and `payments.csv`.
+**H2 · Cash sits elsewhere.** The other 19 firms use no bank file and require at most one approver. Clara settled R$ 1,140,181.63 of R$ 2,363,937.27 due (48.23%). Other banks settled R$ 1,071,616.11. Cash constraints can also limit H1. Source: `companies.csv`, `bills.csv` and `payments.csv`.
+
+Count one [funding gap](launch-plan.md#production-pilot) per firm and payment date if approval or D−1 shows a shortfall. For `none`, use final submission as the approval point without adding a signer. Compare linked, cleared, unreversed Pix credits against the peak shortfall without those credits through the last pre-release check. Require coverage by the inclusive provider cutoff and full funds at release. Never reuse credits. A QR click proves no transfer.
 
 **H3 · First-run failures undermine repeat use.** Across the pilot, 111/446 first Clara boleto attempts failed or met rejection (24.89%). Cutoff accounts for 80 and an amount below the updated quote for 23. Under independent outcomes, `1 − (335/446)^15` implies a 98.63% chance of at least one exception in a 15-boleto run. This is a stress illustration, not an observed batch failure rate. Common cutoffs correlate failures. Execution cannot explain the absence of attempts on externally paid bills. Source: `payments.csv`.
 
@@ -79,7 +81,8 @@ The [commercial model](pnl-model.md) rounds the exit share to 47.2% before sizin
   - `median_approval_turnaround_hours`: TARGET: <= 8.0 business hours from submission to final approval. Count business time on `provider_calendar` business days in `America/Sao_Paulo`.
 - **Guardrail Metrics (Canonical Set — Matching `prd.md`)**:
   - `first_attempt_settlement_success_rate_pct`: TARGET: >= 95.0% of eligible first execution attempts (excluding user-canceled drafts and `ALREADY_PAID_ELSEWHERE`) settle `PAID`.
-  - Hold expansion below 95.0% first-attempt success. Trigger [rate rollback](instrumentation-spec.md#guardrail-metrics) below 90.0% across at least 20 resolved eligible standard first dispatches in a rolling 60-minute window. Safety stops require no minimum volume.
+  - Hold expansion below 95.0% first-attempt success. Apply [hourly rollback](instrumentation-spec.md#guardrail-metrics) below 90.0% across at least 20 resolved eligible standard first dispatches in any rolling hour. Zero-floor stops require no minimum volume.
+  - **Production only:** Require Product and Risk sign-off on the [additional stop](instrumentation-spec.md#guardrail-metrics) before P0. Count up to 20 consecutive resolved eligible standard first dispatches across exposed firms and stages, without time expiry. Automatically stop unsent work within five minutes of the third definitive failure or reversal, even before 20 outcomes.
   - `duplicate_payout_count`: TARGET: 0 duplicate payouts across retries, timeouts, and concurrent clicks.
   - `utility_bill_leakage_count`: TARGET: 0 accepted 48-digit utility bills at ingestion and execution.
   - `cutoff_rollover_accuracy_pct`: TARGET: 100% exact next-business-day rollover in `America/Sao_Paulo`.
@@ -122,12 +125,12 @@ In `payments.csv`, cutoff and stale-amount rejections account for 103 of 111 fir
 ## Go-to-Market Strategy
 
 - **Mock Rollout**: Exercise 1 local company with default-deny execution and scheduling flags. `ap_payment_execution_enabled` stops batch and individual execution when off. `ap_pix_rail_enabled` is historical only; test denial even when true. `ap_scheduled_payments_enabled` controls scheduling.
-- **Live pilot:** Use the [P0 and adoption gates](launch-plan.md#production-pilot). Keep pricing prompts out of Weeks 1–5. Run disjoint canaries in Weeks 3–5. Test configurable tiers only in Governance, such as CFO sign-off at >= R$ 50,000.
-- **From Week 6:** Auto-promote each passing Core or Liquidity feature to eligible accounts. Require evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution. Invite firms to Pro Preview only after Governance passes. Disclose GA terms before opt-in. Separate switching before and after each invitation because future waivers can influence current funding.
+- **Live pilot:** Start disjoint experiments in Week 3 at the earliest, after the [40-firm P0 stage](launch-plan.md#production-pilot) clears. Withhold pricing prompts from Day 1 through three full weeks of testing. Test configurable tiers only in Governance, such as CFO sign-off at >= R$ 50,000.
+- **Week 6 at the earliest:** Delay expansion and Preview if testing slips. Auto-promote each passing Core or Liquidity feature to eligible accounts after testing. Require evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution. Invite firms to Pro Preview only after Governance passes. Disclose GA terms before opt-in. Separate switching before and after each invitation because future waivers can influence current funding.
 - **Not this quarter:** Defer the CNAB parser until firms confirm dependence, and automatic interbank initiation pending licensing and limits. Keep supplier Pix and utilities out. Require human consent even for small repeat suppliers.
 - **Why not automatic approval?** Find suppliers with at least two distinct due standard boletos per firm. Of 1,598 bills, 804 meet that condition and do not exceed R$ 2,000. They represent 50.3% of count but only 11.0% of value. Supplier repetition alone cannot authenticate a new DDA claim.
 - **Live Onboarding**: Customer Happiness guides admins through approval policy, funding, and the first weekly boleto batch.
-- **Feedback Capture**: Sales and Customer Happiness log structured pilot friction in `requests.csv` to prioritize Wave 2 features.
+- **Feedback Capture**: Sales and Customer Happiness record pilot friction in a separate restricted rollout feedback log. Keep all seven historical exports read-only, including `requests.csv`.
 
 ## Critical Success Factors & 4 Big Risks
 
@@ -140,8 +143,10 @@ In `payments.csv`, cutoff and stale-amount rejections account for 103 of 111 fir
 
 ## Go / Discover / No-Go Recommendation
 
-- **Verdict: GO.** Target 3 → 10 → 40 firms by Day 14 for the [Weeks 1–2 production P0 rollout](launch-plan.md#production-pilot). Start customer dry-runs in parallel. Keep existing payments running.
-- **P0 promotion:** Each stage needs at least 20 eligible standard first actual dispatches from that stage alone. Hold promotion until all outcomes resolve and all gates pass, even past Day 14.
+- **Verdict: GO.** Stage [production P0](launch-plan.md#production-pilot) at 3 → 10 → 40 firms. Day 14 is a stretch, not a forecast. Start customer dry-runs in parallel. Keep existing payments running.
+- **Volume risk:** The [446 first-attempt proxies](instrumentation-spec.md#pilot-baseline) across 40 firms in 90 days do not verify dispatches. At average volume, the stages need roughly 54, 16 and 4 calendar days respectively, about 74 total.
+- **Day 14 stretch:** The [5/5/4 calendar-day plan](launch-plan.md#production-pilot) needs daily averages of 4, 4 and 5 eligible dispatches respectively. Verify upcoming payable queues before exposure.
+- **P0 promotion:** Each stage needs at least 20 eligible standard first actual dispatches from that stage alone. Hold promotion until all outcomes resolve and all gates pass. If volume falls short, defer dates but keep measuring Days 1–90. Never extend or charge automatically.
 - **Before enabling each feature:** Confirm mandates, funding and budget. Pass usability, sandbox and rollback tests. Obtain applicable [ONE-WAY DOOR approvals](intake-brief.md#blocking-questions-one-way-doors).
 - **Before each feature expansion:** Require that feature’s [live adoption gate](launch-plan.md#production-pilot), valid permissions and complete safety evidence. Require zero duplicate payouts, utility acceptance and ledger drift, plus at least 95% eligible first-attempt success.
 - **Before GA:** Verify switching and positive incremental unit contribution against [actual funding and costs](pnl-model.md#unit-economics--breakeven). Demonstrate credible shared OpEx coverage across the Brazil business base.

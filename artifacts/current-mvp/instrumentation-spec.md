@@ -95,25 +95,50 @@ Return `INSUFFICIENT_DATA` for the following measures. Historical signals neithe
 
 ## Input (Leading) Metrics
 
-**P0 production canary, Weeks 1–2.** Target 3 → 10 → 40 firms by Day 14 under all [production safety and permission gates](launch-plan.md#production-pilot). Record CIP/Núclea `sacado eletrônico` opt-in per CNPJ before DDA queue access, including guided dry-runs.
+**P0 production canary.** Reaching 3 → 10 → 40 firms by Day 14 is a [volume-dependent stretch, not a forecast](launch-plan.md#production-pilot). Record CIP/Núclea `sacado eletrônico` opt-in per CNPJ before DDA queue access, including guided dry-runs. Freeze each roster before exposure using the largest verified upcoming eligible queues among opt-ins. Never use this ranking to assign experiment arms.
 
 **Stage sample.** Select each firm's first actual dispatch per canonical standard boleto across its full history before applying the [eligibility rules](#guardrail-metrics). Assign each eligible dispatch to the active P0 stage by original dispatch time and firm exposure. Count all qualifying production dispatches from stage entry through the decision. Apply late outcomes to their original dispatches. Never pool stages or count retries, historical imports, rehearsals, sandbox or injected traffic.
 
 **Promotion.** Each stage, including 40 firms, needs >= 20 eligible standard first actual dispatches, not 20 firms. Require all outcomes to resolve, >= 95.0% unreversed `PAID`, zero duplicate payouts and R$ 0.00 per-item ledger drift. Hold below the floor or with any unresolved outcome, even on Day 14. For example, 19/19 holds; 19/20 with one definitive failure meets the volume and rate gates only. This floor applies neither to individual feature arms nor to the separate 50/200 mock samples.
 
-**Live feature canaries, Weeks 3–5.** Freeze disjoint firm IDs before feature exposure: Core 10, Liquidity 19, Governance 4, P0 only 7. Prevent cross-arm user exposure. Keep assignment, exposure, eligibility and outcome timestamps by opaque ID in restricted records. Show counts alongside rates. Exclude Week 1 guided dry-runs and Day 14 P0 coverage from feature results.
+**Live feature canaries, Weeks 3–5 at earliest.** Start only after the 40-firm stage clears. Preserve three full test weeks before expansion or Preview. Delay those decisions if necessary, not the original Days 1–90 measurement window. Never extend the pilot or start charging automatically.
+
+Freeze disjoint firm IDs before feature exposure: Core 10, Liquidity 19, Governance 4, P0 only 7. Prevent cross-arm user exposure. Keep assignment, exposure, eligibility and outcome timestamps by opaque ID in restricted records. Show counts alongside rates. Exclude guided dry-runs and P0-only exposure from feature results. Record responses in a separate restricted rollout feedback log. Never edit the [seven historical exports](#pilot-baseline).
 
 | Arm | Live evidence and denominator | Independent promotion gate |
 | --- | --- | --- |
 | Workflow Core | Active = distinct exposed firms with at least one eligible standard boleto due during exposure in the test window. Use **all active firms** for both ratios. From run and settlement records, count those completing at least two distinct batches, each spanning multiple payment dates. Count each run once after all dated releases settle, not per release or retry. Separately count unique active firms explicitly stating they require a file after the Import CNAB prompt. A click alone does not count. | >= 50% repeat completion **and** < 20% CNAB reliance |
-| Liquidity | Compare scheduled total with free Clara balance at approval and D−1. Count one gap per firm and payment date if either reading shows a shortfall. Of all such gaps, count the fraction that linked inbound self-funding Pix credits fully cover before cutoff. Verify posted credits in the ledger. Never reuse credits. Record Open Finance ITP interest only after insufficient-funds abandonment. Neither prompt clicks nor QR creation count as funding. | >= 35% of gaps |
+| Liquidity | Divide gaps fully funded by linked inbound self-funding Pix through the inclusive cutoff by all [firm-date gaps](#liquidity-funding). Record Open Finance ITP interest only after insufficient-funds abandonment. Neither prompt clicks nor QR creation count as funding. | >= 35% of gaps |
 | Governance | Group requests requiring two approvers by submission week. Across the test window, take one duration per fully approved request, from submission to final distinct approval. Use verified business hours below. Report pending, canceled and rejected requests separately. Audit **every** decision and release against maker identity, both approvers and the firm’s configured value tiers (e.g., CFO sign-off at >= R$50,000). Block unsupported mandates within Governance. | Median <= 8 business hours and zero maker-checker bypasses |
 
-Honor existing policies. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Never add approvals or blocks to single-user or `none` accounts in Core or Liquidity.
+Honor existing policies. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Add no Governance approvers or value-based restrictions in Core or Liquidity, including single-user and `none` accounts. Always enforce beneficiary, funding, authorization, registry and execution checks.
 
-From Week 6, automatically expand passing Core and Liquidity features within prior approvals only while live safety gates hold. Require recurring supplier payments to shift to Clara at positive measured [incremental unit contribution](#pilot-economics). Offer Governance only through [opt-in Pro Preview](#pro-preview-measurement) under its own gates and approvals. Hold failing or unmeasurable features independently. Disable exposure without reversing final payments. Keep CNAB and ITP prompts non-executing; never accept files or initiate debits through them.
+From Week 6 at earliest, automatically expand passing Core and Liquidity features within prior approvals only while live safety gates hold. Require recurring supplier payments to shift to Clara at positive measured [incremental unit contribution](#pilot-economics). Offer Governance only through [opt-in Pro Preview](#pro-preview-measurement) under its own gates and approvals. Hold failing or unmeasurable features independently. Disable exposure without reversing final payments. Keep CNAB and ITP prompts non-executing; never accept files or initiate debits through them.
 
-**Existing workflow diagnostics.** Keep these targets separate from live feature gates. A paying company differs from an active Core firm.
+### Liquidity funding
+
+Aggregate scheduled obligations by firm and payment date across batches. Compare the scheduled total with actual free Clara balance at approval and D−1. Either positive shortfall opens one gap; retain it even after funding or abandonment. A final check alone cannot open a gap.
+
+Verify inbound Pix self-funding and link each qualifying ledger credit by unique ID to one open firm-date gap. Never reuse it across dates or gaps. Count only cleared credits after gap detection through the last pre-release funding check, no later than the payment date’s cutoff. For unreleased gaps, record the final funding check at cutoff. Use that date’s `provider_calendar.boleto_cutoff_time` inclusive in `America/Sao_Paulo`. The [historical 17:00 cutoff](#pilot-baseline) is not a default. Without calendar evidence, do not send.
+
+At each reading, subtract the linked credits already reflected in free balance, net of reversals then posted. Preserve every other movement, including unrelated deposits, debits and holds. Reconcile timestamps, scheduled totals and balances to ledger entries. The binding amount is the largest positive difference between scheduled total and this adjusted balance across approval, D−1 and the final check.
+
+Require both unreversed linked credits covering that peak and actual final free funds covering the entire scheduled total. Never add credits back to actual funds. Recompute coverage after late reversals. Count documented abandonment without funding as a miss. Missing required readings, ledger coverage, allocation evidence or cutoff yield `INSUFFICIENT_DATA` and block promotion.
+
+**Illustrative [Liquidity gate](#input-leading-metrics) cases:** Assume complete records and four distinct gaps.
+
+| Gap | Readings and result |
+| --- | --- |
+| Rising need | R$100 short at approval, R$300 short at D−1. R$100 Pix fails even if an unrelated deposit closes the balance. |
+| Embedded credit | R$500 scheduled against R$400. Linked R$100 Pix brings D−1 and final funds to R$500. Adjust both to R$400. The peak is R$100, not R$200. Count one success. |
+| Reversal | A linked R$100 credit covers R$100, then reverses. Remove the success, not the gap. |
+| Cutoff | R$100 clears just after cutoff for a R$100 gap. Count a miss. |
+
+Only 1/4 (25%) passes funding, below 35%. If the fourth credit clears exactly at cutoff with full funds verified then, 2/4 (50%) meets the funding gate.
+
+### Existing workflow diagnostics
+
+Keep these targets separate from live feature gates. A paying company differs from an active Core firm.
 
 | Metric | Grain, calculation and source | Target |
 | --- | --- | --- |
@@ -133,7 +158,7 @@ For each business date, intersect `[submission, approval)` with `[business_open_
 
 ### Pro Preview measurement
 
-Keep Weeks 1–5 free of pricing prompts. From Week 6, invite eligible firms only after Governance passes its median and bypass tests and all safety and evidence gates hold. Disclose [future terms](prd.md#pro-preview-and-ga-pricing) before explicit opt-in. Never enroll firms automatically, including the four Governance firms. Audit mandatory approvals through decline, timeout and exit. Preview covers advanced governance, not full export. Keep the basic NF-e match badge free.
+Keep pricing prompts off through Week 5 and until all three test weeks finish. Invite eligible firms only after Governance passes its median and bypass tests and all safety and evidence gates hold. Disclose [future terms](prd.md#pro-preview-and-ga-pricing) before explicit opt-in. Never enroll firms automatically, including the four Governance firms. Audit mandatory approvals through decline, timeout and exit. Preview covers advanced governance, not full export. Keep the basic NF-e match badge free.
 
 Use restricted production records keyed by opaque company ID. Timestamp eligibility, first delivered invitation, terms disclosure, response, opt-in and exit. Retain the terms version and subsequent changes without restarting exposure. Report cumulative counts and denominators weekly through Day 90 by original arm. Break down invitee outcomes by first invitation week. These measures add no promotion gates.
 
@@ -186,6 +211,10 @@ Apply the following checks per stage and continuously during execution. Separate
 **Provisional stage rate:** Keep unresolved `PROCESSING` attempts in the denominator, not the numerator. Show their count, age since dispatch and held centavos. Block promotion on any unresolved attempt. Poll status with the original key and flag ages above the provider SLA separately. Never resend unknown, settled or externally paid obligations.
 
 **Rollback decision:** Group eligible standard first attempts by original dispatch time. Exclude provably unsent reservations. Compute 100 × unreversed `PAID` / resolved attempts. Keep definitive failures and subsequently reversed settlements in the denominator. Never credit a successful replacement to the original attempt. Independently of stage promotion, trigger rate rollback below 90.0% with >= 20 resolved eligible dispatches in any rolling 60 minutes. Apply [safety stops](#alert-thresholds) immediately without a volume floor.
+
+**Additional production count stop.** Require Product and Risk sign-off before [P0](launch-plan.md#production-pilot). Never apply this rule to mock rehearsals. Across all exposed pilot firms, start at live enablement or the last signed incident restart. Order resolved eligible standard first actual dispatches by original dispatch timestamp, then ascending `attempt_id` for ties. Skip unresolved attempts. At every position, examine that dispatch and up to 19 preceding resolved dispatches. No time expiry or stage reset applies.
+
+Stop on the third definitive failure or reversal in any such window, even before 20 resolutions. Count each affected attempt once. On late resolution, insert the attempt in dispatch order. On reversal or correction, update its outcome in place. Recheck every affected window, not just the newest one. Retain earlier incident histories and evaluate their corrections within their original boundaries. Preserve stage samples across restart. Never clear an incident automatically.
 
 For TASK-004 through TASK-009, persist restricted boundary audit records for acceptance and rejection, even without dispatch. Capture normalized rail classification without raw codes, decision timestamp, boundary, requested and effective dates, action, calendar version and flag snapshot. Count any accepted 48-digit utility at ingestion. Missing boundary evidence yields `INSUFFICIENT_DATA` and blocks promotion.
 
@@ -262,11 +291,12 @@ Never export raw idempotency keys, personal data, raw reasons, OTPs, credentials
 
 ## Alert Thresholds
 
-Follow the [launch plan](launch-plan.md). Evaluate rolling windows by dispatch time `(t−60 minutes, t]` at every dispatch, expiry and outcome change. Recheck affected historical windows on corrections.
+Follow the [launch plan](launch-plan.md). Evaluate hourly windows by dispatch time `(t−60 minutes, t]` at every dispatch, expiry and outcome change. Recheck affected historical windows on corrections. Evaluate the independent [production count stop](#guardrail-metrics) on every resolution or change. Page Payments on-call on breach. Record the triggering attempt IDs, dispatch order, outcome change, detection time and stop confirmation.
 
 | Trigger | Owner and action |
 | --- | --- |
 | < 90.0% success with >= 20 resolved eligible standard first attempts in any rolling 60 minutes | Payments on-call: automatically set `ap_payment_execution_enabled = false` within 5 minutes. |
+| Production only: third definitive failure or reversal among up to 20 consecutive eligible resolutions in dispatch order | Automatically set `ap_payment_execution_enabled = false` and stop unsent work within 5 minutes of breach or new evidence revealing it. Test the independent manual fallback against the same deadline. |
 | >= 1 duplicate, utility acceptance, supplier Pix acceptance or dispatch, other safety breach, cutoff accuracy < 100% or any nonzero ledger delta | Stop unsent work automatically within 5 minutes without a volume floor. Keep an independent manual stop. Verify master and `ap_scheduled_payments_enabled` at dispatch. Reject Pix on every AP path regardless of flags. Live inbound self-funding sits outside AP. |
 | Stage success < 95.0%, unresolved attempts, missing gate evidence, failed guardrail or insufficient volume | Engineering freezes promotion, including 90.0% to below 95.0% and low-volume misses. Keep reconciling after a stop. Require terminal outcomes, zero delta, passing regressions and Product plus Engineering approval before restart. |
 | Mock stage prerequisites only | Stage 0: flags off, zero sends. Stage 1: both policies and >= 50 eligible standard first attempts. Stage 2: >= 200 eligible standard first attempts plus every separate fault case correct. Stage 3: reconcile 13 weekly runs over 90 days and seven-file fixtures. Require >= 95.0% wherever execution applies. |
@@ -280,15 +310,22 @@ Follow the [launch plan](launch-plan.md). Evaluate rolling windows by dispatch t
 - Confirm all three pending payments late. Update each original `attempt_id` and dispatch window to yield 20/20. Never count confirmations as new attempts or promote retries.
 - At 18/20, hold promotion without rate rollback. At 19/20, meet the rate target but still require all promotion gates.
 
-**Restart test:** Block early re-enablement of `ap_payment_execution_enabled` while the rolling trigger remains active. Payments on-call must verify window expiry or late settlements raising the resolved rate to >= 90.0% before restart. Never delete or hide failed samples. Preserve the closed incident and record any new breach separately.
+**Illustrative [production count tests](#guardrail-metrics):** Space dispatches more than an hour apart. The hourly sample never qualifies.
+
+- At 3 firms, two failures among five resolutions hold promotion. A third on dispatch six stops execution.
+- At 10 firms, one failure in the previous stage’s last ten plus two in the next ten triggers rollback.
+- With two failures in an older window, reverse a paid member after 20 newer successes. Recompute and stop immediately.
+- Inject each breach with automation working and stalled. Verify denial within five minutes through automation and independent fallback respectively.
+
+Follow [incident recovery](launch-plan.md#quantitative-rollback-triggers) for restart. Never delete or hide failed samples. Preserve the closed incident and record any new breach separately.
 
 ## Assumptions & Evidence Gaps
 
-- ASSUMPTION: Apply the rolling sample floor to resolved attempts in rehearsal. Product must confirm this rule before applying it to new production features.
+- ASSUMPTION: Apply the hourly resolved-attempt floor in rehearsal and production. Require separate Product and Risk approval for the production count stop.
 - EVIDENCE GAP: Verify the provider timeout SLA before setting the overdue alert. Show unresolved attempts immediately.
 - ASSUMPTION: Use consecutive seven-day pilot weeks from day one. Label the final partial week separately.
 - ASSUMPTION: Attribute later submissions and approvals to their start cohorts through the report timestamp.
-- EVIDENCE GAP: Confirm live exposure records, both balance readings, explicit file requirements and final approval identities before scoring canaries.
+- EVIDENCE GAP: Verify exposure, funding readings, ledger allocations, explicit file requirements and final approval identities before scoring canaries.
 - EVIDENCE GAP: Payment exports alone cannot recover abandoned drafts, submission times, full approval histories or missing provider hours.
 - EVIDENCE GAP: Frozen events lack complete boundary observations, flag history, ledger entries and refusal costs. Require independent operational evidence.
 - EVIDENCE GAP: Verify cost rates, Treasury attribution, balance history and spread. Do not extrapolate the supplied calendar beyond 31 December 2026.

@@ -66,14 +66,27 @@ At 12:00, race two workers under unchanged terms. In one database transaction, m
 
 **Days 1–90:** Bill R$ 0 for all Payables features across all 40 firms, including the four two-approver firms. Require no waiver qualification. Never run a paid trial or bill retroactively. Keep Weeks 1–5 free of pricing prompts to isolate supplier switching. The basic NF-e match badge stays free; it does not export accounting records.
 
-**Weeks 1–2 — P0 production canary.** Start the 90-day clock on Day 1. Engineering targets 3 → 10 → 40 firms by Day 14. Before leaving each stage, including the 40-firm stage, require >= 20 eligible standard first actual dispatches from that stage alone. Resolve every eligible dispatch and require >= 95.0% unreversed settlement success, zero duplicate payouts and R$ 0.00 ledger drift. Apply all other safety and permission gates. Hold promotion for insufficient volume or any unresolved outcome, even on Day 14. Keep the reporting clock running.
+**P0 production canary — 3 → 10 → 40 firms.** Day 14 is a volume-dependent stretch, not a forecast. Each stage, including 40 firms, needs >= 20 eligible first actual standard boleto dispatches from that stage alone. Resolve every eligible dispatch and require >= 95.0% unreversed settlement success, zero duplicate payouts and R$ 0.00 ledger drift. Apply all other safety and permission gates. Hold promotion for insufficient volume or any unresolved outcome, even on Day 14.
 
-Use the [full stage sample](instrumentation-spec.md#input-leading-metrics), not the rolling 60-minute [rollback window](#quantitative-rollback-triggers). Exclude retries, historical records, rehearsals, sandbox and injected traffic. The floor counts dispatches, not firms. It does not apply to individual experiment arms or replace the 50/200 mock thresholds. Enforce safety stops immediately at any volume.
+**Volume check:** The [historical proxy](instrumentation-spec.md#attempt-proxy-and-missing-evidence) gives 446 / 40 firms / 90 calendar days ≈ 0.124 first attempts per firm-day. These are not verified dispatches. At that average, 20 / (0.124 × exposed firms) implies about 54, 16 and 4 days respectively, or 74 days total.
+
+| Exposed firms | Stretch window | Required stage volume and average per calendar day |
+| --- | --- | --- |
+| 3 | Days 1–5 | >= 20 over 5 days; 4/day |
+| 10 | Days 6–10 | >= 20 over 5 days; 4/day |
+| 40 | Days 11–14 | >= 20 over 4 days; 5/day |
+
+After opt-in and permissions, rank eligible firms by verified upcoming payable volume within each window. Retain exposed firms and add the highest-volume eligible opt-ins. Freeze each roster before exposure without changing experiment assignments. Check daily that business dates, cutoffs and settlement times allow all outcomes to resolve by stage close. Defer dates if queues or results fall short. Never accelerate payments to meet a sample.
+
+Use the [full stage sample](instrumentation-spec.md#input-leading-metrics), not either [rolling stop window](#quantitative-rollback-triggers). Exclude retries, historical records, rehearsals, sandbox and injected traffic. The floor counts dispatches, not firms. It does not apply to individual experiment arms or replace the 50/200 mock thresholds. Enforce safety stops immediately at any volume.
+
+**Schedule dependencies:** Start experiments no earlier than Week 3 and only after the 40-firm stage clears. Preserve three full test weeks without pricing prompts. Shift expansion and Preview together if testing slips. Keep the original Days 1–90 reporting window and targets. If time runs out, hold incomplete decisions and require separate approval for more testing. Never extend the pilot or start billing automatically.
 
 **Week 1 — guided dry-runs.** Before any DDA queue access, record data permissions and CIP/Núclea `sacado eletrônico` opt-in for each CNPJ. Product guides 6–8 Core firms through their real upcoming DDA queues without sending payments. Exclude dry-runs from settlement evidence.
 
 - Validate and merge 44/47-digit aliases across DDA, uploads and typed entries. Filter external settlements via CIP. Show NF-e match status.
-- After 17:00 `America/Sao_Paulo`, roll automatically to the next provider business day. Fetch synchronous CIP quotes for each effective date. Require fresh consent and OTP for changed terms.
+- Use each date's inclusive `provider_calendar` cutoff in `America/Sao_Paulo`; [17:00 is historical](instrumentation-spec.md#pilot-baseline). Block sends without calendar coverage.
+- Roll late or non-business dates to the next provider business day. Fetch synchronous CIP quotes for each effective date. Renew consent, submission OTP and required approvals for changed dates or terms, even at unchanged totals.
 - Validate CIP and partner integrations in the sandbox. Use production outcomes for expansion decisions.
 
 | Owner | Required evidence before enabling a new feature |
@@ -89,21 +102,23 @@ Use the [full stage sample](instrumentation-spec.md#input-leading-metrics), not 
 
 **Quote evidence:** Historical replay matched 452/452 standard boleto settlements with R$ 0.00 delta. Confirm general pricing rules with the provider separately. Under migration 033, `charge_from` gates charges and `days_late` counts days past grace. Only once late, count `interest_days` from the printed `due_date`. Apply `ROUND_HALF_EVEN` separately to the one-time fine and total interest. Preserve verified fixed and zero terms.
 
-**Weeks 3–5 — independent live canaries.** Freeze the [pilot baseline](instrumentation-spec.md#pilot-baseline) partition before exposure. Keep firm IDs disjoint and prevent shared users from entering multiple arms. Seven firms receive P0 alone. Use the [instrumentation spec](instrumentation-spec.md) for experiment populations, denominators and decision rules.
+**Independent live canaries — Weeks 3–5 at earliest.** Freeze the [pilot baseline](instrumentation-spec.md#pilot-baseline) partition before exposure. Keep firm IDs disjoint and prevent shared users from entering multiple arms. Seven firms receive P0 alone. Use the [instrumentation spec](instrumentation-spec.md#input-leading-metrics) for experiment populations, denominators and decision rules.
 
 | Arm and historical external principal | Proposed intervention | Promotion gate |
 | --- | --- | --- |
 | Workflow Core — 10 mid-market or enterprise file payers without configured approvers; R$2,291,605.24 | Group weekly DDA by payment date. Operator assigns dates and submits once. Release each dated group once and show item results. Test demand with an Import CNAB button, not a parser. | >= 50% of active firms complete >= 2 multi-date batches; < 20% CNAB reliance. |
-| Liquidity — 19 non-file firms with 0–1 approver; R$1,071,616.11; 48.23% Clara share | Compare scheduled total with free Clara balance at approval and D−1. Offer one-click inbound self-funding Pix QR. Show an Open Finance ITP interest prompt only after insufficient-funds abandonment. Never initiate an automatic debit. | Fund >= 35% of gaps via Pix before cutoff. |
+| Liquidity — 19 non-file firms with 0–1 approver; R$1,071,616.11; 48.23% Clara share | Count one gap per firm and payment date if free funds fall short at approval or D−1. Offer one-click inbound self-funding Pix QR. Show an Open Finance ITP interest prompt only after insufficient-funds abandonment. Never initiate an automatic debit. | Cover >= 35% of gaps fully via linked, cleared, unreversed Pix credits by the inclusive provider cutoff. |
 | Governance — 4 two-approver firms; R$471,269.98 | Invite the second approver in context. Require two distinct approvers besides the maker. Block if the firm lacks enough authorized users. Test configurable value tiers here only, such as CFO sign-off at >= R$50,000. | Median time to final approval <= 8 verified business hours; zero maker-checker bypasses. |
 
 Core firms paid 457 standard boletos elsewhere. Of 93 multi-item company-weeks, 92 spanned multiple payment dates. Rehearse approver UX separately for firms without approvers. A distinct approver can edit dates or approve the full multi-date run in one click with OTP. Date edits force synchronous CIP re-quotes and fresh consent before approval. The mock retains one date per batch.
 
-**Approval policies:** Honor each firm's existing policy. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Do not add approval requirements or value-based blocks to Core or Liquidity, including single-user firms and those with `none`.
+**Funding proof:** Measure the peak shortfall without those same credits across both checks and the final pre-release check. Never reuse credits. Require full funds at release. Missing evidence blocks promotion.
 
-**Week 6 through Day 90:** Expand passing Core and Liquidity features when recurring supplier payments shift to Clara at positive measured incremental unit contribution. Automatically roll out to all eligible accounts within the approved scope and limits. Require each feature's own live gate, all safety gates, complete evidence and valid approvals. Hold failing features; apply the master stop for any rollback trigger. Never automate legal waivers or incident restarts.
+**Approval policies:** Honor each firm's existing policy. For Liquidity firms with `none`, use final submission authorizing payment as the approval point. Add no Governance approvers or value-based restrictions to Core or Liquidity, including single-user firms. Keep all beneficiary, funding, authorization, registry and execution checks mandatory.
 
-**Pro Preview:** From Week 6, invite eligible firms only after Governance passes its two thresholds and all safety, evidence and approval gates. Disclose the [future GA terms](prd.md#pro-preview-and-ga-pricing) before requesting explicit opt-in to advanced governance. Never enroll anyone automatically, including the original four. On decline, timeout or exit, preserve every mandatory approval for pending and new payments. Block release if the existing workflow cannot enforce the mandate.
+**Expansion after testing:** Start no earlier than Week 6. Expand passing Core and Liquidity features when recurring supplier payments shift to Clara at positive measured incremental unit contribution. Automatically roll out to all eligible accounts within the approved scope and limits. Require each feature's own live gate, all safety gates, complete evidence and valid approvals. Hold failing features; apply the master stop for any rollback trigger. Never automate legal waivers or incident restarts.
+
+**Pro Preview — Week 6 at earliest, after testing:** Invite eligible firms only after Governance passes its two thresholds and all safety, evidence and approval gates. Disclose the [future GA terms](prd.md#pro-preview-and-ga-pricing) before requesting explicit opt-in to advanced governance. Never enroll anyone automatically, including the original four. On decline, timeout or exit, preserve every mandatory approval for pending and new payments. Block release if the existing workflow cannot enforce the mandate.
 
 **Day 90 decision:** Product Lead and Data review overall switching and [Pro Preview evidence](instrumentation-spec.md#pro-preview-measurement). Split supplier switching before and after each invitation, including nonresponders and decliners. Show never-invited firms separately without changing the North Star. Separate opt-ins, repeat use, paid versus waiver preferences and balance-consolidation intent from realized incremental balances. None counts as paid conversion. Finance verifies zero pilot charges and reviews contribution with Treasury. Product Lead records whether to pursue GA or hold, without authorizing spending or billing.
 
@@ -136,7 +151,9 @@ Use the [instrumentation definitions](instrumentation-spec.md). Evaluate safety 
 
 ## Quantitative Rollback Triggers
 
-**Hold:** Product Lead freezes promotion for any failed gate, missing required evidence, insufficient stage volume or unresolved outcome. Hold below 95.0%, including exactly 90.0%, unless rollback applies. A rate below 90.0% alone cannot trigger rollback without the rolling sample. Compare unrounded rates.
+**Hold:** Product Lead freezes promotion for any failed gate, missing required evidence, insufficient stage volume or unresolved outcome. Hold below 95.0%, including exactly 90.0%, unless rollback applies. Compare unrounded rates. The hourly rate trigger needs its full sample. Safety stops and the production count trigger operate independently.
+
+**Automatic stop:** For every applicable [guardrail trigger](instrumentation-spec.md#guardrail-metrics), automatically stop unsent work within 5 minutes of breach. Keep an independent watchdog and manual kill switch under the same deadline. Apply the hourly and no-floor rules in rehearsal and production. Require Product + Risk sign-off on the additional production-only rule before P0.
 
 **Rollback deadline:** Start each independent test or drill with `ap_payment_execution_enabled = true` through `breach_at_sp`. Record the first qualifying source change or window expiry, not detection or acknowledgment. Require automatic shutdown without human intervention in Drill A. Stage 2 Drill B requires a stalled evaluator with a continuing heartbeat. Test a failed first flag write separately in the isolated matrix. It cannot replace the stall drill. Reject any pre-breach page. Require `breach_at_sp <= watchdog_page_at_sp <= manual_action_at_sp <= effective_denial_at_sp`. Neither alerting nor manual fallback resets the clock.
 
@@ -146,6 +163,11 @@ Use the [instrumentation definitions](instrumentation-spec.md). Evaluate safety 
 | --- | --- |
 | First-attempt success < 90.0% in any rolling 60 minutes | >= 20 resolved eligible standard first attempts in that dispatch window |
 | `duplicate_payout_count > 0`, `utility_bill_leakage_count > 0`, any Pix payable acceptance, unauthorized dispatch, `cutoff_rollover_accuracy_pct < 100%` or `ledger_delta_centavos != 0` | None; test each safety breach separately |
+| Production only: third definitive failure or reversal in any rolling sequence of up to 20 consecutive resolved eligible first standard boleto dispatches | Stop on the third adverse outcome, even before 20 resolutions. No time expiry. |
+
+**Live count:** Pool exposed pilot firms across stages since live enablement or the last signed incident restart. Never reset on promotion. Order resolved dispatches by original dispatch time, then `attempt_id`. Exclude unresolved attempts. Recompute affected windows for late outcomes and corrections, retaining prior incident history.
+
+**Before P0:** Test automatic denial and independent watchdog paging plus manual fallback separately against each live trigger. Include sparse cross-stage failures, late reversals and blocked early restart. Require the same denial proof for both paths. Keep these tests outside the mock and production samples.
 
 **Rate examples:** Divide unreversed `PAID` by resolved eligible first attempts. Keep reversed settlements in the denominator and exclude unsent reservations. With 17 `PAID` and 3 `PROCESSING`, block promotion and monitor timeouts without a rate rollback. With 17 `PAID` and 3 definitive `FAILED`, roll back within 5 minutes at 85% of 20. Apply late confirmations to the original `attempt_id` and dispatch window, never to a retry. Show unresolved count, age and held centavos. Alert separately when age exceeds the verified provider SLA.
 
@@ -159,9 +181,9 @@ Settlement is final. Stop unsent work, not completed payments. Use the provider'
 4. Keep unknown items and their batch `PROCESSING`. Retain each unknown item's `HOLD` and lock until status polling resolves the outcome. Poll `GET /mock-registry/boletos/status/{idempotency_key}` with the original boleto key. Never resend.
 5. Convert each confirmed `PAID` hold into one `DEBIT`. Release each remaining hold once only upon definitive non-settlement. Record external settlements separately. Post one `REVERSAL` only for a confirmed reversal.
 6. Append immutable `reconciliation_logs` with `batch_id` for members. Derive `SETTLED`, `PARTIALLY_SETTLED` or `FAILED` only after every member resolves. Preserve successful payments.
-7. Engineering requires terminal outcomes for all `PROCESSING` attempts, zero centavo delta and passing regression tests. Payments on-call verifies trigger clearance before Product and Engineering sign for re-enablement. Repeat the affected stage without erasing failures.
+7. Engineering documents the root cause, fix and passing regression evidence. Require terminal outcomes for all `PROCESSING` attempts and zero centavo delta. Repeat the affected stage without erasing failures.
 
-**Restart gate:** After rate rollback, Payments on-call blocks `ap_payment_execution_enabled` while the rolling 60-minute trigger remains active. Record how the trigger cleared: window expiry or late confirmed settlements raising the resolved rate to >= 90.0%. Never delete or hide failed samples. Close the original incident separately and start a new five-minute clock for each new breach. Restart does not grant promotion.
+**Restart gate:** Payments on-call verifies safety clearance and blocks `ap_payment_execution_enabled` while the rolling 60-minute trigger remains active. Record hourly clearance by window expiry or late confirmed settlements raising the resolved rate to >= 90.0%. The live count never clears by waiting. Require documented incident resolution and verified remediation before Product and Engineering sign a manual restart. Only that signed recovery starts a new count window. Preserve all stage samples and correct prior outcomes. Treat newly qualifying breaches separately, each with its own five-minute deadline. Restart does not grant promotion.
 
 **Restart:** The operator reviews paused work and reschedules or cancels schedules after schedule disablement. Recheck flags, approval, locks, balance, daily limits, quotes and calendar before release. Reserve all selected obligations atomically or none. Return stored progress for identical replays; reject changed payloads under old keys.
 
@@ -194,8 +216,9 @@ Test modal abandonment and typed-to-upload switching. Count each distinct `draft
 | Before each stage | Product Lead → rehearsal team | Confirm mock scope, planned flags, sample, owner and stop criteria. |
 | At hold or rollback | Payments on-call → Engineering, Product, Risk and Accounting | Report trigger, time, exposure, paused work and unknowns. Instruct operators not to resend. |
 | At recovery or stage close | Engineering Lead → rehearsal team | Share denial time, reconciled totals, open issues and signed restart or hold decision. |
-| After each new feature clears its gates | Customer Happiness → participating admins | Explain funding, applicable approval policy and the new workflow. Collect friction with Sales in `requests.csv`. |
-| From Week 6 after Governance passes | Product → eligible admins | Explain free Pro Preview, future price, both waiver routes, GA scope and separate paid consent before opt-in. |
+| Before each live stage or delay | Product Lead → participating admins and Operations | Explain scope, revised dates, dated cutoffs and fresh consent for changed terms. |
+| After each new feature clears its gates | Customer Happiness → participating admins | Explain funding, applicable approval policy and the new workflow. Record friction with Sales in a separate restricted rollout feedback log. Keep all seven historical exports read-only, including `requests.csv`. |
+| After testing and Governance clearance, Week 6 at earliest | Product → eligible admins | Explain free Pro Preview, future price, both waiver routes, GA scope and separate paid consent before opt-in. |
 | Day 90 | Product Lead → all 40 firms | Confirm no automatic conversion, continued free Core and existing approval requirements. |
 | At GA after Day 90 | Finance + Legal → authorized customer representatives | Present final terms and request separate acceptance before any Pro charge. |
 
@@ -211,6 +234,8 @@ Test modal abandonment and typed-to-upload switching. Count each distinct `draft
 - [ ] Product + Data verify complete event and ledger reconciliation before closing Stage 3.
 - [ ] Product Lead records go, hold or rollback with Engineering. Missing evidence blocks the relevant decision.
 - [ ] Verify per-CNPJ opt-in before DDA access, including guided dry-runs.
+- [ ] Before P0, Product and Risk sign the live count rule. Payments on-call verifies automatic and independent fallback stops.
+- [ ] Verify each stage's [dispatch and resolution gates](#production-pilot) before advancing. Complete the final stage before starting experiments.
 - [ ] Keep each new feature off until its approvals and evidence gates pass.
 - [ ] Finance verifies R$ 0 in Payables charges per firm across Days 1–90.
 - [ ] Engineering verifies mandatory approvals survive Preview decline, timeout and exit.
@@ -218,7 +243,8 @@ Test modal abandonment and typed-to-upload switching. Count each distinct `draft
 
 ## Assumptions & Evidence Gaps
 
-- ASSUMPTION: Product must confirm the resolved-attempt rollback rule before enabling P0. The mock excludes in-flight sends from failures.
+- ASSUMPTION: Product and Risk must approve the proposed production count stop before P0. It does not change mock rules.
+- EVIDENCE GAP: Verify upcoming queues and resolution times before committing to [stage dates](#production-pilot).
 - EVIDENCE GAP: Payments on-call needs the provider timeout SLA to configure the overdue alert.
 - ASSUMPTION: Proposed mock timing uses 08:00 dispatch and one 12:00 retry for definitive `PROVIDER_INTERNAL_ERROR` in `America/Sao_Paulo`.
 - ASSUMPTION: The retry requires unchanged terms for authorization reuse, fresh checks, a linked payment, new key and new hold.

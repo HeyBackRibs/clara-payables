@@ -16,7 +16,7 @@
 
 ## Context & Evidence
 
-**1 · [Workflow](../current-mvp/opportunity-assessment.md#ranked-hypotheses).** File or dual-approval firms paid R$ 3.04M elsewhere. Core: multiple payment dates in 92/93 multi-bill weeks. Shares: 4.63% DDA-only, 0.85% dual-approval. No attempts on 59 matured unlinked DDAs (R$ 206k; 78 across all dates). 5/6 bills ≥R$ 50k went elsewhere.
+**1 · [Workflow](../current-mvp/opportunity-assessment.md#ranked-hypotheses).** File or dual-approval firms paid R$ 3.04M elsewhere. Core: multiple dates in 92/93 multi-bill weeks. Shares: 4.63% DDA-only, 0.85% dual-approval. No attempts on 59 matured unlinked DDAs (R$ 206k; 78 across all dates). 5/6 bills ≥R$ 50k went elsewhere.
 
 **2 · [Liquidity](../current-mvp/opportunity-assessment.md#ranked-hypotheses).** Non-file, ≤1 approver: 48.23%. Funding constraint?
 
@@ -24,19 +24,19 @@
 
 ## Recommendation & Reversibility
 
-**[P0 · Weeks 1–2](../current-mvp/launch-plan.md#production-pilot).** Canary: 3 → 10 → 40 firms by Day 14. Merge 518 duplicate 44/47-digit pairs. Exclude external settlements via CIP. Flag NF-e matches. After 17:00 BRT, requote for the next business day. Replay: 452/452, R$ 0.00 delta.
+**[P0 · Weeks 1–2](../current-mvp/launch-plan.md#production-pilot).** Day 14 stretch: 3 → 10 → 40 firms. Stage one: ~19 days at top-three pace. Merge 518 44/47-digit pairs. Exclude external settlements via CIP. Flag NF-e matches. Past provider cutoff, requote for next business day. Missing calendar: hold. Replay: 452/452, R$ 0.00 delta.
 
-**[Gates](../current-mvp/instrumentation-spec.md#input-leading-metrics):** ≥20 eligible first dispatches per production stage, all resolved, ≥95.0% settled, zero duplicate payouts, R$ 0.00 ledger drift. Record CIP/Núclea sacado eletrônico opt-in per CNPJ before DDA access. **Week 1:** Guided dry-runs: 6–8 Core firms.
+**[Gates](../current-mvp/instrumentation-spec.md#input-leading-metrics):** ≥20 eligible first dispatches per stage, all resolved, ≥95.0% settled, zero duplicate payouts, R$ 0.00 ledger drift. Record CIP/Núclea sacado eletrônico opt-in per CNPJ before DDA access. **Week 1 dry-runs:** 6–8 Core firms.
 
-**Weeks 3–5:** Disjoint experiments; seven P0-only firms.
+**Weeks 3–5:** Disjoint after P0; seven P0-only firms.
 
 | Test · paid elsewhere | Release | Promotion gate |
 | --- | --- | --- |
 | **Core · R$ 2.29M**<br>10 mid-market/enterprise file users, no approver | Set dates. Submit once. One OTP per signer. Edits require synchronous CIP re-quote and re-consent. | ≥50% of active firms complete ≥2 multi-date runs. <20% require CNAB. |
-| **Liquidity · R$ 1.07M**<br>19 non-file, ≤1 approver | Check cash at approval and D−1. Offer Pix QR top-ups. | Pix closes ≥35% of gaps before cutoff. |
+| **Liquidity · R$ 1.07M**<br>19 non-file, ≤1 approver | Check cash at approval and D−1. Offer Pix QR top-ups. | Pix closes ≥35% of gaps by cutoff (inclusive). |
 | **Governance · R$ 471k**<br>4 dual-approval firms | Two distinct non-maker approvals. Configurable tiers here only, e.g., CFO sign-off ≥R$ 50k. | Median approval ≤8 business hours. Zero bypasses. |
 
-**[Week 6 expansion](../current-mvp/launch-plan.md#production-pilot):** Core and Liquidity must each pass adoption and safety gates. Require recurring supplier switching at positive measured incremental unit contribution.
+**[Week 6 expansion](../current-mvp/launch-plan.md#production-pilot):** Core and Liquidity each require adoption, safety and recurring supplier switching at positive measured incremental unit contribution.
 
 **ONE-WAY DOOR:** Settlement is final. Auto-stop sends within five minutes. Timeout: hold funds, poll original keys, never resend.
 

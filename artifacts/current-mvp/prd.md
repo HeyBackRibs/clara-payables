@@ -129,9 +129,11 @@ The following application model includes operational fields that the exports can
 
 ## Rollout & Rollback
 
-All four simulated stages use one mocked company and never authorize real transfers. The [production pilot](launch-plan.md#production-pilot) already serves 40 companies. Keep existing payments running during the Weeks 1–2 P0 canary: target 3 → 10 → 40 firms by Day 14.
+All four simulated stages use one mocked company and never authorize real transfers. The [production pilot](launch-plan.md#production-pilot) already serves 40 companies. Keep existing payments running. Reaching 3 → 10 → 40 firms by Day 14 requires [exceptional queue volume](launch-plan.md#production-pilot). At the historical average, the stages would need about 54, 16 and 4 calendar days respectively.
 
-Each production P0 stage needs at least 20 [eligible standard first actual dispatches](instrumentation-spec.md#input-leading-metrics) from that stage alone. Exclude retries, rehearsals, historical records and injected traffic. Resolve every outcome and require >= 95.0% settlement, zero duplicate payouts and R$ 0.00 ledger drift. Verify [feature-specific controls](intake-brief.md#blocking-questions-one-way-doors) before exposure. Hold promotion past Day 14 if any gate fails. This sample minimum does not apply to experiment arms or replace rehearsal thresholds.
+Each production P0 stage needs at least 20 [eligible standard first actual dispatches](instrumentation-spec.md#input-leading-metrics) from that stage alone. Exclude retries, rehearsals, historical records and injected traffic. Resolve every outcome and require >= 95.0% settlement, zero duplicate payouts and R$ 0.00 ledger drift. Verify [feature-specific controls](intake-brief.md#blocking-questions-one-way-doors) before exposure. Hold promotion past Day 14 if any gate fails. This sample minimum does not apply to experiment arms or replace rehearsal thresholds. Start the three-week experiments only once the 40-firm stage passes. Delay expansion and Preview if necessary, without extending the 90-day measurement window.
+
+**Production stop:** Before P0, Product and Risk must approve the [live rules](instrumentation-spec.md#guardrail-metrics), including the additional low-volume stop. Keep the hourly and immediate safety triggers. Count up to 20 consecutive resolved eligible standard first dispatches across stages. On the third definitive failure or reversal in that window, stop new sends automatically within five minutes.
 
 ### Feature Flags (Canonical Names — Default Deny Everywhere)
 
@@ -234,7 +236,9 @@ Migration 033 uses `charge_from` as the no-charge boundary. `days_late` counts d
 
 **Extend the existing production pilot.** The [plan](launch-plan.md#production-pilot) adds validated 44/47-digit matching across DDA, uploads and typed entries, external settlement checks and dated CIP quotes. Keep multi-date runs, inbound Pix self-funding and Governance in separate arms during Weeks 3–5. Never use Pix for supplier payments.
 
-Test configurable approval tiers only in Governance, such as CFO sign-off at >= R$ 50,000. Never add approval requirements or payment blocks to single-user or `none` firms in Core or Liquidity. Keep each company's existing mandates. Check Liquidity funding gaps at approval and D−1. For `none`, use the operator’s final authorization at submission as the approval point.
+Test configurable approval tiers only in Governance, such as CFO sign-off at >= R$ 50,000. Add no approval tiers or value-based restrictions to Core or Liquidity, including single-user and `none` firms. Keep existing mandates and all beneficiary, funding, registry, authorization and execution checks for every firm. Hold missing or mismatched beneficiary links for independent verification. This check does not add a payment approver.
+
+Check Liquidity funding gaps at approval and D−1. For `none`, use the operator’s final authorization at submission as the approval point.
 
 **From Week 6:** Expand each Core or Liquidity feature only after it passes its [adoption and safety gates](launch-plan.md#production-pilot). Require evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution.
 

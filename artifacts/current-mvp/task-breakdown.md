@@ -6,6 +6,8 @@ An operator reviews one week of `boleto de cobrança` bills in one local Clara C
 
 These tasks cover the mock only. It cannot move real funds. The [90-day proposal](../clara-session/exec-one-pager.md) sets separate gates for new features in the ongoing [production pilot](launch-plan.md#production-pilot). Local acceptance cannot establish live safety or authorize payments.
 
+Keep the hourly and zero-floor stops in both environments. The [additional rolling count stop](instrumentation-spec.md#guardrail-metrics) applies only to production, not TASK-015 or TASK-017.
+
 Before TASK-007 through TASK-015 begin, Engineering Lead must sign off on four [engineering design](../../docs/engineering/current-mvp-design.md) contracts. They cover payment, attempt and batch state machines; transaction boundaries and concurrency guarantees; dispatch ownership and crash recovery; event durability and reconciliation.
 
 ## Milestones & Vertical Slices
@@ -45,6 +47,8 @@ Each prerequisite names a task in this table. Use integer BRL centavos throughou
 **Historical controls · TASK-002 and TASK-014**
 
 Reproduce the [pilot baseline](instrumentation-spec.md#pilot-baseline) separately from fixture runs. Use 3 August through 31 October 2026 inclusive for the 90-day window. Do not count historical records toward stage samples or trigger rollback from these aggregates.
+
+Keep all seven historical exports read-only, including `requests.csv`. Record new feedback in a separate restricted rollout feedback log. The historical 17:00 cutoff is not a default. Use each date’s inclusive `provider_calendar` cutoff in `America/Sao_Paulo`. Block sends if required calendar data is missing.
 
 | Task | Scope | Observed control |
 | --- | --- | --- |
@@ -174,18 +178,21 @@ Exclude live payments, external OTP delivery, additional workspaces, mobile, DDA
 | Dispatch and safety | Payments reconciles dispatches, flags, quotes, calendar decisions, boundary logs, outcomes and ledger entries. The 155 attempts on 145 historical utilities do not measure operational acceptance. |
 | Actual economics | Finance and Treasury reconcile daily balances, attribution, spread and unique cost events. Keep [modeled break-even](pnl-model.md#unit-economics--breakeven) separate. |
 
-**Commercial evidence for the proposed [production pilot](launch-plan.md#production-pilot) extension and GA only**
+**Commercial evidence for the proposed [production pilot](launch-plan.md#production-pilot) and GA only**
 
 These checks do not change mock acceptance or authorize spending.
 
 | Boundary | Evidence and expected decision |
 | --- | --- |
 | Days 1–90 | Finance reconciles R$ 0 for every Payables feature across all 40 firms, including all four two-approver firms. Apply no waiver tests, paid trials or retroactive charges. |
-| Weeks 1–2 · Production P0 | Target 3 → 10 → 40 firms by Day 14. Count at least 20 eligible standard first actual dispatches separately for each stage. Hold promotion until all outcomes resolve and all [production gates](launch-plan.md#production-pilot) pass, even past Day 14. |
-| Weeks 1–5 | Product verifies zero pricing prompts. In Weeks 3–5, check disjoint rosters: 10 Core, 19 Liquidity and 4 Governance firms. The other seven firms receive P0 only. Check Liquidity funding gaps at approval and D−1. For `none`, use final submission as the approval point without adding a signer. |
-| From Week 6 · Core and Liquidity | Check each feature’s adoption and safety gates independently. Expand only with evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution. |
-| Pro Preview | Block invitations before Week 6, for ineligible firms or until Governance passes every safety and evidence gate. Require median approval time ≤8 verified business hours and zero maker-checker bypasses. Then invite eligible firms and record [future terms](prd.md#pro-preview-and-ga-pricing) disclosure before explicit opt-in. Enable advanced governance in Preview only after opt-in, even for the original four. |
-| Decline, timeout or exit | Payments verifies that every mandatory authorization still applies. Reject dispatch without it. Add no required approvers to Core or Liquidity. |
+| Before production P0 | Require Product and Risk sign-off on the [additional live stop](instrumentation-spec.md#guardrail-metrics). Prove automatic denial and independent fallback within five minutes of the third definitive failure or reversal. Test rolling windows of up to 20 consecutive resolved eligible standard first dispatches across exposed firms and stages without time expiry. |
+| Production P0 · Day 14 stretch | Expand from 3 → 10 → 40 firms. Freeze each roster before exposure using the highest verified upcoming payable volumes among eligible opt-ins. Keep experiment assignments independent. Require at least 20 eligible standard first actual dispatches per stage. Resolve all outcomes and pass all [production gates](launch-plan.md#production-pilot) before advancing. Never pool stage samples. The [historical proxy](instrumentation-spec.md#pilot-baseline) suggests about 74 days, not a dispatch forecast. |
+| Experiment timing | Start no earlier than Week 3 and only after the 40-firm stage clears. Verify zero pricing prompts from Day 1 through three full weeks of testing. Delay expansion and Preview if volume slips. Keep measuring Days 1–90 without automatic extension or charging. |
+| [Experiment scope](launch-plan.md#production-pilot) | Check disjoint rosters: 10 Core, 19 Liquidity and 4 Governance firms. The other seven firms receive P0 only. Add no Governance approvers or value-based restrictions in Core or Liquidity. Retain beneficiary, funding, authorization, registry and execution checks in every arm. |
+| Liquidity | Count one gap per firm and payment date if approval or D−1 shows a shortfall. For `none`, use final submission as approval. Measure peak shortfall through the final pre-release check without the linked Pix credits. Require cleared, unreversed credits covering that peak by the inclusive provider cutoff to count a funded gap. Never reuse credits. Require full funds for release. Missing evidence blocks promotion. |
+| After testing · Week 6 at the earliest | Check Core and Liquidity adoption and safety gates independently. Expand only with evidence that recurring supplier payments shift to Clara with positive measured incremental unit contribution. |
+| Pro Preview | Block invitations before Week 6, before testing ends, for ineligible firms or until Governance passes every safety and evidence gate. Require median approval time ≤8 verified business hours and zero maker-checker bypasses. Then invite eligible firms and record [future terms](prd.md#pro-preview-and-ga-pricing) disclosure before explicit opt-in. Enable advanced governance in Preview only after opt-in, even for the original four. |
+| Decline, timeout or exit | Payments verifies that every mandatory authorization still applies. Reject dispatch without it. |
 | [Switching and demand](instrumentation-spec.md#pro-preview-measurement) | Data compares supplier switching before and after each invitation, including declines. Show never-invited firms and the overall North Star without causal claims. Separate opt-ins, repeat use, stated fee versus waiver preference, consolidation intent, realized incremental balances and actual paid GA conversions. |
 | GA after Day 90 | Keep Core and the basic NF-e match badge free. Require multi-level governance and full automated NF-e and payment receipt accounting export to launch together at GA. Require separate, explicit acceptance of paid terms from an authorized customer. Verify no automatic conversion or charge on delay, refusal or missing consent. |
 | [Monthly Pro billing](pnl-model.md#revenue--value-drivers) | Block billing until Finance and Legal define the Clara Corporate Card activity window and reversal rules. For a consenting Pro company, verify R$ 0 at exactly R$ 100,000 monthly average Clara Conta balance. At R$ 99,999.99, verify R$ 390 without active Card spend and R$ 0 with it. Apply only one waiver if both qualify. Reassess each month. |

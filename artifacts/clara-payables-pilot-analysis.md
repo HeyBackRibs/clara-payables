@@ -433,7 +433,7 @@ I would prioritize fixing the underlying payment rules across channels before in
 
 ## 9. The cutoff problem is both predictable and expensive
 
-The provider calendar specifies a 17:00 São Paulo boleto cutoff on business days.
+The supplied August–December 2026 calendar lists a 17:00 São Paulo cutoff on each business day.
 
 Among all 571 standard boleto attempts through Clara:
 
@@ -915,11 +915,17 @@ The production pilot already settled R$ 2,756,048.68 gross across all rails. Kee
 
 ### Weeks 1–2: make the queue safe to pay
 
-Merge the 44/47-digit copies across DDA, uploads and typed entries. Filter external settlements through CIP. Show a free NF-e match badge and verify unfamiliar beneficiaries. After 17:00 São Paulo time, roll to the next provider business day. Fetch the updated quote for each payment date and renew consent if terms change.
+Merge the 44/47-digit copies across DDA, uploads and typed entries. Filter external settlements through CIP. Show a free NF-e match badge. Hold missing or mismatched links for independent verification in every arm. Use the provider calendar for each date in São Paulo. Accept the exact cutoff; after it or on a closed day, roll to the next provider business day. Block payment if required calendar evidence is missing. Fetch the updated quote for each payment date and renew consent if terms change.
 
 Before showing any DDA queue, record CIP/Núclea *sacado eletrônico* opt-in per CNPJ. In Week 1, Product guides 6–8 Core firms through their actual upcoming queues without sending. These dry-runs do not count toward settlement performance.
 
-**Target 3 → 10 → 40 firms by Day 14.** Each stage needs at least 20 eligible first production dispatches of standard boletos from that stage alone. Resolve all outcomes, achieve ≥95.0% unreversed settlement success, and require zero duplicate payouts and R$ 0.00 ledger drift. Hold expansion if volume, evidence or safety falls short, even on Day 14.
+**Stretch target: 3 → 10 → 40 firms by Day 14.** Each stage needs at least 20 eligible first production dispatches of standard boletos from that stage alone. Resolve all outcomes, achieve ≥95.0% unreversed settlement success, and require zero duplicate payouts and R$ 0.00 ledger drift. Hold expansion if volume, evidence or safety falls short, even on Day 14.
+
+Can we reach 40 firms that quickly? The historical proxy was 446 first attempts across 40 firms in 90 days. At that average, 20 attempts take about 54, 16 and 4 calendar days at the three stages (20 × 40 × 90 ÷ 446 ÷ firms). That is about 74 days, not 14. Attempts are not verified eligible dispatches.
+
+Even the three busiest firms accounted for only 96 of the 446 first attempts. At that pace, stage one alone takes 20 × 90 ÷ 96 = 18.75 days. The busiest ten accounted for 284, implying another 6.34 days before the full-pilot stage. These are historical comparisons, not a forecast or an assignment of firms.
+
+For a 5/5/4-day plan, the stages need an average of 4, 4 and 5 eligible first dispatches per day, with all outcomes resolved by each decision. Check upcoming queues among consenting firms first. If volume falls short, delay the experiments until the 40-firm stage passes. Keep three full weeks of testing before expansion or Preview. Do not move the 90-day reporting window. A delay puts the share targets at risk.
 
 For example, 19 successes out of 19 are insufficient. With 19 successes and one definitive failure, the stage meets the volume and rate tests only. Do not pool stages, count retries, import historical outcomes or substitute mock traffic. This is not a 20-firm requirement or a separate sample minimum for each experiment.
 
@@ -930,7 +936,7 @@ Assign each firm to one group and prevent shared users from entering multiple ex
 | Experiment | What changes | Evidence to expand |
 |---|---|---|
 | Core · 10 | Mid-market and enterprise file users without approvers assign dates in DDA and submit once. Ask whether a CNAB import is essential. | ≥50% of active firms complete at least two multi-date runs and <20% require CNAB. A click alone does not show reliance. |
-| Liquidity · 19 | For non-file firms with zero or one approver, compare scheduled payments with free funds at approval and D−1. Offer one-click Pix QR self-funding. | Cleared Pix credits fully cover ≥35% of distinct company-date gaps before cutoff. Count each gap once, even if both checks detect it. |
+| Liquidity · 19 | For non-file firms with zero or one approver, compare scheduled payments with free funds at approval and D−1. Offer one-click Pix QR self-funding. | Linked, unreversed Pix credits cover ≥35% of company-date gaps by cutoff. Require full funding and cover the largest shortfall calculated without those credits. Count each credit once. |
 | Governance · 4 | Test configurable tiers only in dual-approval firms, such as CFO sign-off at ≥R$ 50k. Require two distinct approvers independent of the maker. | Median time to final approval ≤8 verified business hours and zero maker-checker bypasses. Audit pending, rejected and canceled requests separately. |
 
 An active Core firm has at least one eligible standard boleto due during exposure. Use all active firms for both Core tests. Count a run only when all dated releases settle. Re-quote any edited date synchronously and require fresh consent. A timeout retains its hold and original key; do not resend.
@@ -994,7 +1000,7 @@ The 75.11% first-attempt rate and nine repeated PAID records are historical prox
 | Upload-to-submission conversion | Not measurable | ≥80% |
 | Ledger discrepancy | Not measurable | R$ 0.00 |
 
-**Promotion and rollback are separate decisions.** The stage sample in §18 does not reset the rolling rollback window. Trigger rate rollback below 90.0% success among at least 20 resolved eligible first dispatches in any rolling 60 minutes. An unresolved payment blocks promotion; it does not count as a resolved failure.
+**Promotion and rollback are separate decisions.** Keep the hourly stop below 90.0% success among at least 20 resolved eligible first dispatches in any rolling 60 minutes. The pilot averaged only about five first attempts per calendar day. Before P0, require Product and Risk approval for an additional production stop: a third definitive failure or reversal among up to 20 consecutive resolved eligible first dispatches, even across stages or days. Unresolved payments block promotion but do not count as failures.
 
 Duplicate debits, unauthorized sends, unsupported rails, incorrect cutoff decisions and ledger drift need no minimum sample. Automatically stop new sends within five minutes of a breach. Verify an independent manual fallback against the same deadline. A stop cannot recall a settled payment. Reconcile uncertain outcomes with the original key.
 
