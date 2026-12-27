@@ -190,7 +190,7 @@ For each business date, intersect `[submission, approval)` with `[business_open_
 
 ### Pro Preview measurement
 
-Keep pricing prompts off through Week 5 and until all three test weeks finish. Invite eligible firms only after Governance passes its median and bypass tests and all safety and evidence gates hold. Disclose [future terms](prd.md#pro-preview-and-ga-pricing) before explicit opt-in. Never enroll firms automatically, including the four Governance firms. Audit mandatory approvals through decline, timeout and exit. Preview covers advanced governance, not full export. Keep the basic NF-e match badge free.
+Keep pricing prompts off through Week 5 and until all three test weeks finish. Require the [full Governance gate](#input-leading-metrics) and every safety, evidence and approval clearance before inviting any firm. One approval in two hours against nine overdue requests blocks invitations. Disclose [future terms](prd.md#pro-preview-and-ga-pricing) before explicit opt-in. Never enroll firms automatically, including the four Governance firms. Audit mandatory approvals through decline, timeout and exit. Preview covers advanced governance, not full export. Keep the basic NF-e match badge free.
 
 Use restricted production records keyed by opaque company ID. Timestamp eligibility, first delivered invitation, terms disclosure, response, opt-in and exit. Retain the terms version and subsequent changes without restarting exposure. Report cumulative counts and denominators weekly through Day 90 by original arm. Break down invitee outcomes by first invitation week. These measures add no promotion gates.
 
