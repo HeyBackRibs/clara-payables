@@ -32,7 +32,7 @@
 
 | Test · paid elsewhere | Release | Promotion gate |
 | --- | --- | --- |
-| **Core · R$ 2.29M**<br>10 mid-market/enterprise file users, no approver | Set dates. Submit once. One OTP per signer. Edits require synchronous CIP re-quote and re-consent. | ≥50% of active firms complete ≥2 multi-date runs. <20% require CNAB. |
+| **Core · R$ 2.29M**<br>10 mid-market/enterprise file users, no approver | Set dates. Submit once. OTP per signer. Edits: synchronous CIP re-quote and re-consent. | ≥50% of active firms settle multi-date runs in ≥2 weeks. <20% require CNAB. |
 | **Liquidity · R$ 1.07M**<br>19 non-file, ≤1 approver | Check cash at approval and D−1. Offer Pix QR top-ups. | Pix closes ≥35% of gaps by cutoff (inclusive). |
 | **Governance · R$ 471k**<br>4 dual-approval firms | Two distinct non-maker approvals. Configurable tiers here only, e.g., CFO sign-off ≥R$ 50k. | Median approval ≤8 business hours. Zero bypasses. |
 

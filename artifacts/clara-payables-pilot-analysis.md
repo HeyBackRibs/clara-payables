@@ -935,17 +935,17 @@ Assign each firm to one group and prevent shared users from entering multiple ex
 
 | Experiment | What changes | Evidence to expand |
 |---|---|---|
-| Core · 10 | Mid-market and enterprise file users without approvers assign dates in DDA and submit once. Ask whether a CNAB import is essential. | ≥50% of active firms complete at least two multi-date runs and <20% require CNAB. A click alone does not show reliance. |
+| Core · 10 | Mid-market and enterprise file users without approvers assign dates in DDA and submit once. Ask whether a CNAB import is essential. | ≥50% of active firms fully settle a multi-date run in each of at least two distinct printed due weeks and <20% require CNAB. A click alone does not show reliance. |
 | Liquidity · 19 | For non-file firms with zero or one approver, compare scheduled payments with free funds at approval and D−1. Offer one-click Pix QR self-funding. | Linked, unreversed Pix credits cover ≥35% of company-date gaps by cutoff. Require full funding and cover the largest shortfall calculated without those credits. Count each credit once. |
 | Governance · 4 | Test configurable tiers only in dual-approval firms, such as CFO sign-off at ≥R$ 50k. Require two distinct approvers independent of the maker. | Median time to final approval ≤8 verified business hours and zero maker-checker bypasses. Audit pending, rejected and canceled requests separately. |
 
-An active Core firm has at least one eligible standard boleto due during exposure. Use all active firms for both Core tests. Count a run only when all dated releases settle. Re-quote any edited date synchronously and require fresh consent. A timeout retains its hold and original key; do not resend.
+An active Core firm has at least one eligible standard boleto due during exposure. Count each active firm once in each Core test. Count a multi-date run only when all dated releases settle. Use the printed due date to group runs by week, starting Monday in São Paulo. Two batches in the same due week count as one qualifying week. Re-quote any edited date synchronously and require fresh consent. A timeout retains its hold and original key; do not resend.
 
 For firms without an approver, the operator’s final submission authorizes payment. Do not introduce another signer or a high-value block in Core or Liquidity. Preserve existing mandates if a firm declines or exits Pro Preview. If the workflow cannot enforce a required approval, do not release the payment.
 
 ### Week 6 onward: expand proven features, not billing
 
-Expand Core and Liquidity independently only when each passes its own gate and all safety checks. Require evidence that recurring supplier payments shift to Clara at **positive measured incremental unit contribution**. Hold a failing or unmeasurable feature. Do not treat payments merely regrouped into a batch as new volume.
+Expand Core and Liquidity independently only when each passes its own gate and all safety checks. Require evidence that recurring supplier payments shift to Clara at **positive measured incremental unit contribution**. Count a switch only when confirmed principal paid to the same suppliers through other banks falls correspondingly. Collecting previously unpaid bills does not count as switching. Hold a failing or unmeasurable feature. Do not treat payments merely regrouped into a batch as new volume.
 
 **Pro Preview** opens no earlier than Week 6, only if Governance passes its approval and safety gates. Disclose the future offer before asking eligible firms to opt in to advanced governance. No automatic enrollment, even for the original four. The pilot includes basic NF-e matching, not automated accounting exports.
 
