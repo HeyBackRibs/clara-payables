@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { useLayoutEffect } from 'react';
 import { AppState } from 'react-native';
 
 import Workspace from '../app/index';
@@ -16,9 +17,9 @@ const overview = {
   payments: { counts: { overview: 0, pending: 0, drafts: 0 }, pending_centavos: '0', sent_centavos: '0', payments: [] },
 };
 
-async function open() {
+async function open(content = <Workspace />) {
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  await render(<QueryClientProvider client={cache}><Workspace /></QueryClientProvider>);
+  await render(<QueryClientProvider client={cache}>{content}</QueryClientProvider>);
 }
 
 async function press(name: string) {
@@ -27,7 +28,7 @@ async function press(name: string) {
 }
 
 function watchAppState() {
-  const events = jest.spyOn(AppState, 'addEventListener');
+  const events = jest.spyOn(AppState, 'addEventListener').mockClear();
   return async (state: 'background' | 'active') => {
     AppState.currentState = state;
     await act(async () => {
@@ -135,6 +136,18 @@ test('a dashboard arriving after logout cannot reappear', async () => {
   await act(async () => { finish(overview); });
   expect(screen.queryByText('Atlas Comércio')).toBeNull();
   expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+});
+
+test('a restored session shows Home when activation precedes listener registration', async () => {
+  AppState.currentState = 'inactive';
+  function ActivatingApp() {
+    useLayoutEffect(() => { AppState.currentState = 'active'; }, []);
+    return <Workspace />;
+  }
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  await open(<ActivatingApp />);
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
 });
 
 test('an inactive launch keeps a restored session paused until activation', async () => {

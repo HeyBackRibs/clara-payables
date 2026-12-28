@@ -87,6 +87,8 @@ export default function Workspace() {
         void cache.invalidateQueries({ queryKey: sessionKey });
       }
     });
+    // Activation can occur between the first render and listener registration.
+    setActive(AppState.currentState === 'active');
     return () => events.remove();
   }, [cache]);
 
