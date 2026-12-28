@@ -174,7 +174,7 @@ def test_demo_fill_quotes_january_schedule(site, db, registry_sends, monkeypatch
     db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled = true")
     db.execute("UPDATE companies SET ap_scheduled_payments_enabled = true")
     db.commit()
-    receipts = iter((1, 2, 3))
+    receipts = iter((1, 2, 3, 4))
     monkeypatch.setattr(
         "payables.boletos.randbelow", lambda n: next(receipts) if n == 10**25 else 0
     )
@@ -190,8 +190,14 @@ def test_demo_fill_quotes_january_schedule(site, db, registry_sends, monkeypatch
     fill.click()
     expect(due).to_have_value("2026-12-24")
     timing.select_option(label="Schedule Date")
-    settlement.fill("2027-01-05")
+    initial = identifier.input_value()
+    fill.click()
+    expect(identifier).not_to_have_value(initial)
+    expect(due).to_have_value("2026-12-28")
+    expect(settlement).to_be_visible()
+    expect(settlement).to_have_value("2026-12-28")
 
+    settlement.fill("2027-01-05")
     first = identifier.input_value()
     fill.click()
     expect(identifier).not_to_have_value(first)
