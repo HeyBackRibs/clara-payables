@@ -60,12 +60,15 @@ export default function Workspace() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [expected, setExpected] = useState<Identity | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const [accessBlocked, setAccessBlocked] = useState(false);
   const [tab, setTab] = useState<Tab>('Home');
   const [filters, setFilters] = useState(allPayments);
   const changingSession = useRef(false);
   const session = useQuery({
     queryKey: sessionKey,
     queryFn: ({ signal }) => getSession(signal),
+    // After a denial only an explicit access check should resume the workspace.
+    enabled: !accessBlocked,
     staleTime: Infinity,
   });
   const current = session.data;
@@ -77,24 +80,47 @@ export default function Workspace() {
     if (!verified) return;
     if (user === null) {
       setExpected(null);
+      setAccessBlocked(false);
       setTab('Home');
       setFilters(allPayments);
     } else if (user && !mismatch && !expected?.user_id) setExpected(user);
   }, [verified, user, mismatch, expected]);
 
+  const actorKey = [...privateKey, user?.user_id, user?.role] as const;
+
+  function blockAccess(token = current?.csrf_token) {
+    // A late denial from a previous login must not lock out a new session.
+    const latest = cache.getQueryData<Session>(sessionKey);
+    if (!user || !latest?.user || !matches(user, latest.user) || token !== latest.csrf_token) return;
+    setAccessBlocked(true);
+    setFilters(allPayments);
+    cache.removeQueries({ queryKey: privateKey });
+  }
+
+  function refreshFunds() {
+    // Reset even a retained or in-flight Home snapshot before its balances can be revealed.
+    void cache.resetQueries({ queryKey: [...actorKey, 'Home'] });
+    void cache.invalidateQueries({ queryKey: [...actorKey, 'Account'] });
+  }
+
   const view = useQuery({
-    queryKey: [...privateKey, user?.user_id, user?.role, tab, tab === 'Payments' ? filters : null],
+    queryKey: [...actorKey, tab, tab === 'Payments' ? filters : null],
     queryFn: user ? async ({ signal }) => {
       // Revalidation can rotate the token before React observes the session update.
       const latest = cache.getQueryData<Session>(sessionKey);
       if (!latest?.user || !matches(user, latest.user)) throw new ApiError(401);
-      switch (tab) {
-        case 'Home': return { tab, data: await getDashboard(latest.csrf_token, signal) } as const;
-        case 'Account': return { tab, data: await getAccount(signal) } as const;
-        case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
+      try {
+        switch (tab) {
+          case 'Home': return { tab, data: await getDashboard(latest.csrf_token, signal) } as const;
+          case 'Account': return { tab, data: await getAccount(signal) } as const;
+          case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
+        }
+      } catch (error) {
+        if (error instanceof ApiError && [401, 403].includes(error.status)) blockAccess(latest.csrf_token);
+        throw error;
       }
     } : skipToken,
-    enabled: !!user && !!expected?.user_id && !mismatch && active && !leaving && verified,
+    enabled: !!user && !!expected?.user_id && !mismatch && active && !leaving && !accessBlocked && verified,
   });
 
   useEffect(() => {
@@ -102,6 +128,7 @@ export default function Workspace() {
       const foreground = state === 'active';
       setActive(foreground);
       if (!foreground) {
+        setFilters(allPayments);
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
         void cache.invalidateQueries({ queryKey: sessionKey });
@@ -152,6 +179,10 @@ export default function Workspace() {
     const result = await session.refetch();
     const actor = result.data?.user;
     if (!result.isError && actor && user && matches(user, actor) && !changingSession.current) {
+      if (accessBlocked) {
+        setAccessBlocked(false);
+        return;
+      }
       // React may batch the revalidation notifications, so don't rely on enabled toggling.
       await cache.invalidateQueries({ queryKey: privateKey }, { cancelRefetch: false });
     }
@@ -166,7 +197,7 @@ export default function Workspace() {
   }
   if (session.isFetching) return <Notice message="Checking your session…" />;
   if (!current || session.isError) {
-    return <Notice message="Cannot reach the local demo. Check that the mobile API is running." retry={() => void session.refetch()} />;
+    return <Notice message="Cannot reach the local demo. Check that the mobile API is running." retry={retryAccount} />;
   }
   if (current.user === null) {
     return <SignIn presets={current.presets} onSubmit={authenticate} busy={busy} error={loginError} />;
@@ -175,19 +206,21 @@ export default function Workspace() {
     return <Notice message="The active account does not match your selection. Sign out to continue."
       logout={logout} />;
   }
+  if (accessBlocked) {
+    return <Notice message="Your session changed. Check access again." retry={retryAccount} logout={logout} />;
+  }
   if (!expected?.user_id) return <Notice message="Loading account…" />;
   const refresh = () => void view.refetch();
   const props = { user: current.user, refreshing: view.isFetching, onRefresh: refresh, onLogout: logout };
   let screen;
   if (view.isError) {
-    const expired = view.error instanceof ApiError && [401, 403].includes(view.error.status);
-    screen = <Notice message={expired ? 'Your session changed. Check access again.' : 'Account data is unavailable. Check the demo connection.'}
-      retry={retryAccount} logout={logout} />;
+    screen = <Notice message="Account data is unavailable. Check the demo connection." retry={retryAccount} logout={logout} />;
   } else if (tab === 'Payments') {
     screen = <Payments {...props} data={view.data?.tab === 'Payments' ? view.data.data : undefined}
       filters={filters} onFilters={setFilters} />;
   } else if (view.data?.tab === 'Account') {
-    screen = <Account {...props} data={view.data.data} token={current.csrf_token} onFunded={refresh} />;
+    screen = <Account {...props} data={view.data.data} token={current.csrf_token}
+      onFunded={refreshFunds} onAccessDenied={blockAccess} />;
   } else if (view.data?.tab === 'Home') {
     screen = <Home {...props} data={view.data.data} />;
   } else {

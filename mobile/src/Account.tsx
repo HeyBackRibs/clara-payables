@@ -10,6 +10,7 @@ type Props = ScreenProps & {
   data: AccountData;
   token: string;
   onFunded: () => void;
+  onAccessDenied: () => void;
 };
 
 const labels: Record<LedgerEntry['entry_type'], string> = {
@@ -37,7 +38,7 @@ function Transaction({ entry, masked }: { entry: LedgerEntry; masked: boolean })
   );
 }
 
-export function Account({ user, data, token, onFunded, refreshing, onRefresh, onLogout }: Props) {
+export function Account({ user, data, token, onFunded, onAccessDenied, refreshing, onRefresh, onLogout }: Props) {
   const [masked, setMasked] = useState(true);
   return (
     <FlatList
@@ -48,7 +49,8 @@ export function Account({ user, data, token, onFunded, refreshing, onRefresh, on
           <PageHeader title="Account" refreshing={refreshing} onRefresh={onRefresh} onLogout={onLogout} />
           <Balance account={data} masked={masked} onToggle={() => setMasked(current => !current)} />
           {user.role === 'operator' && (
-            <Funding user={user} workspaceId={data.workspace_id} token={token} onFunded={onFunded} />
+            <Funding user={user} workspaceId={data.workspace_id} token={token}
+              onFunded={onFunded} onAccessDenied={onAccessDenied} />
           )}
           <View style={styles.heading}>
             <Text accessibilityRole="header" style={styles.title}>Transaction history</Text>

@@ -12,7 +12,10 @@ jest.mock('../src/Funding', () => {
 const user: User = {
   user_id: 'demo-002', email: 'approver@example.test', role: 'approver', company_name: 'Atlas Comércio',
 };
-const props = { token: 'token', onFunded: jest.fn(), refreshing: false, onRefresh: jest.fn(), onLogout: jest.fn() };
+const props = {
+  token: 'token', onFunded: jest.fn(), onAccessDenied: jest.fn(),
+  refreshing: false, onRefresh: jest.fn(), onLogout: jest.fn(),
+};
 const data: AccountData = {
   workspace_id: '0123456789abcdef0123456789abcdef',
   posted_balance_centavos: '20000', available_balance_centavos: '20000', active_holds_centavos: '0',

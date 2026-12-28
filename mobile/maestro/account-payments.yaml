@@ -16,6 +16,9 @@ appId: dev.clarapayables.demo
 - assertNotVisible: '.*R\$.*'
 - tapOn: "Fund account"
 - assertVisible: 'Account funded\.'
+- assertNotVisible: "Fund account"
+- tapOn: "Done"
+- assertVisible: "Fund account"
 - tapOn: "Show amounts"
 - assertVisible: '.*R\$.*'
 - tapOn:

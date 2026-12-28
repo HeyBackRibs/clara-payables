@@ -12,7 +12,7 @@ jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: j
 const id = 'c969859a-110f-4c5d-9ce0-831c87cf1185';
 const props = {
   user: { user_id: 'demo-001', role: 'operator', email: 'operator@clara.test', company_name: 'Atlas Comércio' },
-  workspaceId: 'a'.repeat(32), token: 'signed-in', onFunded: jest.fn(),
+  workspaceId: 'a'.repeat(32), token: 'signed-in', onFunded: jest.fn(), onAccessDenied: jest.fn(),
 } as const;
 const initialState = AppState.currentState;
 const saved = new Map<string, string>();
@@ -50,8 +50,12 @@ test('a lost response reads the original receipt and announces the credit withou
   expect(savedAtSend).toEqual([id]);
   expect(fund).toHaveBeenCalledWith(props.token, id);
   expect(receipt).toHaveBeenCalledWith(id);
-  expect(saved.size).toBe(0);
+  expect([...saved.values()]).toEqual([id]);
+  expect(screen.queryByText('Fund account')).toBeNull();
   expect(props.onFunded).toHaveBeenCalledTimes(1);
+  await press('Done');
+  expect(await screen.findByText('Fund account')).toBeVisible();
+  expect(saved.size).toBe(0);
 });
 
 test('404, reload and offline status checks never replay; explicit retry sends the same key', async () => {
@@ -77,7 +81,8 @@ test('404, reload and offline status checks never replay; explicit retry sends t
   expect(await screen.findByText('Account funded.')).toBeVisible();
   expect(fund.mock.calls).toEqual([[props.token, id], ['renewed', id]]);
   expect(randomUUID).toHaveBeenCalledTimes(1);
-  expect(saved.size).toBe(0);
+  expect([...saved.values()]).toEqual([id]);
+  expect(screen.queryByText('Fund account')).toBeNull();
 });
 
 test('a second press and a returning screen cannot start another write while the first is pending', async () => {
@@ -122,20 +127,99 @@ test('leaving during persistence cannot send, and only this actor in this worksp
   expect(fund).not.toHaveBeenCalled();
 });
 
-test('an interrupted cleanup does not offer a second credit; recovery verifies the saved receipt', async () => {
+test('returning before Done recovers by receipt and waits for an acknowledged deletion across unmount', async () => {
+  const deletion = Promise.withResolvers<void>();
+  jest.mocked(SecureStore.deleteItemAsync).mockImplementationOnce(async key => {
+    await deletion.promise;
+    saved.delete(key);
+  });
+  const fund = jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockResolvedValue(undefined);
+  await render(<Funding {...props} />);
+  await press('Fund account');
+  expect(await screen.findByText('Account funded.')).toBeVisible();
+  expect(screen.queryByText('Fund account')).toBeNull();
+  expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+  await screen.unmount();
+  await render(<Funding {...props} />);
+  expect(await screen.findByText('Account funded.')).toBeVisible();
+  expect(receipt).toHaveBeenCalledWith(id);
+  expect([...saved.values()]).toEqual([id]);
+  await press('Done');
+  expect(SecureStore.deleteItemAsync).toHaveBeenCalledTimes(1);
+  await screen.unmount();
+  await render(<Funding {...props} />);
+  expect(screen.queryByRole('button')).toBeNull();
+  await act(async () => { deletion.resolve(); });
+  expect(await screen.findByText('Fund account')).toBeVisible();
+  expect(saved.size).toBe(0);
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(fund).toHaveBeenCalledTimes(1);
+  expect(randomUUID).toHaveBeenCalledTimes(1);
+});
+
+test('failed acknowledgment offers only a cleanup retry, not a second credit', async () => {
   jest.mocked(SecureStore.deleteItemAsync).mockRejectedValueOnce(new Error('locked'));
   const fund = jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
   const receipt = jest.spyOn(api, 'getFundingReceipt').mockResolvedValue(undefined);
   await render(<Funding {...props} />);
   await press('Fund account');
+  await press('Done');
   expect(await screen.findByText(/Could not clear/)).toBeVisible();
   expect(screen.queryByText('Fund account')).toBeNull();
   expect([...saved.values()]).toEqual([id]);
   await press('Try again');
-  expect(await screen.findByText('Account funded.')).toBeVisible();
-  expect(receipt).toHaveBeenCalledWith(id);
+  expect(await screen.findByText('Fund account')).toBeVisible();
+  expect(receipt).not.toHaveBeenCalled();
   expect(fund).toHaveBeenCalledTimes(1);
+  expect(props.onFunded).toHaveBeenCalledTimes(1);
   expect(saved.size).toBe(0);
+});
+
+test.each([401, 403])('POST %i blocks funding without a receipt lookup, even across a tab switch', async status => {
+  const write = Promise.withResolvers<void>();
+  const fund = jest.spyOn(api, 'fundAccount').mockReturnValue(write.promise);
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockResolvedValue(undefined);
+  await render(<Funding {...props} />);
+  await press('Fund account');
+  await screen.unmount();
+  await render(<Funding {...props} />);
+  await act(async () => { write.reject(new api.ApiError(status)); });
+  expect(props.onAccessDenied).toHaveBeenCalledTimes(1);
+  expect(props.onFunded).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByText(/Status unknown/)).toBeNull();
+  expect(receipt).not.toHaveBeenCalled();
+  expect(fund).toHaveBeenCalledTimes(1);
+  expect([...saved.values()]).toEqual([id]);
+});
+
+test.each([401, 403])('receipt %i blocks funding without a retry', async status => {
+  const fund = jest.spyOn(api, 'fundAccount').mockRejectedValue(new Error('lost response'));
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockRejectedValue(new api.ApiError(status));
+  await render(<Funding {...props} />);
+  await press('Fund account');
+  expect(props.onAccessDenied).toHaveBeenCalledTimes(1);
+  expect(props.onFunded).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByText(/Status unknown/)).toBeNull();
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(fund).toHaveBeenCalledTimes(1);
+  expect([...saved.values()]).toEqual([id]);
+});
+
+test('a receipt verified after leaving notifies the workspace without discarding the request', async () => {
+  const read = Promise.withResolvers<void>();
+  jest.spyOn(api, 'fundAccount').mockRejectedValue(new Error('lost response'));
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockReturnValue(read.promise);
+  await render(<Funding {...props} />);
+  await press('Fund account');
+  expect(receipt).toHaveBeenCalledWith(id);
+  await screen.unmount();
+  await act(async () => { read.resolve(); });
+  expect(props.onFunded).toHaveBeenCalledTimes(1);
+  expect([...saved.values()]).toEqual([id]);
+  expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
 });
 
 test('storage errors block sends; retry reads back a write that may have succeeded', async () => {

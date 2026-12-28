@@ -44,6 +44,8 @@ Home uses `POST /dashboard {}`. A single repeatable-read transaction returns `ac
 - `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Rows include `is_scheduled`, nullable `effective_settlement_date` and `rejection_code`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
 - Operator only: `POST /demo/ingest` and `POST /demo/fund` each take one UUIDv4 `request_id`. On success, return `request_id`, `action`, `applied:true` and either `draft_count` or `amount_centavos`. Identical replays return `already_applied:true` instead of a new result. `GET /requests/{request_id}` returns the owning operator's `request_id`, `action` and `applied:true`, not the original random amount. Read the ledger for the credit.
 
+The native app retains the funding reference until the operator acknowledges the verified credit with **Done**. A 401 or 403 during a read, credit or receipt lookup blocks the workspace until session revalidation. Keep the request ID, not the displayed ledger or search text.
+
 ## Subsequent parity
 
 The following routes are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.

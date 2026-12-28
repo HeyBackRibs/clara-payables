@@ -153,7 +153,8 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
   **Fund account** with a simulated R$ 200–500 credit. This never changes the
   daily limit. If the response is lost, reopen Account as the same operator
   on the same server. **Check status** reads the saved receipt. **Retry same
-  request** explicitly uses the original ID, never a second credit.
+  request** explicitly uses the original ID, never a second credit. Select
+  **Done** to acknowledge the credit before starting another one.
 - **Payments** lists all, pending or draft payments. Search by supplier or
   document, filter by status or inclusive due dates and tap a row for details.
   Use **Auto-ingest** in the web workspace on port 8003 to populate the list.
