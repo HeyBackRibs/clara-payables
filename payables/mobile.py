@@ -73,12 +73,13 @@ def _workspace(dsn, *, role=None, writing=False):
             lock_flags(conn, COMPANY)
         else:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        if not access.member(conn, writing=writing):
+        member = access.member(conn, writing=writing)
+        if not member:
             session.clear()
             abort(401)
         if role and session["role"] != role:
             abort(403)
-        yield conn
+        yield conn, member
 
 
 def _format_payments(result):
@@ -92,7 +93,7 @@ def _format_payments(result):
     return result
 
 
-def register(app, dsn, batch):
+def register(app, dsn, batch, draft, approval):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
     workspace_id = uuid4().hex
 
@@ -108,11 +109,14 @@ def register(app, dsn, batch):
 
     @api.before_request
     def guard():
-        # Batch commands classify and audit rail overrides before rejecting all query fields.
-        batch_command = (
-            request.method == "POST" and request.endpoint == "mobile.payment_batch"
-        )
-        if request.args and not batch_command:
+        # These commands classify and audit rail overrides before rejecting query fields.
+        command = request.method == "POST" and request.endpoint in {
+            "mobile.payment_batch",
+            "mobile.start_draft",
+            "mobile.draft_command",
+            "mobile.payment_command",
+        }
+        if request.args and not command:
             abort(400)
         if request.method in ("GET", "HEAD") and request.get_data():
             abort(400)
@@ -157,7 +161,7 @@ def register(app, dsn, batch):
 
     @api.get("/account")
     def account():
-        with _workspace(dsn) as conn:
+        with _workspace(dsn) as (conn, _):
             funds = balances.balance(conn, COMPANY)
             entries = balances.entries(conn, COMPANY)
         for row in entries:
@@ -175,7 +179,7 @@ def register(app, dsn, batch):
         if form:
             abort(400)
         filters = dashboard.payment_filters(form, "overview")
-        with _workspace(dsn) as conn:
+        with _workspace(dsn) as (conn, _):
             funds = balances.balance(conn, COMPANY)
             result = dashboard.payments(conn, COMPANY, limit=3, **filters)
         _format_payments(result)
@@ -203,14 +207,42 @@ def register(app, dsn, batch):
         if form.keys() - {"tab", "q", "status", "rail", "due_from", "due_to"}:
             abort(400)
         filters = dashboard.payment_filters(form, form.get("tab", "overview"))
-        with _workspace(dsn) as conn:
+        with _workspace(dsn) as (conn, member):
             result = dashboard.payments(conn, COMPANY, **filters)
-        return _format_payments(result)
+        return {
+            **_format_payments(result),
+            "workspace_id": workspace_id,
+            "schedule_enabled": member[3],
+        }
+
+    @api.post("/drafts")
+    def start_draft():
+        form = _fields()
+        with _workspace(dsn, role="operator", writing=True) as (conn, _):
+            return demo.open_draft(conn, COMPANY, session["user_id"], form)
+
+    @api.get("/drafts/<draft_id>", defaults={"action": "load"})
+    @api.post(
+        "/drafts/<draft_id>/<any(lookup,upload,save,discard,cancel,quote):action>"
+    )
+    def draft_command(draft_id, action):
+        if action == "upload" and request.mimetype != "application/octet-stream":
+            abort(400, "Send the raw file as application/octet-stream.")
+        form = MultiDict() if action in ("upload", "load") else _fields()
+        return draft(draft_id, action, form=form)
+
+    @api.get("/payments/<payment_id>/approval", defaults={"operation": "approval"})
+    @api.post(
+        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reconcile):operation>"
+    )
+    def payment_command(payment_id, operation):
+        form = _fields() if request.method == "POST" else MultiDict()
+        return approval(payment_id, operation, form=form)
 
     @api.get("/approvals")
     def approvals():
         with (
-            _workspace(dsn, role="approver") as conn,
+            _workspace(dsn, role="approver") as (conn, _),
             conn.cursor(row_factory=dict_row) as cur,
         ):
             rows = cur.execute(
@@ -241,7 +273,7 @@ def register(app, dsn, batch):
     @api.post("/demo/<any(ingest,fund):action>")
     def demo_action(action):
         form = _fields()
-        with _workspace(dsn, role="operator", writing=True) as conn:
+        with _workspace(dsn, role="operator", writing=True) as (conn, _):
             result = demo.apply(
                 conn,
                 COMPANY,
@@ -261,7 +293,7 @@ def register(app, dsn, batch):
 
     @api.get("/requests/<request_id>")
     def receipt_status(request_id):
-        with _workspace(dsn, role="operator") as conn:
+        with _workspace(dsn, role="operator") as (conn, _):
             return demo.receipt(conn, COMPANY, session["user_id"], request_id)
 
     app.register_blueprint(api)

@@ -114,7 +114,8 @@ def _decide(conn, p, user, op, form, now):
     return {"payment_id": pid, "status": status}
 
 
-def handle(conn, company, operation, payment_id):
+def handle(conn, company, operation, payment_id, *, form=None):
+    mobile = form is not None
     user, role = session["user_id"], session["role"]
     execution_enabled, schedule_enabled = lock_flags(conn, company)
     if not conn.execute(
@@ -123,9 +124,10 @@ def handle(conn, company, operation, payment_id):
         (company, user, role, session["email"]),
     ).fetchone():
         session.clear()
-        abort(403)
+        abort(401 if mobile else 403)
     writing = request.method == "POST"
-    form = request.form if writing else {}
+    if form is None:
+        form = request.form if writing else {}
     p = None
     audit = {}
     error = None
@@ -133,12 +135,21 @@ def handle(conn, company, operation, payment_id):
     label = f"{mode}_{operation}" if mode in ("submit", "approve") else operation
     try:
         if writing and operation != "settings":
-            require_boleto_request()
-        if writing and (
-            form.keys() - _FIELDS[operation] - {"csrf_token"}
-            or any(
-                len(values) != 1 or "\x00" in values[0] for _, values in form.lists()
+            require_boleto_request(form)
+        if mobile:
+            allowed = (
+                ("code", "confirm", "invalidate", "cancel", "reconcile")
+                if writing
+                else ("approval",)
             )
+            if operation not in allowed:
+                raise DecisionError("FORBIDDEN", 403)
+            if request.args or form.keys() != _FIELDS.get(operation, set()):
+                raise DecisionError("INVALID_FORM", 400)
+        elif writing and form.keys() - _FIELDS[operation] - {"csrf_token"}:
+            raise DecisionError("INVALID_FORM", 400)
+        if writing and any(
+            len(values) != 1 or "\x00" in values[0] for _, values in form.lists()
         ):
             raise DecisionError("INVALID_FORM", 400)
         if operation in ("code", "confirm") and mode not in ("submit", "approve"):
@@ -149,6 +160,20 @@ def handle(conn, company, operation, payment_id):
             p = authorization.payment(conn, company, payment_id)
             if not p:
                 raise DecisionError("PAYMENT_NOT_FOUND", 404)
+            if mobile:
+                if (
+                    role != "operator"
+                    or p["requester_user_id"] != user
+                    or mode == "approve"
+                ):
+                    raise DecisionError("FORBIDDEN", 403)
+                if not writing:
+                    # Recovery includes saved and canceled drafts without a quote.
+                    return {
+                        "payment_id": p["payment_id"],
+                        "status": p["display_status"],
+                        "rejection_code": p["rejection_code"],
+                    }
             if not authorization.permitted(p, user, role, mode):
                 raise DecisionError("FORBIDDEN", 403)
             audit.update(requested=p["requested"], effective=p["settlement"])

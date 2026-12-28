@@ -82,9 +82,18 @@ def test_mobile_demo_provisions_only_fresh_local_workspaces(
     existing = os.environ["DATABASE_URL"]
     foreign = "postgresql://user:secret@192.0.2.1/foreign"
     names = set()
-    for url, enabled, port in [(foreign, False, 8003), (existing, True, 8012)]:
+    for url, enabled, scheduling, port in (
+        (foreign, False, False, 8003),
+        (existing, True, False, 8012),
+        (existing, False, True, 8013),
+        (existing, True, True, 8014),
+    ):
         monkeypatch.setenv("DATABASE_URL", url)
-        args = ["--port", str(port), "--enable-execution"] if enabled else []
+        args = ["--port", str(port)]
+        if enabled:
+            args.append("--enable-execution")
+        if scheduling:
+            args.append("--enable-scheduling")
         app = _run("mobile-demo", *args, port=port)
         assert os.environ["DATABASE_URL"] == url
         output = capsys.readouterr()
@@ -94,12 +103,14 @@ def test_mobile_demo_provisions_only_fresh_local_workspaces(
         assert name not in names
         names.add(name)
         with connect(f"dbname={name}") as demo:
-            assert _flags(demo) == [(enabled, enabled, False, False)]
+            assert _flags(demo) == [(enabled, enabled, scheduling, scheduling)]
             assert demo.execute("SELECT * FROM history.companies").fetchall() == []
             client = app.test_client()
             with monkeypatch.context() as env:
                 env.setenv("PGHOST", "/nonexistent")
-                login(client)
+                headers = login(client)
+                search = client.post(f"{API}/payments/search", headers=headers, json={})
+                assert search.json["schedule_enabled"] is scheduling
             demo.execute("UPDATE users SET active=false WHERE role='operator'")
             demo.commit()
             assert client.get(f"{API}/session").get_json()["user"] is None

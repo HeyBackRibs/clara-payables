@@ -82,11 +82,18 @@ def main() -> None:
     mobile.add_argument(
         "--enable-execution", action="store_true", help="Allow simulated payments"
     )
+    mobile.add_argument(
+        "--enable-scheduling", action="store_true", help="Allow simulated schedules"
+    )
     args = parser.parse_args()
 
     if args.command == "mobile-demo":
         try:
-            launch(args.port, enable_execution=args.enable_execution)
+            launch(
+                args.port,
+                enable_execution=args.enable_execution,
+                enable_scheduling=args.enable_scheduling,
+            )
         except (psycopg.Error, ValueError, OSError):
             parser.error("Check local PostgreSQL settings, CREATEDB access and port.")
         return

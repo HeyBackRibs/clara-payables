@@ -9,7 +9,7 @@ from .db import connect, migrate
 from .seed import seed
 
 
-def launch(port: int, *, enable_execution: bool) -> None:
+def launch(port: int, *, enable_execution: bool, enable_scheduling: bool) -> None:
     if os.getenv("MOBILE_DEMO_ENABLED") != "1":
         raise SystemExit("Set MOBILE_DEMO_ENABLED=1 to launch the local mobile demo.")
     if not 1 <= port <= 65535:
@@ -34,11 +34,17 @@ def launch(port: int, *, enable_execution: bool) -> None:
     with connect(dsn) as conn:
         migrate(conn)
         seed(conn)
-        if enable_execution:
-            conn.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+        if enable_execution or enable_scheduling:
+            flags = (enable_execution, enable_scheduling)
             conn.execute(
-                "UPDATE companies SET ap_payment_execution_enabled=true "
-                "WHERE company_id='clara-demo'"
+                "UPDATE global_flags SET ap_payment_execution_enabled=%s, "
+                "ap_scheduled_payments_enabled=%s",
+                flags,
+            )
+            conn.execute(
+                "UPDATE companies SET ap_payment_execution_enabled=%s, "
+                "ap_scheduled_payments_enabled=%s WHERE company_id='clara-demo'",
+                flags,
             )
 
     _build_app(dsn, mobile=True).run(

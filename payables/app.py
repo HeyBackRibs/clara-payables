@@ -73,7 +73,10 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
     @app.before_request
     def authorize() -> None:
         api = request.blueprint == "mobile"
-        upload = request.endpoint == "draft" and request.view_args["action"] == "upload"
+        upload = (
+            request.endpoint in ("draft", "mobile.draft_command")
+            and request.view_args["action"] == "upload"
+        )
         if upload:
             # Raw upload: bound the file itself, not a multipart envelope.
             # Read one sentinel byte to detect oversize streams without Content-Length.
@@ -250,7 +253,7 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
             (COMPANY, session["user_id"], session["email"]),
         ).fetchone():
             session.clear()
-            abort(403)
+            abort(401 if request.blueprint == "mobile" else 403)
 
     @app.post("/demo/<any(ingest,fund):action>")
     def demo_action(action: str) -> ResponseReturnValue:
@@ -274,10 +277,10 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
     @app.post("/drafts", defaults={"draft_id": None, "action": "start"})
     @app.get("/drafts/<draft_id>", defaults={"action": "load"})
     @app.post("/drafts/<draft_id>/<any(lookup,upload,save,discard,cancel):action>")
-    def draft(draft_id: str | None, action: str) -> ResponseReturnValue:
+    def draft(draft_id: str | None, action: str, *, form=None) -> ResponseReturnValue:
         if session.get("role") != "operator":
             abort(403)
-        if action == "quote":
+        if action == "quote" and form is None:
             draft_id = request.form.get("draft_id", "")
         if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
             abort(404)
@@ -300,7 +303,14 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
             _, schedule_enabled = lock_flags(conn, COMPANY)
             require_operator(conn)
             return capture(
-                conn, COMPANY, user, draft_id, action, upload, schedule_enabled
+                conn,
+                COMPANY,
+                user,
+                draft_id,
+                action,
+                upload,
+                schedule_enabled,
+                form=form,
             )
 
     @app.get("/batches/<batch_id>", defaults={"operation": "view"})
@@ -333,12 +343,14 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
     @app.post(
         "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile):operation>"
     )
-    def approval(payment_id: str | None, operation: str) -> ResponseReturnValue:
+    def approval(
+        payment_id: str | None, operation: str, *, form=None
+    ) -> ResponseReturnValue:
         company = session.get("company_id")
         if company != COMPANY:
             abort(403)
         with connect(dsn) as conn:
-            decision = approvals.handle(conn, company, operation, payment_id)
+            decision = approvals.handle(conn, company, operation, payment_id, form=form)
         # Only the transaction that acquired the hold receives a Claim.
         if isinstance(decision, Claim):
             return dispatch.send(dsn, registry, company, decision)
@@ -354,5 +366,5 @@ def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
     if mobile:
         from .mobile import register
 
-        register(app, dsn, batch)
+        register(app, dsn, batch, draft, approval)
     return app

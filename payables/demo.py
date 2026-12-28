@@ -10,7 +10,7 @@ from werkzeug.datastructures import MultiDict
 
 from . import balances, boletos, calendar, drafts, weekly
 from .capture import _MESSAGES, _audit, start_draft
-from .decisions import decision_time
+from .decisions import DecisionError, decision_time, require_boleto_request
 
 
 def ingest(
@@ -83,8 +83,9 @@ def _audit_id(request_id: str, invalid_status: int) -> str:
 
 def _applied(conn: Connection, company: str, audit_id: str) -> tuple | None:
     return conn.execute(
-        """SELECT actor_user_id, action FROM public.boundary_audit_logs
-           WHERE company_id = %s AND audit_id = %s AND boundary = 'demo' AND accepted""",
+        """SELECT actor_user_id, action, draft_id FROM public.boundary_audit_logs
+           WHERE company_id = %s AND audit_id = %s AND accepted
+             AND (boundary = 'demo' OR (boundary = 'capture' AND action = 'start'))""",
         (company, audit_id),
     ).fetchone()
 
@@ -93,7 +94,57 @@ def receipt(conn: Connection, company: str, user: str, request_id: str) -> dict:
     previous = _applied(conn, company, _audit_id(request_id, 404))
     if not previous or previous[0] != user:
         abort(404)
-    return {"request_id": request_id, "action": previous[1], "applied": True}
+    result = {"request_id": request_id, "action": previous[1], "applied": True}
+    if previous[1] == "start":
+        result["draft_id"] = previous[2]
+    return result
+
+
+def _request(conn, company, user, action, form):
+    """The caller holds the company lock through the action and its audit receipt."""
+    expected = {"request_id"}
+    if form is None:
+        if request.files:
+            abort(400)
+        form = request.form
+        expected.add("csrf_token")
+    if (
+        request.args
+        or form.keys() != expected
+        or any(len(values) != 1 for _, values in form.lists())
+    ):
+        abort(400)
+    audit_id = _audit_id(form["request_id"], 400)
+    previous = _applied(conn, company, audit_id)
+    if previous and previous[:2] != (user, action):
+        abort(409, "This request has already been used for a different action.")
+    return audit_id, previous
+
+
+def open_draft(conn: Connection, company: str, user: str, form: MultiDict[str, str]):
+    try:
+        require_boleto_request(form)
+    except DecisionError as exc:
+        error = str(exc)
+        _audit(conn, company, user, None, "start", "unselected", None, error)
+        return {"error": error, "message": _MESSAGES[error]}, exc.status
+
+    audit_id, previous = _request(conn, company, user, "start", form)
+    if previous:
+        return {"draft_id": previous[2]}
+    draft_id = start_draft(conn, company, user, entry_channel="mobile")
+    _audit(
+        conn,
+        company,
+        user,
+        draft_id,
+        "start",
+        "unselected",
+        None,
+        None,
+        audit_id=audit_id,
+    )
+    return {"draft_id": draft_id}
 
 
 def apply(
@@ -105,20 +156,8 @@ def apply(
     form: MultiDict[str, str] | None = None,
     entry_channel: str = "web",
 ) -> int | None:
-    """The caller holds the company lock through the action and its audit receipt."""
-    expected = {"request_id"}
-    if form is None:
-        if request.args or request.files:
-            abort(400)
-        form = request.form
-        expected.add("csrf_token")
-    if set(form) != expected or any(len(values) != 1 for _, values in form.lists()):
-        abort(400)
-    audit_id = _audit_id(form["request_id"], 400)
-    previous = _applied(conn, company, audit_id)
+    audit_id, previous = _request(conn, company, user, action, form)
     if previous:
-        if previous != (user, action):
-            abort(409, "This request has already been used for a different action.")
         return None
 
     try:
