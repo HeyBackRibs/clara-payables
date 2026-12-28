@@ -13,12 +13,19 @@ from .decisions import decision_time
 
 
 def ingest(conn: Connection, company: str, user: str, now: datetime) -> int:
-    calendar.resolve(conn, now.date(), now)
+    settlement, _ = calendar.resolve(conn, now.date(), now)
     monday = weekly.week_start(now.date())
-    count = 5 + randbelow(6)
-    for _ in range(count):
-        # Leave room for late charges under the demo's R$200 daily limit.
-        fields = boletos.demo_boleto(monday, max_centavos=1900)
+    # Leave room for late charges under the demo's R$200 daily limit.
+    samples = [
+        boletos.demo_boleto(monday, max_centavos=1900) for _ in range(5 + randbelow(6))
+    ]
+    if conn.execute(
+        """SELECT 1 FROM unnest(%s::date[]) AS due
+           WHERE public.boleto_charge_date(due, %s) IS NULL LIMIT 1""",
+        ([sample["due_date"] for sample in samples], settlement),
+    ).fetchone():
+        raise drafts.DraftError("DUE_CALENDAR_UNAVAILABLE")
+    for fields in samples:
         code = boletos.canonical(fields["payment_code"])
         cents, _ = boletos.encoded_terms(code)
         fields["amount"] = f"{cents // 100},{cents % 100:02d}"
@@ -39,7 +46,7 @@ def ingest(conn: Connection, company: str, user: str, now: datetime) -> int:
             None,
             at=now,
         )
-    return count
+    return len(samples)
 
 
 def fund(conn: Connection, company: str, now: datetime, entry_id: str) -> int:

@@ -230,7 +230,7 @@
     fields.payee_document.value = sample.payee_document;
     fields.due_date.value = sample.due_date;
     fields.expense_details.value = sample.expense_details;
-    if (date) date.value = timing.value === 'schedule' ? sample.settlement_date : date.min;
+    if (date && !date.value) date.value = timing.value === 'schedule' ? sample.settlement_date : date.min;
     status.textContent = 'Demo boleto ready. Review the details or auto-fill again for a new example.';
   }));
 

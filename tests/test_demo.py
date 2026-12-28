@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from flask.testing import FlaskClient
 from psycopg import Connection
+from psycopg.errors import RaiseException
 
 from payables import boletos, demo
 from payables.app import create_app
@@ -89,6 +90,31 @@ def test_missing_calendar_leaves_no_partial_ingest(
     assert _counts(db) == (2, 0, 0, 1)
 
 
+@pytest.mark.preflight
+@pytest.mark.parametrize("missing", [date(2026, 12, 23), date(2026, 12, 25)])
+def test_ingest_requires_only_dates_needed_for_todays_quote(
+    client: FlaskClient, db: Connection, monkeypatch: pytest.MonkeyPatch, missing: date
+) -> None:
+    # Thursday noon: generate one boleto per weekday, Monday through Friday.
+    db.execute("DELETE FROM provider_calendar WHERE business_date=%s", (missing,))
+    db.commit()
+    monkeypatch.setattr(demo, "randbelow", lambda _: 0)
+    weekdays = iter(range(5))
+    monkeypatch.setattr(boletos, "randbelow", lambda n: next(weekdays) if n == 7 else 0)
+
+    response = client.post("/demo/ingest", data=FORM)
+    if missing == date(2026, 12, 23):
+        assert response.status_code == 409
+        assert "does not cover the due date" in response.text
+        assert _counts(db) == (2, 0, 0, 1)
+        assert not db.execute("SELECT 1 FROM outbox_events").fetchone()
+        assert not db.execute("SELECT 1 FROM boundary_audit_logs").fetchone()
+    else:
+        assert response.status_code == 303
+        assert _counts(db) == (7, 5, 5, 1)
+    assert not db.execute("SELECT 1 FROM registry_quotes").fetchone()
+
+
 def test_duplicate_generated_boleto_rolls_back_the_whole_ingest(
     client, db, monkeypatch
 ):
@@ -126,6 +152,53 @@ def test_funding_preserves_hold_and_limit(
     assert db.execute("SELECT daily_limit_centavos FROM companies").fetchone() == (
         20_000,
     )
+
+
+def test_funding_rolls_back_when_receipt_fails_then_retries_once(
+    client: FlaskClient, db: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(demo, "randbelow", lambda n: 0)
+    db.execute("""
+        CREATE FUNCTION fail_funding_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF EXISTS (
+                SELECT FROM ledger_entries
+                WHERE company_id = NEW.company_id AND entry_id = NEW.audit_id
+                  AND entry_type = 'FUNDING' AND amount_centavos = 20000
+            ) THEN
+                RAISE EXCEPTION 'receipt failed after funding';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER fail_receipt BEFORE INSERT ON boundary_audit_logs
+        FOR EACH ROW WHEN (NEW.boundary = 'demo' AND NEW.action = 'fund')
+        EXECUTE FUNCTION fail_funding_receipt()
+    """)
+    db.commit()
+    with pytest.raises(RaiseException, match="receipt failed after funding"):
+        client.post("/demo/fund", data=FORM)
+
+    assert balance(db, COMPANY)["available_balance_centavos"] == 20_000
+    assert _counts(db) == (2, 0, 0, 1)
+    assert not db.execute("SELECT 1 FROM boundary_audit_logs").fetchone()
+    db.execute("DROP FUNCTION fail_funding_receipt() CASCADE")
+    db.commit()
+
+    for _ in range(2):
+        response = client.post("/demo/fund", data=FORM)
+        assert (response.status_code, response.location) == (303, "/account")
+        assert balance(db, COMPANY)["available_balance_centavos"] == 40_000
+        assert _counts(db) == (2, 0, 0, 2)
+        assert db.execute("""
+            SELECT a.audit_id, a.actor_user_id, a.action, a.accepted,
+                   l.entry_type, l.amount_centavos
+            FROM boundary_audit_logs a LEFT JOIN ledger_entries l
+              ON a.company_id = l.company_id AND a.audit_id = l.entry_id
+            WHERE a.boundary = 'demo'
+        """).fetchall() == [
+            (f"demo:{FORM['request_id']}", "demo-001", "fund", True, "FUNDING", 20_000)
+        ]
 
 
 def test_concurrent_funding_binds_key_to_operator_and_action(

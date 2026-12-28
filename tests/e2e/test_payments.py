@@ -174,15 +174,37 @@ def test_demo_fill_quotes_january_schedule(site, db, registry_sends, monkeypatch
     db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled = true")
     db.execute("UPDATE companies SET ap_scheduled_payments_enabled = true")
     db.commit()
-    monkeypatch.setattr("payables.boletos.randbelow", lambda _: 0)
+    receipts = iter((1, 2, 3))
+    monkeypatch.setattr(
+        "payables.boletos.randbelow", lambda n: next(receipts) if n == 10**25 else 0
+    )
 
     page = site.page
     site.login("operator")
     page.get_by_role("button", name="New Payment").click()
-    page.get_by_role("button", name="Auto-fill", exact=True).click()
-    expect(page.get_by_label("Due date", exact=True)).to_have_value("2026-12-24")
-    page.locator("#timing").select_option(label="Schedule Date")
-    page.locator("#settlement-date").fill("2027-01-05")
+    fill = page.get_by_role("button", name="Auto-fill", exact=True)
+    identifier = page.get_by_label("Identifier")
+    due = page.get_by_label("Due date", exact=True)
+    timing = page.locator("#timing")
+    settlement = page.locator("#settlement-date")
+    fill.click()
+    expect(due).to_have_value("2026-12-24")
+    timing.select_option(label="Schedule Date")
+    settlement.fill("2027-01-05")
+
+    first = identifier.input_value()
+    fill.click()
+    expect(identifier).not_to_have_value(first)
+    expect(due).to_have_value("2026-12-28")
+    expect(settlement).to_have_value("2027-01-05")
+
+    second = identifier.input_value()
+    timing.select_option(label="Pay Now")
+    fill.click()
+    expect(identifier).not_to_have_value(second)
+    expect(due).to_have_value("2026-12-24")
+    timing.select_option(label="Schedule Date")
+    expect(settlement).to_have_value("2027-01-05")
     page.get_by_role("button", name="Save & review").click()
 
     expect(page.locator("#quote-date")).to_have_text("05/01/2027")
