@@ -93,6 +93,7 @@ export default function Workspace() {
     const latest = cache.getQueryData<Session>(sessionKey);
     if (!user || !latest?.user || !matches(user, latest.user) || token !== latest.csrf_token) return;
     setAccessBlocked(true);
+    setTab('Home');
     setFilters(allPayments);
     cache.removeQueries({ queryKey: privateKey });
   }
@@ -100,7 +101,9 @@ export default function Workspace() {
   function refreshFunds() {
     // Reset even a retained or in-flight Home snapshot before its balances can be revealed.
     void cache.resetQueries({ queryKey: [...actorKey, 'Home'] });
-    void cache.invalidateQueries({ queryKey: [...actorKey, 'Account'] });
+    const account = [...actorKey, 'Account'];
+    cache.removeQueries({ queryKey: account, type: 'inactive' });
+    return cache.invalidateQueries({ queryKey: account });
   }
 
   const view = useQuery({

@@ -12,7 +12,7 @@ jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: j
 const id = 'c969859a-110f-4c5d-9ce0-831c87cf1185';
 const props = {
   user: { user_id: 'demo-001', role: 'operator', email: 'operator@clara.test', company_name: 'Atlas Comércio' },
-  workspaceId: 'a'.repeat(32), token: 'signed-in', onFunded: jest.fn(), onAccessDenied: jest.fn(),
+  workspaceId: 'a'.repeat(32), token: 'signed-in', refreshing: false, onFunded: jest.fn(), onAccessDenied: jest.fn(),
 } as const;
 const initialState = AppState.currentState;
 const saved = new Map<string, string>();

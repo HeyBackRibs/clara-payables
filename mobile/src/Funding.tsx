@@ -10,7 +10,8 @@ type Props = {
   user: User;
   workspaceId: string;
   token: string;
-  onFunded: () => void;
+  refreshing: boolean;
+  onFunded: () => Promise<void>;
   onAccessDenied: () => void;
 };
 type Action = 'check' | 'fund' | 'retry' | 'done';
@@ -29,7 +30,7 @@ function keyPart(value: string) {
   return value.replace(/[^a-zA-Z0-9-]/g, char => `_${char.charCodeAt(0).toString(16)}_`);
 }
 
-export function Funding({ user, workspaceId, token, onFunded, onAccessDenied }: Props) {
+export function Funding({ user, workspaceId, token, refreshing, onFunded, onAccessDenied }: Props) {
   const key = `fund.${keyPart(origin)}.${workspaceId}.${keyPart(user.user_id)}`;
   const [status, setStatus] = useState<Status>('checking');
   const start = useRef<(action: Action) => void>(null);
@@ -90,8 +91,8 @@ export function Funding({ user, workspaceId, token, onFunded, onAccessDenied }: 
           setStatus('checking');
         }
       }
+      if (!alreadyNotified) await notify.onFunded();
       if (active()) setStatus('confirmed');
-      if (!alreadyNotified) notify.onFunded();
       return { token, result: 'funded' };
     }
 
@@ -126,7 +127,7 @@ export function Funding({ user, workspaceId, token, onFunded, onAccessDenied }: 
     );
   }
 
-  if (status === 'denied') return null;
+  if (status === 'denied' || refreshing) return null;
   return (
     <View style={styles.group}>
       {status !== 'ready' && status !== 'sending' && (

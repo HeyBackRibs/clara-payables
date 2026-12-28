@@ -162,9 +162,20 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
 Inside `mobile/`, run `npm run typecheck`, `npm test -- --preset jest-expo/ios`
 and `npm test -- --preset jest-expo/android`. The hosted application workflow
 runs both presets. With a local build installed and the API running, use
-`maestro test maestro/home.yaml` to check the two-role journey. Run
-`maestro test maestro/account-payments.yaml` on a disposable demo to post
-one simulated credit and check account and payment controls.
+`maestro test maestro/home.yaml` to check the two-role journey.
+
+For the Account and Payments journey, start a fresh `mobile-demo` with
+execution **off**. Before adding any drafts, load the fixed dashboard from
+the repository root. Replace `PRINTED_NAME` with the database name from
+that launcher and keep its PostgreSQL connection settings:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d PRINTED_NAME -f fixtures/dashboard.sql
+maestro test mobile/maestro/account-payments.yaml
+```
+
+Each run adds one simulated credit and verifies the two matching draft rows
+against a mix of pending, scheduled and processing payments.
 
 ## Explore payments and the account
 

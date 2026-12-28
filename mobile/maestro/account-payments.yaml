@@ -30,14 +30,21 @@ appId: dev.clarapayables.demo
 - tapOn: "Search"
 - assertVisible: 'No matching payments\.'
 - tapOn: "Clear filters"
-- tapOn: 'Drafts: [0-9]+'
+- tapOn: 'Drafts: 2'
+- assertVisible: '.*Oficina Vila Mariana.*'
+- tapOn: 'All: 7'
+- assertVisible: '.*São Bento Logística.*'
+- assertVisible: '.*Gráfica Ipê.*'
 - tapOn: "Filters"
 - tapOn: "Draft"
 - scrollUntilVisible:
     element: "Apply filters"
     direction: DOWN
 - tapOn: "Apply filters"
-- assertVisible: "DRAFT"
+- assertVisible: 'All: 2'
+- assertVisible: '.*Oficina Vila Mariana.*'
+- assertVisible: '.*Papelaria Estação Sul.*'
+- assertNotVisible: '.*São Bento Logística.*'
 - tapOn:
     id: "nav-Home"
 - assertVisible: "Atlas Comércio"

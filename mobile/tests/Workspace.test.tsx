@@ -29,6 +29,16 @@ const draft = {
 };
 const payments = { ...overview.payments, counts: { overview: 1, drafts: 1, pending: 0 }, payments: [draft] };
 const requestId = 'c969859a-110f-4c5d-9ce0-831c87cf1185';
+const openingEntry: api.LedgerEntry = {
+  entry_id: 'a', entry_type: 'FUNDING', payment_id: null, amount_centavos: '20000', created_at_sp: '2026-12-23T10:00:00-03:00',
+};
+const fundedAccount = {
+  ...accountData, posted_balance_centavos: '50000', available_balance_centavos: '50000',
+  entries: [
+    { ...openingEntry, entry_id: 'b', amount_centavos: '30000', created_at_sp: '2026-12-24T10:00:00-03:00' },
+    openingEntry,
+  ],
+};
 
 function mockFundingStore() {
   const saved = new Map<string, string>();
@@ -180,6 +190,84 @@ test.each(['Account refresh', 'funding POST', 'receipt lookup'])('%s access deni
   expect(fund).toHaveBeenCalledTimes(source === 'Account refresh' ? 0 : 1);
   expect(receipt.mock.calls).toEqual(source === 'receipt lookup' ? [[requestId]] : []);
   expect([...saved.values()]).toEqual(source === 'Account refresh' ? [] : [requestId]);
+});
+
+test('a confirmed credit hides the previous Account and Done until the fresh ledger arrives', async () => {
+  mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
+  const { promise, resolve } = Promise.withResolvers<api.AccountData>();
+  const read = jest.spyOn(api, 'getAccount').mockResolvedValueOnce({ ...accountData, entries: [openingEntry] })
+    .mockReturnValue(promise);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 200,00')).toHaveLength(3);
+  expect(screen.getByText('23/12/2026 · 10:00:00')).toBeVisible();
+  await press('Fund account');
+  expect(await screen.findByText('Updating account…')).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.queryAllByText(/R\$|23\/12\/2026|^Account funded$/)).toHaveLength(0);
+  expect(screen.queryAllByRole('button', { name: /Show amounts|Hide amounts|Done|Fund account/ })).toHaveLength(0);
+
+  await act(async () => resolve(fundedAccount));
+  expect(await screen.findByRole('button', { name: 'Done' })).toBeVisible();
+  if (screen.queryByRole('button', { name: 'Show amounts' })) await press('Show amounts');
+  expect(screen.getAllByText('R$ 500,00')).toHaveLength(2);
+  expect(screen.getByText('R$ 300,00')).toBeVisible();
+});
+
+test('same-actor retry after funding denial returns to masked Home and recovers the saved receipt without replay', async () => {
+  const saved = mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
+  const home = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getAccount').mockResolvedValueOnce(accountData).mockResolvedValue(fundedAccount);
+  const fund = jest.spyOn(api, 'fundAccount').mockRejectedValue(new api.ApiError(403));
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockResolvedValue(undefined);
+  await open();
+  await press('Show amounts');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Fund account');
+  await screen.findByText('Your session changed. Check access again.');
+  expect([...saved.values()]).toEqual([requestId]);
+  expect(receipt).not.toHaveBeenCalled();
+  await press('Try again');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  expect(home.mock.calls.at(-1)?.[0]).toBe('rotated');
+  expect(screen.getByRole('button', { name: 'Show amounts' })).toBeVisible();
+  expect(screen.queryByText(/R\$/)).toBeNull();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  expect(await screen.findByRole('button', { name: 'Done' })).toBeVisible();
+  expect(receipt.mock.calls).toEqual([[requestId]]);
+  expect(fund.mock.calls).toEqual([[signedIn.csrf_token, requestId]]);
+});
+
+test('a late funding denial cannot block a new session for the same operator', async () => {
+  mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
+  jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
+  jest.spyOn(api, 'signIn').mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
+  const home = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getAccount').mockResolvedValue(accountData);
+  const { promise, reject } = Promise.withResolvers<void>();
+  const fund = jest.spyOn(api, 'fundAccount').mockReturnValue(promise);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Fund account');
+  await waitFor(() => expect(fund).toHaveBeenCalledWith(signedIn.csrf_token, requestId));
+  await press('Sign out');
+  await press('Operator');
+  await press('Sign in');
+  await screen.findByText('Atlas Comércio');
+  expect(home.mock.calls.at(-1)?.[0]).toBe('rotated');
+  await act(async () => reject(new api.ApiError(401)));
+  expect(screen.getByText('Atlas Comércio')).toBeVisible();
+  expect(screen.queryByText(/Your session changed/)).toBeNull();
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 200,00')).toHaveLength(2);
 });
 
 test('a dashboard arriving after logout cannot reappear', async () => {

@@ -9,7 +9,7 @@ import { brl, colors, space } from './theme';
 type Props = ScreenProps & {
   data: AccountData;
   token: string;
-  onFunded: () => void;
+  onFunded: () => Promise<void>;
   onAccessDenied: () => void;
 };
 
@@ -47,9 +47,13 @@ export function Account({ user, data, token, onFunded, onAccessDenied, refreshin
       ListHeaderComponent={
         <>
           <PageHeader title="Account" refreshing={refreshing} onRefresh={onRefresh} onLogout={onLogout} />
-          <Balance account={data} masked={masked} onToggle={() => setMasked(current => !current)} />
+          {refreshing ? (
+            <Text accessibilityLiveRegion="polite" style={styles.detail}>Updating account…</Text>
+          ) : (
+            <Balance account={data} masked={masked} onToggle={() => setMasked(current => !current)} />
+          )}
           {user.role === 'operator' && (
-            <Funding user={user} workspaceId={data.workspace_id} token={token}
+            <Funding user={user} workspaceId={data.workspace_id} token={token} refreshing={refreshing}
               onFunded={onFunded} onAccessDenied={onAccessDenied} />
           )}
           <View style={styles.heading}>
@@ -58,10 +62,10 @@ export function Account({ user, data, token, onFunded, onAccessDenied, refreshin
           </View>
         </>
       }
-      data={data.entries}
+      data={refreshing ? undefined : data.entries}
       keyExtractor={entry => entry.entry_id}
       renderItem={({ item }) => <Transaction entry={item} masked={masked} />}
-      ListEmptyComponent={<Text style={styles.detail}>No account transactions yet.</Text>}
+      ListEmptyComponent={refreshing ? undefined : <Text style={styles.detail}>No account transactions yet.</Text>}
     />
   );
 }
