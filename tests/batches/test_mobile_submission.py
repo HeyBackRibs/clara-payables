@@ -1,0 +1,265 @@
+from collections import Counter
+from functools import partial
+from uuid import uuid4
+
+import pytest
+
+from payables.seed import DEMO_USERS
+from tests.batches.test_approval import _unreserved
+from tests.batches.test_atomicity import FIRST, _compete, _individual
+from tests.batches.test_outcomes import _blocked, _completed, _member
+from tests.batches.test_review_guards import _assert_no_dispatch
+from tests.mobile_helpers import API, login
+
+WEEK = "2026-12-21"
+REVIEW = f"{API}/weekly/review"
+
+
+@pytest.fixture
+def post(mobile_client):
+    return partial(mobile_client.post, headers=login(mobile_client))
+
+
+def _selection():
+    return {
+        "request_id": str(uuid4()),
+        "week_start": WEEK,
+        "requested_date": "2026-12-24",
+        "bill_id": ["bill-1", "bill-2"],
+    }
+
+
+def _review(post):
+    body = _selection()
+    response = post(REVIEW, json=body)
+    assert response.status_code == 200, response.text
+    bid = response.json["batch_id"]
+    assert response.json == {
+        "action": "review",
+        "applied": True,
+        "request_id": body["request_id"],
+        "batch_id": bid,
+        "week_start": WEEK,
+    }
+    return bid
+
+
+def _code(post, bid):
+    response = post(f"{API}/batches/{bid}/code", json={"action": "submit"})
+    assert response.status_code == 200, response.text
+    data = response.json
+    assert (data["status"], data["viewer_role"], data["week_start"]) == (
+        "DRAFT",
+        "operator",
+        WEEK,
+    )
+    return {
+        "action": "submit",
+        "challenge_id": data["challenge_id"],
+        "code": data["mock_code"],
+    }
+
+
+@pytest.mark.preflight
+def test_mobile_review_and_submission_web_approval(run, post, mobile_client, db, sends):
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    submit = _code(post, bid)
+    _assert_no_dispatch(db)
+    assert not sends
+    pending = post(f"{path}/confirm", json=submit).json
+    assert (pending["status"], pending["approver_email"]) == (
+        "PENDING_APPROVAL",
+        DEMO_USERS["approver"][1],
+    )
+    _unreserved(db)
+    assert not sends
+    run.login("approver")
+    approve = run.code(bid, "approve")
+    assert run.confirm(bid, approve).json["status"] == "SETTLED"
+    result = mobile_client.get(path).json
+    assert (result["status"], result["paid_centavos"]) == ("SETTLED", "20000")
+    assert post(f"{path}/confirm", json=submit).json == result
+    assert sends == [10210, 9790]
+    _completed(db, bid, "SETTLED", 2, 20000)
+    _member(db, bid, "bill-1", 10210, "PAID")
+    _member(db, bid, "bill-2", 9790, "PAID")
+    assert db.execute(
+        """SELECT action, user_id, challenge_id::text FROM authorization_receipts
+           WHERE batch_id=%s ORDER BY action""",
+        (bid,),
+    ).fetchall() == [
+        ("approve", DEMO_USERS["approver"][0], approve["challenge_id"]),
+        ("submit", DEMO_USERS["operator"][0], submit["challenge_id"]),
+    ]
+    assert (
+        db.execute(
+            """SELECT p.entry_channel, d.entry_channel, p.approved_by_user_id
+           FROM payments p JOIN payment_drafts d USING (company_id, payment_id, draft_id)
+           WHERE p.batch_id=%s""",
+            (bid,),
+        ).fetchall()
+        == [("mobile", "mobile", DEMO_USERS["approver"][0])] * 2
+    )
+    assert dict(
+        db.execute(
+            """SELECT event_name, count(*) FROM outbox_events
+               WHERE batch_id=%s GROUP BY event_name""",
+            (bid,),
+        )
+    ) == {
+        "ap_batch_created": 1,
+        "ap_registry_quote_fetched": 12,
+        "ap_batch_approved": 1,
+        "ap_batch_dispatched": 1,
+        "ap_batch_completed": 1,
+        "ap_payment_submitted": 2,
+        "ap_payment_approved": 2,
+        "ap_payment_execution_attempted": 2,
+        "ap_payment_settled": 2,
+        "ap_reconciliation_logged": 6,
+    }
+
+
+def test_independent_sessions_replay_review_and_submit_once(
+    run, post, db, sends, wait_for_blocked
+):
+    peer = run.app.test_client()
+    other = partial(peer.post, headers=login(peer))
+    body = _selection()
+    review, duplicate = _compete(
+        db,
+        wait_for_blocked,
+        partial(post, REVIEW, json=body),
+        partial(other, REVIEW, json=body),
+    )
+    assert review.status_code == duplicate.status_code == 200
+    assert review.json == duplicate.json
+    bid = review.json["batch_id"]
+    assert db.execute("SELECT batch_id FROM payment_batches").fetchall() == [(bid,)]
+    assert db.execute("SELECT count(*) FROM registry_quotes").fetchone() == (2,)
+    _assert_no_dispatch(db)
+    assert not sends
+    path = f"{API}/batches/{bid}/confirm"
+    form = _code(post, bid)
+    first, replay = _compete(
+        db,
+        wait_for_blocked,
+        partial(post, path, json=form),
+        partial(other, path, json=form),
+    )
+    assert first.status_code == replay.status_code == 200
+    assert first.json == replay.json and first.json["status"] == "PENDING_APPROVAL"
+    assert peer.get(f"{API}/requests/{body['request_id']}").json == review.json
+    assert db.execute(
+        "SELECT action, challenge_id::text FROM authorization_receipts"
+    ).fetchall() == [("submit", form["challenge_id"])]
+    assert Counter(
+        db.execute(
+            """SELECT action, accepted, actor_user_id FROM boundary_audit_logs
+               WHERE batch_id=%s AND action LIKE 'batch_%%'""",
+            (bid,),
+        )
+    ) == {
+        ("batch_review", True, "demo-001"): 2,
+        ("batch_submit_code", True, "demo-001"): 1,
+        ("batch_submit_confirm", True, "demo-001"): 2,
+    }
+    _unreserved(db)
+    assert not sends
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        ("UPDATE companies SET approver_user_id='backup'", "STALE_OTP"),
+        (
+            "UPDATE global_flags SET ap_payment_execution_enabled=false",
+            "EXECUTION_PAUSED_BY_FLAG",
+        ),
+    ],
+)
+def test_change_after_mobile_submission_code_blocks_confirmation(
+    post, db, sends, change, error
+):
+    bid = _review(post)
+    form = _code(post, bid)
+    db.execute(change)
+    db.commit()
+    _blocked(db, post(f"{API}/batches/{bid}/confirm", json=form), error)
+    assert db.execute(
+        """SELECT actor_user_id, accepted, rejection_code FROM boundary_audit_logs
+           WHERE batch_id=%s AND action='batch_submit_confirm'""",
+        (bid,),
+    ).fetchall() == [("demo-001", False, error)]
+    assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
+    _assert_no_dispatch(db)
+    assert not sends
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_owner_cancels_before_release(run, post, db, sends, scheduled):
+    if scheduled:
+        run.now = run.now.replace(day=23)
+        db.execute("""
+            UPDATE global_flags SET ap_scheduled_payments_enabled=true;
+            UPDATE companies SET ap_scheduled_payments_enabled=true;
+        """)
+        run.policy("none")
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    result = post(f"{path}/confirm", json=_code(post, bid)).json
+    assert result["status"] == ("SCHEDULED" if scheduled else "PENDING_APPROVAL")
+    assert result["is_scheduled"] is scheduled
+    assert post(f"{path}/cancel", json={}).json["status"] == "CANCELED"
+    assert run.client.get(f"/batches/{bid}").json["status"] == "CANCELED"
+    assert db.execute("SELECT status FROM payments").fetchall() == [("CANCELED",)] * 2
+    _unreserved(db)
+    assert not sends
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_retry_only_definitive_unpaid_member_preserves_existing_web_origin(
+    run, post, mobile_client, db, sends, timeout
+):
+    run.policy("none")
+    pid, _ = _individual(run, FIRST)
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    run.fault("bill-1", "PROVIDER_INTERNAL_ERROR")
+    if timeout:
+        run.fault("bill-2", "REGISTRY_TIMEOUT")
+    result = post(f"{path}/confirm", json=_code(post, bid)).json
+    assert result["status"] == ("PROCESSING" if timeout else "PARTIALLY_SETTLED")
+    assert result["can_retry"]
+    _member(db, bid, "bill-1", 10210, "PROVIDER_INTERNAL_ERROR")
+    _member(
+        db, bid, "bill-2", 9790, "PROCESSING" if timeout else "PAID", timeout=timeout
+    )
+    assert db.execute(
+        """SELECT p.payment_id, p.entry_channel, d.entry_channel FROM payments p
+           JOIN payment_drafts d USING (company_id, payment_id, draft_id)
+           WHERE p.batch_id=%s AND p.bill_id='bill-1'""",
+        (bid,),
+    ).fetchall() == [(pid, "web", "web")]
+    retry = post(f"{path}/retry", json={}).json
+    replacement = retry["batch_id"]
+    assert replacement != bid
+    assert retry == {"batch_id": replacement, "week_start": WEEK, "status": "DRAFT"}
+    assert post(f"{path}/retry", json={}).json == retry
+    draft = mobile_client.get(f"{API}/weekly").json
+    assert draft["review"]["retry_of_batch_id"] == bid
+    assert draft["review"]["batch_id"] == replacement
+    assert draft["selected"] == ["bill-1"]
+    assert sends == [10210, 9790]
+    db.execute("DELETE FROM mock_payment_outcomes")
+    db.commit()
+    paid = post(f"{API}/batches/{replacement}/confirm", json=_code(post, replacement))
+    assert paid.json["paid_centavos"] == "10210"
+    assert sends == [10210, 9790, 10210]
+    assert db.execute(
+        """SELECT bill_id, supersedes_payment_id, entry_channel FROM payments
+           WHERE batch_id=%s""",
+        (replacement,),
+    ).fetchall() == [("bill-1", pid, "web")]
+    _member(db, replacement, "bill-1", 10210, "PAID")

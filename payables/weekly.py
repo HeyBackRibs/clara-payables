@@ -78,7 +78,7 @@ def reviewed_terms(members, settlement):
 
 def _selection(form):
     # Only internal bill IDs are selectable. Classify attempts to inject a rail separately.
-    require_boleto_request()
+    require_boleto_request(form)
     for code in form.getlist("canonical_payment_code"):
         try:
             boletos.canonical(code)
@@ -119,8 +119,7 @@ def _selection(form):
     return key, ids
 
 
-def _save(conn, company, user, start, requested, audit, schedule_enabled):
-    form = request.form
+def _save(conn, company, user, start, requested, audit, schedule_enabled, form):
     key, ids = _selection(form)
     prior = form.get("prior_batch_id", "")
     if form.get("new_run") not in (None, "yes"):
@@ -129,6 +128,15 @@ def _save(conn, company, user, start, requested, audit, schedule_enabled):
     if "new_run" in form:
         binding.append("new_run")
     payload = _digest(binding)
+    # The company lock also serializes draft starts and demo actions using this UUID.
+    if conn.execute(
+        """SELECT 1 FROM boundary_audit_logs WHERE company_id=%s AND audit_id=%s
+           UNION ALL
+           SELECT 1 FROM payment_batches WHERE company_id=%s AND request_id=%s
+             AND requester_user_id<>%s""",
+        (company, f"demo:{key}", company, key, user),
+    ).fetchone():
+        raise DecisionError("IDEMPOTENCY_PAYLOAD_CONFLICT")
     # lock_flags already serialized this company's writers. Lock the whole selection
     # before the current draft and any individual payments for those bills.
     conn.execute(
@@ -417,19 +425,19 @@ def retry(conn, batch, audit):
     return {**result, "batch_id": audit["batch_id"]}
 
 
-def review(conn, company, user, schedule_enabled):
+def review(conn, company, user, schedule_enabled, *, form=None):
+    if form is None:
+        form = request.form
     audit = {}
     start = error = None
     try:
-        day = _date(request.form.get("week_start", ""), "INVALID_WEEK")
+        day = _date(form.get("week_start", ""), "INVALID_WEEK")
         start = week_start(day)
         if day != start:
             raise DecisionError("INVALID_WEEK", 400)
-        requested = _date(
-            request.form.get("requested_date", ""), "INVALID_SETTLEMENT_DATE"
-        )
+        requested = _date(form.get("requested_date", ""), "INVALID_SETTLEMENT_DATE")
         audit["requested"] = requested
-        _save(conn, company, user, start, requested, audit, schedule_enabled)
+        _save(conn, company, user, start, requested, audit, schedule_enabled, form)
     except DecisionError as exc:
         error = exc
     rail = {

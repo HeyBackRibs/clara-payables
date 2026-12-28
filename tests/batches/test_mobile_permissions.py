@@ -5,7 +5,7 @@ from tests.batches.test_outcomes import _challenge, _member
 from tests.mobile_helpers import API, login
 
 
-def _denied(client, headers, db, bid, role, operation, body, action):
+def _denied(client, headers, db, bid, user_id, operation, body, action):
     def state():
         account = client.get(f"{API}/account")
         assert account.status_code == 200
@@ -37,19 +37,39 @@ def _denied(client, headers, db, bid, role, operation, body, action):
         """SELECT actor_user_id, rejection_code FROM boundary_audit_logs
            WHERE batch_id=%s AND action=%s AND NOT accepted""",
         (bid, action),
-    ).fetchall() == [(DEMO_USERS[role][0], "FORBIDDEN")]
+    ).fetchall() == [(user_id, "FORBIDDEN")]
     assert state() == before
 
 
-def test_mobile_owner_cannot_issue_or_confirm_submission(run, mobile_client, db, sends):
+def test_only_mobile_owner_can_submit(run, mobile_client, db, sends, other_operator):
     bid = run.review()
-    headers = login(mobile_client, "operator")
-    args = mobile_client, headers, db, bid, "operator"
+    path = f"{API}/batches/{bid}"
+    headers = login(mobile_client)
+    issued = mobile_client.post(
+        f"{path}/code", headers=headers, json={"action": "submit"}
+    ).json
+    challenge = {"challenge_id": issued["challenge_id"]}
+    form = {**challenge, "action": "submit", "code": issued["mock_code"]}
+
+    peer = mobile_client.application.test_client()
+    args = peer, login(peer, email="operator2@clara.test"), db, bid, "operator-2"
     _denied(*args, "code", {"action": "submit"}, "batch_submit_code")
-    form = run.code(bid)
+    _denied(*args, "invalidate", challenge, "batch_invalidate")
     _denied(*args, "confirm", form, "batch_submit_confirm")
     assert run.client.get(f"/batches/{bid}").json["status"] == "DRAFT"
-    assert run.confirm(bid, form).json["status"] == "PENDING_APPROVAL"
+
+    submitted = mobile_client.post(f"{path}/confirm", headers=headers, json=form)
+    assert submitted.json["status"] == "PENDING_APPROVAL"
+    assert (
+        db.execute(
+            """SELECT p.entry_channel, d.entry_channel FROM payments p
+           JOIN payment_drafts d USING (company_id, payment_id) WHERE p.batch_id=%s""",
+            (bid,),
+        ).fetchall()
+        == [("mobile", "mobile")] * 2
+    )
+    _denied(*args, "cancel", {}, "batch_cancel")
+    _denied(*args, "retry", {}, "batch_retry")
     assert sends == []
 
 
@@ -66,7 +86,8 @@ def test_mobile_admin_cannot_reconcile_available_result(run, mobile_client, db, 
     run.now += timedelta(minutes=10)
     headers = login(mobile_client, "admin")
     assert mobile_client.get(f"{API}/account").json["active_holds_centavos"] == "10210"
-    _denied(mobile_client, headers, db, bid, "admin", "reconcile", {}, "reconcile")
+    args = mobile_client, headers, db, bid, DEMO_USERS["admin"][0]
+    _denied(*args, "reconcile", {}, "reconcile")
     run.login("admin")
     assert run.client.get(f"/batches/{bid}").json["status"] == "PROCESSING"
     assert run.post(f"/batches/{bid}/reconcile").json["status"] == "SETTLED"

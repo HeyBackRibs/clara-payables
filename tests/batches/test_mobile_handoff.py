@@ -323,6 +323,14 @@ def test_only_assigned_signer_can_decide_boleto_batch(run, mobile, db, sends):
         assert (detail["viewer_user_id"], detail["viewer_email"]) == DEMO_USERS[role]
 
     assert_viewer(client, "approver")
+    for operation, body in (
+        ("code", {"action": "submit"}),
+        ("confirm", {**form, "action": "submit"}),
+        ("cancel", {}),
+        ("retry", {}),
+    ):
+        denied = client.post(f"{path}/{operation}", headers=headers, json=body)
+        assert (denied.status_code, denied.json["error"]) == (403, "FORBIDDEN")
     for role in ("operator", "admin"):
         peer = client.application.test_client()
         other = login(peer, role)
@@ -348,7 +356,7 @@ def test_only_assigned_signer_can_decide_boleto_batch(run, mobile, db, sends):
            WHERE batch_id=%s AND NOT accepted GROUP BY rejection_code ORDER BY rejection_code""",
         (bid,),
     ).fetchall() == [
-        ("FORBIDDEN", 8),
+        ("FORBIDDEN", 12),
         ("PIX_RAIL_DISABLED", 1),
         ("UNSUPPORTED_UTILITY_BILL", 1),
     ]

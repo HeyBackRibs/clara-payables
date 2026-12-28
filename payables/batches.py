@@ -364,7 +364,7 @@ def _recheck(conn, b, rows, user, now, version):
         raise DecisionError("AMOUNT_CHANGED")
 
 
-def _submit(conn, b, rows, now):
+def _submit(conn, b, rows, now, *, entry_channel="web"):
     company, bid = b["company_id"], b["batch_id"]
     for q in rows:
         bill = q["live"]
@@ -384,6 +384,7 @@ def _submit(conn, b, rows, now):
             "settlement": q["settlement_date"],
             "idempotency_key": q["idempotency_key"] or str(uuid4()),
             "supersedes": bill["supersedes_payment_id"],
+            "entry_channel": entry_channel,
         }
         args["payload_hash"] = reservation.fingerprint(args)
         if q["pid"]:
@@ -403,7 +404,8 @@ def _submit(conn, b, rows, now):
                 requested_date,effective_settlement_date,amount_centavos,idempotency_key,payload_hash,supersedes_payment_id,
                 status,rail,entry_channel,is_scheduled) VALUES (%(company_id)s,%(bill_id)s,%(payment_id)s,%(draft_id)s,%(batch_id)s,
                 %(quote_id)s,%(requester)s,%(rule)s,%(approver)s,%(now)s,%(authorized_terms_hash)s,%(requested_date)s,
-                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,'PENDING_APPROVAL','boleto','web',%(is_scheduled)s)""",
+                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,
+                'PENDING_APPROVAL','boleto',%(entry_channel)s,%(is_scheduled)s)""",
                 args,
             )
         conn.execute(
@@ -607,7 +609,8 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
     # caught by handle(), but never commit a partial reservation or receipt.
     with conn.transaction():
         if action == "submit":
-            _submit(conn, b, rows, now)
+            channel = "mobile" if request.blueprint == "mobile" else "web"
+            _submit(conn, b, rows, now, entry_channel=channel)
         conn.execute(
             """INSERT INTO authorization_receipts
                 (challenge_id,code_digest,company_id,batch_id,user_id,action,decided_at_sp)
@@ -762,7 +765,7 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
     ):
         raise DecisionError("INVALID_FORM", 400)
     if request.blueprint == "mobile" and (
-        role == "admin" or action == "submit" or (op == "invalidate" and not designated)
+        role == "admin" or (op == "invalidate" and owner and b["status"] != "DRAFT")
     ):
         raise DecisionError("FORBIDDEN", 403)
     if (action in ("submit", "cancel", "retry") and not owner) or (
