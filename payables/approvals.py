@@ -138,7 +138,7 @@ def handle(conn, company, operation, payment_id, *, form=None):
             require_boleto_request(form)
         if mobile:
             allowed = (
-                ("code", "confirm", "invalidate", "cancel", "reconcile")
+                ("code", "confirm", "invalidate", "cancel", "reject", "reconcile")
                 if writing
                 else ("approval",)
             )
@@ -160,21 +160,26 @@ def handle(conn, company, operation, payment_id, *, form=None):
             p = authorization.payment(conn, company, payment_id)
             if not p:
                 raise DecisionError("PAYMENT_NOT_FOUND", 404)
-            if mobile:
-                if (
-                    role != "operator"
-                    or p["requester_user_id"] != user
-                    or mode == "approve"
-                ):
+            if mobile and role == "operator" and not writing:
+                # Recovery includes saved and canceled drafts without a quote.
+                if p["requester_user_id"] != user:
                     raise DecisionError("FORBIDDEN", 403)
-                if not writing:
-                    # Recovery includes saved and canceled drafts without a quote.
-                    return {
-                        "payment_id": p["payment_id"],
-                        "status": p["display_status"],
-                        "rejection_code": p["rejection_code"],
-                        "schedule_paused": p["schedule_paused"],
-                    }
+                return {
+                    "payment_id": p["payment_id"],
+                    "status": p["display_status"],
+                    "rejection_code": p["rejection_code"],
+                    "schedule_paused": p["schedule_paused"],
+                }
+            if (
+                mobile
+                and role != "operator"
+                and (
+                    role != "approver"
+                    or not p["submitted_at_sp"]
+                    or p["rule"] != "one_approver"
+                )
+            ):
+                raise DecisionError("FORBIDDEN", 403)
             if not authorization.permitted(p, user, role, mode):
                 raise DecisionError("FORBIDDEN", 403)
             audit.update(requested=p["requested"], effective=p["settlement"])
@@ -188,7 +193,7 @@ def handle(conn, company, operation, payment_id, *, form=None):
             result = authorization.authorize(conn, p, user, operation, form, audit)
         elif not writing:
             now = decision_time()
-            return (
+            result = (
                 policy.settings(conn, company, role == "admin", now)
                 if operation == "settings"
                 else authorization.details(p, now)
@@ -209,7 +214,11 @@ def handle(conn, company, operation, payment_id, *, form=None):
         else:
             audit["at"] = decision_time()
             result = _decide(conn, p, user, operation, form, audit["at"])
-        if mobile and isinstance(result, dict) and operation != "code":
+        if mobile and role == "approver" and operation in ("approval", "code"):
+            if not p["requested"]:
+                raise DecisionError("REVIEW_REQUIRED")
+            result["requested_date"] = p["requested"].isoformat()
+        elif mobile and isinstance(result, dict) and operation != "code":
             paused = p["schedule_paused"]
             if operation == "confirm" and p["scheduled"] and not p["submitted_at_sp"]:
                 # The submission trigger can pause a newly scheduled payment.

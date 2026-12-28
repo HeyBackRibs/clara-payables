@@ -106,7 +106,7 @@ def test_web_submission_mobile_approval_and_lost_reply(run, mobile, db, sends):
     # Discard the reply and recover with only the batch ID in a fresh cookie jar.
     reconnected = client.application.test_client()
     fresh = login(reconnected, "approver")
-    assert reconnected.get(f"{API}/approvals").json == {"approvals": []}
+    assert reconnected.get(f"{API}/approvals").json["approvals"] == []
     detail = reconnected.get(path).json
     assert (detail["status"], detail["paid_centavos"]) == ("SETTLED", "20000")
     assert run.client.get(f"/batches/{bid}").json["status"] == "SETTLED"
@@ -344,7 +344,7 @@ def test_web_reassignment_revokes_mobile_challenge(run, mobile, db, sends):
     admin = run.login("admin", run.app.test_client())
     changed = run.post(f"/batches/{bid}/reassign", admin, approver_user_id="backup")
     assert changed.status_code == 200
-    assert client.get(f"{API}/approvals").json == {"approvals": []}
+    assert client.get(f"{API}/approvals").json["approvals"] == []
     assert client.get(path).status_code == 403
     assert client.post(f"{path}/confirm", headers=headers, json=form).status_code == 403
     backup = client.application.test_client()

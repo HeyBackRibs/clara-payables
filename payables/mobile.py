@@ -233,23 +233,32 @@ def register(app, dsn, batch, draft, approval):
 
     @api.get("/payments/<payment_id>/approval", defaults={"operation": "approval"})
     @api.post(
-        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reconcile):operation>"
+        "/payments/<payment_id>/<any(code,confirm,invalidate,cancel,reject,reconcile):operation>"
     )
     def payment_command(payment_id, operation):
         form = _fields() if request.method == "POST" else MultiDict()
         result = approval(payment_id, operation, form=form)
         if not isinstance(result, dict) or "schedule_paused" in result:
             return result
-        # Dispatch and reconciliation commit separately. Read one owned snapshot.
+        # Dispatch commits separately. Recheck the actor before returning its outcome.
         with (
-            _workspace(dsn, role="operator") as (conn, _),
+            _workspace(dsn) as (conn, _),
             conn.cursor(row_factory=dict_row) as cur,
         ):
             outcome = cur.execute(
                 """SELECT payment_id, display_status AS status, schedule_paused, rejection_code
-                   FROM payment_overview WHERE company_id=%s AND payment_id=%s
-                     AND requester_user_id=%s AND batch_id IS NULL""",
-                (COMPANY, payment_id, session["user_id"]),
+                   FROM payment_overview WHERE company_id=%s AND payment_id=%s AND batch_id IS NULL
+                     AND ((%s='operator' AND requester_user_id=%s)
+                       OR (%s='approver' AND designated_approver_id=%s
+                           AND designated_approver_id <> requester_user_id))""",
+                (
+                    COMPANY,
+                    payment_id,
+                    session["role"],
+                    session["user_id"],
+                    session["role"],
+                    session["user_id"],
+                ),
             ).fetchone()
         if not outcome:
             abort(404)
@@ -264,21 +273,30 @@ def register(app, dsn, batch, draft, approval):
             conn.cursor(row_factory=dict_row) as cur,
         ):
             rows = cur.execute(
-                """SELECT 'batch' AS kind, b.batch_id, u.email AS requester_email,
-                          b.item_count, b.total_centavos::text, b.effective_settlement_date
-                   FROM payment_batches b JOIN users u ON u.company_id=b.company_id
-                       AND u.user_id=b.requester_user_id
-                   WHERE b.company_id=%s AND b.designated_approver_id=%s
-                       AND b.designated_approver_id <> b.requester_user_id
-                       AND b.status='PENDING_APPROVAL' AND b.request_id IS NOT NULL
-                   ORDER BY b.submitted_at_sp, b.batch_id""",
+                """SELECT t.kind, t.id, u.email AS requester_email, t.item_count,
+                          t.total_centavos::text, t.effective_settlement_date
+                   FROM (
+                       SELECT 'batch' AS kind, batch_id AS id, item_count, total_centavos,
+                              effective_settlement_date, company_id, requester_user_id,
+                              designated_approver_id, submitted_at_sp
+                       FROM payment_batches WHERE status='PENDING_APPROVAL' AND request_id IS NOT NULL
+                       UNION ALL
+                       SELECT 'payment', payment_id, 1, amount_centavos, effective_settlement_date,
+                              company_id, requester_user_id, designated_approver_id, submitted_at_sp
+                       FROM payment_overview WHERE display_status='PENDING_APPROVAL'
+                           AND batch_id IS NULL AND rail='boleto' AND approval_rule_snapshot='one_approver'
+                   ) t JOIN users u ON u.company_id=t.company_id AND u.user_id=t.requester_user_id
+                   WHERE t.company_id=%s AND t.designated_approver_id=%s
+                       AND t.designated_approver_id <> t.requester_user_id AND t.submitted_at_sp IS NOT NULL
+                   ORDER BY t.submitted_at_sp, t.kind, t.id""",
                 (COMPANY, session["user_id"]),
             ).fetchall()
         for row in rows:
+            row[f"{row['kind']}_id"] = row.pop("id")
             row["effective_settlement_date"] = row[
                 "effective_settlement_date"
             ].isoformat()
-        return {"approvals": rows}
+        return {"workspace_id": workspace_id, "approvals": rows}
 
     @api.get("/batches/<batch_id>", defaults={"operation": "view"})
     @api.post(

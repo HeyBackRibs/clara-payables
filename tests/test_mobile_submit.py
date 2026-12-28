@@ -114,7 +114,7 @@ def _undecided(db):
     """).fetchone()
 
 
-def _paid(db, quote, submit, approve=None, **evidence):
+def _paid(db, quote, submit, approve=None, *, origin="mobile", **evidence):
     pid = quote["payment_id"]
     _evidence(db, pid, **evidence)
     receipts = [("submit", "demo-001", submit["challenge_id"])]
@@ -140,7 +140,7 @@ def _paid(db, quote, submit, approve=None, **evidence):
     )
     assert db.execute("""
         SELECT entry_channel, requester_user_id, approved_by_user_id, status FROM payments
-    """).fetchall() == [("mobile", "demo-001", "demo-002" if approve else None, "PAID")]
+    """).fetchall() == [(origin, "demo-001", "demo-002" if approve else None, "PAID")]
     assert db.execute("SELECT count(*) FROM adapter_acceptance").fetchone() == (1,)
 
 
@@ -453,6 +453,7 @@ def _denied_routes(db, actor, headers, user, pid, quote_id, submit, expected):
         "confirm": submit,
         "invalidate": {"challenge_id": submit["challenge_id"]},
         "cancel": {},
+        "reject": {"reason": "OTHER"},
         "reconcile": {},
     }
     for operation, body in operations.items():
@@ -474,6 +475,7 @@ def _denied_routes(db, actor, headers, user, pid, quote_id, submit, expected):
             "submit_confirm",
             "invalidate",
             "payment_cancel",
+            "reject",
             "reconcile",
         )
     }
