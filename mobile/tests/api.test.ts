@@ -1,0 +1,117 @@
+import { Platform } from 'react-native';
+import { ApiError, getDashboard, getSession, signIn, signOut } from '../src/api';
+
+const base = Platform.OS === 'android'
+  ? 'http://10.0.2.2:8003/api/demo/v1'
+  : 'http://127.0.0.1:8003/api/demo/v1';
+const account = {
+  posted_balance_centavos: '9007199254760993',
+  active_holds_centavos: '10210',
+  available_balance_centavos: '9007199254750783',
+};
+const row = {
+  payment_id: 'payment-1', payee_name: null, status: 'SCHEDULED', schedule_paused: true,
+  amount_centavos: '9007199254740993', due_date: '2026-12-24',
+};
+const payments = {
+  counts: { overview: 1, pending: 0, drafts: 0 },
+  sent_centavos: row.amount_centavos, pending_centavos: '0', payments: [row],
+};
+
+function json(value: unknown, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status, headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+test('uses the cookie jar and the current CSRF token on every POST', async () => {
+  const credentials = { role: 'approver', email: 'approver@clara.test', password: 'demo' } as const;
+  const user = { user_id: 'id', role: credentials.role, email: credentials.email, company_name: 'Atlas' };
+  const fetch = jest.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(json({ csrf_token: 'after', user }))
+    .mockResolvedValueOnce(json({ user: null }));
+
+  const session = await signIn('before', credentials);
+  expect(session.user).toEqual(user);
+  await signOut(session.csrf_token);
+  expect(fetch.mock.calls).toEqual([
+    [`${base}/login`, expect.objectContaining({
+      method: 'POST', credentials: 'include', body: JSON.stringify(credentials),
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'before' },
+    })],
+    [`${base}/logout`, expect.objectContaining({
+      method: 'POST', credentials: 'include', body: '{}',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'after' },
+    })],
+  ]);
+});
+
+test('preserves exact centavos and pause state without caching unneeded details', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(json({ ...account, entries: [] }))
+    .mockResolvedValueOnce(json({ ...payments, payments: [{ ...row, payee_document: '123' }] }));
+  await expect(getDashboard('current', new AbortController().signal)).resolves.toEqual({ account, payments });
+  expect(fetch.mock.calls).toEqual([
+    [`${base}/account`, expect.objectContaining({ method: 'GET', credentials: 'include' })],
+    [`${base}/payments/search`, expect.objectContaining({
+      method: 'POST', credentials: 'include', body: '{}',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'current' },
+    })],
+  ]);
+});
+
+test.each([
+  { pending_centavos: 0 },
+  { sent_centavos: '0.25' },
+  { counts: { ...payments.counts, pending: -1 } },
+  { payments: [{ ...row, amount_centavos: '1e3' }] },
+  { payments: [{ ...row, due_date: '2026-02-30' }] },
+  { payments: [{ ...row, schedule_paused: 'false' }] },
+])('rejects the whole dashboard on malformed search data: %j', async (invalid) => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(account))
+    .mockResolvedValueOnce(json({ ...payments, ...invalid }));
+  await expect(getDashboard('token', new AbortController().signal)).rejects.toThrow(TypeError);
+});
+
+test('rejects an inconsistent account before requesting payments', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    ...account, posted_balance_centavos: '9007199254760992',
+  }));
+  await expect(getDashboard('token', new AbortController().signal)).rejects.toThrow(TypeError);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test.each([401, 403])('propagates revocation (%i) without retrying or exposing server text', async (status) => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(account))
+    .mockResolvedValueOnce(json({ message: 'private' }, status));
+  const result = getDashboard('token', new AbortController().signal);
+  await expect(result).rejects.toBeInstanceOf(ApiError);
+  await expect(result).rejects.toMatchObject({ status, message: expect.not.stringContaining('private') });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test('rejects HTML and incomplete session bootstrap data', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('<html>'))
+    .mockResolvedValueOnce(json({ csrf_token: 'token', user: null, presets: {} }));
+  const { signal } = new AbortController();
+  await expect(getSession(signal)).rejects.toThrow(TypeError);
+  await expect(getSession(signal)).rejects.toThrow(TypeError);
+});
+
+test('cancels active requests and never replays a disconnected login', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch')
+    .mockRejectedValueOnce(new Error('cancelled'))
+    .mockRejectedValueOnce(new TypeError('offline'));
+  const controller = new AbortController();
+  const session = getSession(controller.signal);
+  controller.abort();
+  expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  await expect(session).rejects.toThrow('cancelled');
+  await expect(signIn('token', { role: 'admin', email: 'admin@clara.test', password: 'demo' }))
+    .rejects.toThrow('offline');
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

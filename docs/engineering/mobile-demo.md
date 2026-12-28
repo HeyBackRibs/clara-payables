@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The native client and other operations under [subsequent parity](#subsequent-parity) are design only. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, read-only Home and sign-out. Mobile batch decisions are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
