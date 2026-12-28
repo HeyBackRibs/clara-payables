@@ -93,7 +93,8 @@ Open [the companion's web workspace](http://127.0.0.1:8003/login) as Operator.
 Use **Auto-ingest**, review the current week and submit a batch with the mock
 code. Sign in separately as Approver through the [JSON API](docs/engineering/mobile-demo.md#first-handoff-web-submission-mobile-decision).
 Use the assigned batch ID to review, reject or explicitly confirm. Refresh
-both clients to see each outcome. The native UI is not included yet.
+both clients to see each outcome. Batch decisions are available through the
+JSON API. The native home screen below is read-only.
 
 Stop the server to remove mobile access. Restarting `mobile-demo` creates a
 different database; it never resumes or deletes the previous one. For an
@@ -101,6 +102,38 @@ interrupted run, keep the same PostgreSQL settings, set `DATABASE_URL` to
 `dbname=` followed by the printed name, and use [recovery](#recover-after-an-interruption)
 and ordinary `serve` on that workspace. Do not import pilot data there.
 Ordinary `serve` never exposes the API, even with the environment flag set.
+
+### Run the native demo
+
+Start [the local mobile API](#local-mobile-api-demo) on port 8003, without
+`--enable-execution` for a read-only rehearsal. Keep the server bound to
+loopback. Use an iOS Simulator on the same Mac or the Android Studio emulator.
+Use Node 24 LTS, Xcode with an iOS simulator runtime and CocoaPods for iOS,
+or a compatible JDK, Android SDK and a running virtual device for Android.
+
+```sh
+cd mobile
+npm ci
+npm start
+```
+
+In another terminal, run `cd mobile` and `npm run ios` or `npm run android`.
+The Expo development build uses `127.0.0.1` on iOS and the host alias
+`10.0.2.2` on Android. Do not point the app at customer data or expose a
+public tunnel. Native projects are generated locally; rebuild after changing
+native dependencies or the network configuration.
+
+Select **Operator**, **Approver** or **Admin** and press **Sign in**. Tap the
+eye to reveal amounts. The screen shows the account, workspace payment counts
+and the first three payments by due date. Use **Auto-ingest** in the web
+workspace on port 8003, then pull down or tap **Refresh** in the app.
+**Sign out** before trying another role. The two clients share simulated
+records, not login sessions. No native approval or payment actions yet.
+
+Inside `mobile/`, run `npm run typecheck`, `npm test -- --preset jest-expo/ios`
+and `npm test -- --preset jest-expo/android`. The hosted application workflow
+runs both presets. With a local build installed and the API running, use
+`maestro test maestro/home.yaml` to check the two-role journey.
 
 ## Explore payments and the account
 

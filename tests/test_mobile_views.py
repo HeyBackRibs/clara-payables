@@ -4,11 +4,13 @@ import pytest
 from flask.testing import FlaskClient
 from psycopg import Connection
 
+from payables import balances
 from payables.app import _build_app
 from payables.seed import seed
 from tests.mobile_helpers import API, login
 
 SEARCH = f"{API}/payments/search"
+DASHBOARD = f"{API}/dashboard"
 
 
 @pytest.fixture
@@ -109,9 +111,87 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     }
     assert all(row.keys() == rows[0].keys() for row in rows)
     assert "key-dashboard-" not in overview.text
+    home = client.post(DASHBOARD, json={}, headers=headers)
+    assert home.status_code == 200 and home.cache_control.no_store
+    fields = (
+        "payment_id",
+        "payee_name",
+        "amount_centavos",
+        "due_date",
+        "status",
+        "schedule_paused",
+    )
+    assert home.json == {
+        "account": {
+            "posted_balance_centavos": "9007199254760993",
+            "active_holds_centavos": "10210",
+            "available_balance_centavos": "9007199254750783",
+        },
+        "payments": {
+            "counts": {"overview": 7, "pending": 2, "drafts": 2},
+            "sent_centavos": "19450",
+            "pending_centavos": "14475",
+            "payments": [{key: row[key] for key in fields} for row in rows[:3]],
+        },
+    }
     approvals = client.get(f"{API}/approvals")
     assert approvals.status_code == (200 if role == "approver" else 403)
     assert approvals.is_json and approvals.cache_control.no_store
+
+
+def test_dashboard_requires_login_csrf_and_empty_json(client: FlaskClient) -> None:
+    token = client.get(f"{API}/session").json["csrf_token"]
+    anonymous = client.post(DASHBOARD, json={}, headers={"X-CSRF-Token": token})
+    assert anonymous.status_code == 401 and anonymous.cache_control.no_store
+    headers = login(client)
+    assert client.get(DASHBOARD).status_code == 405
+    assert client.post(DASHBOARD, json={}).status_code == 403
+    for response in (
+        client.post(DASHBOARD, json={"q": "private-key"}, headers=headers),
+        client.post(DASHBOARD, json=[], headers=headers),
+        client.post(DASHBOARD, data="{}", headers=headers),
+        client.post(f"{DASHBOARD}?tab=drafts", json={}, headers=headers),
+    ):
+        assert response.status_code == 400 and response.cache_control.no_store
+        assert set(response.json) == {"error", "message"}
+        assert "private-key" not in response.text
+
+
+@pytest.mark.preflight
+def test_dashboard_reads_balance_and_payments_from_one_snapshot(
+    client: FlaskClient, db: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = login(client)
+    balance = balances.balance
+
+    def reserve_after_balance(conn: Connection, company_id: str) -> dict[str, int]:
+        funds = balance(conn, company_id)
+        # The fixture connection commits independently of the HTTP request.
+        db.execute("""
+            SET LOCAL lock_timeout = '2s';
+            INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id,
+                idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+            VALUES ('clara-demo', 'new-payment', 'bill-1', 'demo-001', 'new-key',
+                'terms', 10001, 'boleto', 'web', 'PROCESSING');
+            INSERT INTO ledger_entries VALUES ('new-hold', 'clara-demo', 'new-payment',
+                'HOLD', 10001, 9007199254740782, '2026-12-24 09:00-03');
+        """)
+        db.commit()
+        return funds
+
+    with monkeypatch.context() as patch:
+        patch.setattr(balances, "balance", reserve_after_balance)
+        before = client.post(DASHBOARD, json={}, headers=headers).get_json()
+    assert before["account"]["available_balance_centavos"] == "9007199254750783"
+    assert before["payments"]["sent_centavos"] == "19450"
+    assert before["payments"]["counts"]["overview"] == 7
+    assert before["payments"]["payments"][0]["payment_id"] == "dashboard-3"
+
+    after = client.post(DASHBOARD, json={}, headers=headers).get_json()
+    assert after["account"]["available_balance_centavos"] == "9007199254740782"
+    assert after["payments"]["sent_centavos"] == "29451"
+    assert after["payments"]["counts"]["overview"] == 8
+    assert after["payments"]["payments"][0]["payment_id"] == "new-payment"
 
 
 def test_search_filters_rows_and_counts_but_not_totals(client: FlaskClient) -> None:

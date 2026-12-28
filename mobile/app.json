@@ -1,0 +1,21 @@
+{
+  "expo": {
+    "name": "Clara Demo",
+    "slug": "clara-payables-demo",
+    "scheme": "clara-payables-demo",
+    "version": "0.1.0",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "bundleIdentifier": "dev.clarapayables.demo",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSExceptionDomains": {
+            "127.0.0.1": { "NSExceptionAllowsInsecureHTTPLoads": true }
+          }
+        }
+      }
+    },
+    "android": { "package": "dev.clarapayables.demo" },
+    "plugins": ["expo-router", "./plugins/local-network"]
+  }
+}

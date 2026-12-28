@@ -34,6 +34,19 @@ jobs:
             "$pg_bin/$tool" --version
           done
           echo "$pg_bin" >> "$GITHUB_PATH"
+      - name: Set up Node for the mobile demo
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Check the React Native demo
+        working-directory: mobile
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run typecheck
+          npm test -- --ci --preset jest-expo/ios
+          npm test -- --ci --preset jest-expo/android
       - name: Check Python, JavaScript, financial invariants and all application tests
         env:
           PAYABLES_PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml

@@ -1,0 +1,30 @@
+appId: dev.clarapayables.demo
+---
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- assertVisible: "Demo · Simulated funds"
+- tapOn: "Operator"
+- assertVisible: "operator@clara.test"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- assertVisible: "Available balance"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Show amounts"
+- assertVisible: '.*R\$.*'
+- tapOn: "Refresh"
+- assertVisible: "Payments"
+- tapOn: "Sign out"
+- tapOn: "Approver"
+- assertVisible: "approver@clara.test"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- assertVisible: "Approver"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Sign out"
+- assertVisible: "Operator"
