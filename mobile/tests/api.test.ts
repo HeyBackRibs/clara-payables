@@ -158,8 +158,10 @@ test.each([
   await expect(getAccount(new AbortController().signal)).rejects.toThrow(TypeError);
 });
 
+const context = { workspace_id: ledger.workspace_id, schedule_enabled: true };
 const detail = {
   ...row, payee_document: '00000000000004', source: 'typed', entry_channel: 'web',
+  draft_id: 'legacy-draft', requester_user_id: 'operator', has_quote: true,
   batch_id: null, effective_settlement_date: '2026-12-24', is_scheduled: true, rejection_code: null,
 };
 
@@ -169,11 +171,11 @@ test('sends only search filters in the POST body and retains only public row fie
   } as const;
   const input = { ...filters, company_id: 'ignored', registry_key: 'ignored' };
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
-    ...payments, payments: [{ ...detail, rail: 'boleto', draft_id: 'ignored', registry_key: 'ignored' }],
-  })).mockResolvedValueOnce(json({ counts: payments.counts, payments: [] }));
+    ...context, ...payments, payments: [{ ...detail, rail: 'boleto', registry_key: 'ignored' }],
+  })).mockResolvedValueOnce(json({ ...context, counts: payments.counts, payments: [] }));
   const { signal } = new AbortController();
   await expect(searchPayments('token', input, signal)).resolves.toEqual({
-    counts: payments.counts, payments: [detail],
+    ...context, counts: payments.counts, payments: [detail],
   });
   await searchPayments('token', { tab: 'drafts' }, signal);
   expect(fetch.mock.calls).toEqual([
@@ -188,11 +190,17 @@ test('sends only search filters in the POST body and retains only public row fie
 test.each([
   { rail: 'pix' }, { status: 'SETTLED' }, { entry_channel: 'unknown' }, { is_scheduled: 'false' },
   { batch_id: 0 }, { rejection_code: undefined }, { payee_document: null },
+  { draft_id: 1 }, { requester_user_id: '' }, { has_quote: 'false' },
   { effective_settlement_date: '2026-04-31' }, { amount_centavos: '0.01' },
 ])('rejects malformed payment results: %j', async (invalid) => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
-    ...payments, payments: [{ ...detail, rail: 'boleto', ...invalid }],
+    ...context, ...payments, payments: [{ ...detail, rail: 'boleto', ...invalid }],
   }));
+  await expect(searchPayments('token', { tab: 'overview' }, new AbortController().signal)).rejects.toThrow(TypeError);
+});
+
+test.each([{ workspace_id: 'invalid' }, { schedule_enabled: 1 }])('rejects malformed search context: %j', async (invalid) => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...context, ...invalid, counts: payments.counts, payments: [] }));
   await expect(searchPayments('token', { tab: 'overview' }, new AbortController().signal)).rejects.toThrow(TypeError);
 });
 

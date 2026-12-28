@@ -24,6 +24,7 @@ const overview = {
 };
 
 const accountData = { ...overview.account, workspace_id: 'a'.repeat(32), entries: [] };
+const searchData = { workspace_id: accountData.workspace_id, schedule_enabled: true, counts: overview.payments.counts, payments: [] };
 const draft = {
   payment_id: 'a', payee_name: 'Previous recipient', amount_centavos: '1357', status: 'DRAFT', due_date: '2026-12-28',
 };
@@ -364,8 +365,8 @@ test('same-user resume clears the submitted document before requesting fresh Pay
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   const document = '12.345.678/0001-90';
   const { promise, resolve } = Promise.withResolvers<api.PaymentResults>();
-  const search = jest.spyOn(api, 'searchPayments').mockResolvedValueOnce(overview.payments)
-    .mockResolvedValueOnce(overview.payments).mockReturnValue(promise);
+  const search = jest.spyOn(api, 'searchPayments').mockResolvedValueOnce(searchData)
+    .mockResolvedValueOnce(searchData).mockReturnValue(promise);
   await open();
   await screen.findByText('Atlas Comércio');
   await fireEvent.press(screen.getByRole('tab', { name: 'Payments' }));
@@ -385,8 +386,9 @@ test('same-user resume clears the submitted document before requesting fresh Pay
   expect(screen.queryByText(document)).toBeNull();
   expect(screen.queryByText('No matching payments.')).toBeNull();
   await act(async () => resolve({
-    counts: payments.counts,
+    ...searchData, counts: payments.counts,
     payments: [{ ...draft, payee_name: 'Fresh recipient', payee_document: '123', batch_id: null,
+      draft_id: 'draft-a', requester_user_id: signedIn.user.user_id, has_quote: false,
       schedule_paused: false, is_scheduled: false, source: 'manual', entry_channel: 'web',
       effective_settlement_date: null, rejection_code: null }],
   }));
@@ -428,7 +430,7 @@ test('a delayed account read cannot replace Payments after a tab switch', async 
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   const { promise, resolve } = Promise.withResolvers<api.AccountData>();
   const account = jest.spyOn(api, 'getAccount').mockReturnValue(promise);
-  jest.spyOn(api, 'searchPayments').mockResolvedValue({ counts: overview.payments.counts, payments: [] });
+  jest.spyOn(api, 'searchPayments').mockResolvedValue(searchData);
   await open();
   await fireEvent.press(await screen.findByRole('tab', { name: 'Account' }));
   await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));

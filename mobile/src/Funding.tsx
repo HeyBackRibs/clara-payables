@@ -1,9 +1,9 @@
 import { randomUUID } from 'expo-crypto';
-import * as SecureStore from 'expo-secure-store';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { AppState, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { ApiError, fundAccount, getFundingReceipt, isRequestId, origin, type User } from './api';
+import { ApiError, fundAccount, getFundingReceipt, isRequestId, type User } from './api';
+import { pendingKey, store } from './pending';
 import { colors, space } from './theme';
 
 type Props = {
@@ -20,18 +20,9 @@ type Outcome = { token: string; result: 'denied' | 'funded' } | void;
 
 // A returning screen must wait for the old screen's storage and network calls.
 const inFlight = new Map<string, Promise<Outcome>>();
-const store = Platform.OS === 'web' ? {
-  getItemAsync: async (key: string) => sessionStorage.getItem(key),
-  setItemAsync: async (key: string, id: string) => sessionStorage.setItem(key, id),
-  deleteItemAsync: async (key: string) => sessionStorage.removeItem(key),
-} : SecureStore;
-
-function keyPart(value: string) {
-  return value.replace(/[^a-zA-Z0-9-]/g, char => `_${char.charCodeAt(0).toString(16)}_`);
-}
 
 export function Funding({ user, workspaceId, token, refreshing, onFunded, onAccessDenied }: Props) {
-  const key = `fund.${keyPart(origin)}.${workspaceId}.${keyPart(user.user_id)}`;
+  const key = pendingKey('fund', workspaceId, user.user_id);
   const [status, setStatus] = useState<Status>('checking');
   const start = useRef<(action: Action) => void>(null);
   const callbacks = useRef({ onFunded, onAccessDenied });

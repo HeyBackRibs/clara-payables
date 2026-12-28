@@ -1,10 +1,12 @@
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import ChevronUp from 'lucide-react-native/icons/chevron-up';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { paymentStatuses, type PaymentFilters, type PaymentResults, type PaymentRow } from './api';
 import { DueDate } from './DueDate';
+import type { PaymentTarget } from './PaymentFlow';
+import { pendingKey, store } from './pending';
 import { PageHeader, type ScreenProps } from './Screen';
 import { brl, colors, paymentStatus, space } from './theme';
 
@@ -12,6 +14,7 @@ type Props = ScreenProps & {
   data: PaymentResults | undefined;
   filters: PaymentFilters;
   onFilters: (next: PaymentFilters) => void;
+  onOpen: (target: PaymentTarget) => void;
 };
 
 const tabs = [['overview', 'All'], ['pending', 'Pending'], ['drafts', 'Drafts']] as const;
@@ -21,7 +24,24 @@ function calendarDate(iso: string) {
   return iso.split('-').reverse().join('/');
 }
 
-function Payment({ row, masked }: { row: PaymentRow; masked: boolean }) {
+function NewPayment({ workspace, userId, onPress }: { workspace: string; userId: string; onPress: () => void }) {
+  const [label, setLabel] = useState('Checking requests…');
+  useEffect(() => {
+    let current = true;
+    const read = (kind: 'start' | 'submit') => store.getItemAsync(pendingKey(kind, workspace, userId));
+    Promise.all([read('submit'), read('start')]).then(([payment, draft]) => {
+      if (current) setLabel(payment ? 'Recover payment' : draft ? 'Resume draft' : 'New payment');
+    }, () => { if (current) setLabel('Check saved request'); });
+    return () => { current = false; };
+  }, [workspace, userId]);
+  return (
+    <Pressable accessibilityRole="button" disabled={label === 'Checking requests…'} style={styles.primary} onPress={onPress}>
+      <Text style={styles.primaryText}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function Payment({ row, masked, open }: { row: PaymentRow; masked: boolean; open?: () => void }) {
   const [expanded, setExpanded] = useState(false);
   const Chevron = expanded ? ChevronUp : ChevronDown;
   const name = row.payee_name || 'Unnamed payee';
@@ -63,13 +83,21 @@ function Payment({ row, masked }: { row: PaymentRow; masked: boolean }) {
           )}
           {row.rejection_code && <Text style={styles.detail}>Rejection code: {row.rejection_code}</Text>}
           {row.status === 'REVERSED' && <Text style={styles.detail}>Payment reversed.</Text>}
+          {open && (
+            <Pressable accessibilityRole="button" style={styles.button} onPress={open}>
+              <Text style={styles.action}>{row.status === 'DRAFT' ? 'Open draft' : 'View status'}</Text>
+            </Pressable>
+          )}
         </View>
       )}
     </View>
   );
 }
 
-export function Payments({ data, filters, onFilters, refreshing, onRefresh, onLogout }: Props) {
+export function Payments({ user, data, filters, onFilters, onOpen, refreshing, onRefresh, onLogout }: Props) {
+  const open = data && user.role === 'operator' && !refreshing
+    ? (row: PaymentRow | null) => onOpen({ workspaceId: data.workspace_id, scheduleEnabled: data.schedule_enabled, row })
+    : null;
   const [masked, setMasked] = useState(true);
   const [query, setQuery] = useState(filters.q ?? '');
   const [draft, setDraft] = useState<PaymentFilters | null>(null);
@@ -119,11 +147,15 @@ export function Payments({ data, filters, onFilters, refreshing, onRefresh, onLo
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
       data={results?.payments}
       keyExtractor={row => row.payment_id}
-      renderItem={({ item }) => <Payment row={item} masked={masked} />}
+      renderItem={({ item }) => (
+        <Payment row={item} masked={masked} open={open && !item.batch_id && item.requester_user_id === user.user_id &&
+          (item.status === 'DRAFT' ? item.draft_id : item.has_quote) ? () => open(item) : undefined} />
+      )}
       ListHeaderComponent={
         <View style={styles.header}>
           <PageHeader title="Payments" masked={masked} onToggle={() => setMasked(!masked)}
             refreshing={refreshing} onRefresh={onRefresh} onLogout={onLogout} />
+          {open && data && <NewPayment workspace={data.workspace_id} userId={user.user_id} onPress={() => open(null)} />}
           <View style={styles.row}>
             <TextInput
               testID="payment-search"
