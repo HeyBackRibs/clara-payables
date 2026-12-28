@@ -17,7 +17,7 @@ appId: dev.clarapayables.demo
 - tapOn: "Show amounts"
 - assertVisible: '.*R\$.*'
 - tapOn: "Refresh"
-- assertVisible: "Payments"
+- assertVisible: "Payments by due date"
 - tapOn: "Sign out"
 - tapOn: "Approver"
 - assertVisible: "approver@clara.test"

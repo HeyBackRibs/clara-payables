@@ -1,10 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { randomUUID } from 'expo-crypto';
+import * as SecureStore from 'expo-secure-store';
 import { useLayoutEffect } from 'react';
 import { AppState } from 'react-native';
 
 import Workspace from '../app/index';
 import * as api from '../src/api';
+
+jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
+jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
+jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: jest.fn(), deleteItemAsync: jest.fn() }));
 
 const preset = { email: 'operator@clara.test', password: 'local' };
 const guest = { csrf_token: 'guest', user: null, presets: { operator: preset, approver: preset, admin: preset } };
@@ -17,9 +23,36 @@ const overview = {
   payments: { counts: { overview: 0, pending: 0, drafts: 0 }, pending_centavos: '0', sent_centavos: '0', payments: [] },
 };
 
-async function open(content = <Workspace />) {
-  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+const accountData = { ...overview.account, workspace_id: 'a'.repeat(32), entries: [] };
+const draft = {
+  payment_id: 'a', payee_name: 'Previous recipient', amount_centavos: '1357', status: 'DRAFT', due_date: '2026-12-28',
+};
+const payments = { ...overview.payments, counts: { overview: 1, drafts: 1, pending: 0 }, payments: [draft] };
+const requestId = 'c969859a-110f-4c5d-9ce0-831c87cf1185';
+const openingEntry: api.LedgerEntry = {
+  entry_id: 'a', entry_type: 'FUNDING', payment_id: null, amount_centavos: '20000', created_at_sp: '2026-12-23T10:00:00-03:00',
+};
+const fundedAccount = {
+  ...accountData, posted_balance_centavos: '50000', available_balance_centavos: '50000',
+  entries: [
+    { ...openingEntry, entry_id: 'b', amount_centavos: '30000', created_at_sp: '2026-12-24T10:00:00-03:00' },
+    openingEntry,
+  ],
+};
+
+function mockFundingStore() {
+  const saved = new Map<string, string>();
+  jest.mocked(randomUUID).mockReturnValue(requestId);
+  jest.mocked(SecureStore.getItemAsync).mockImplementation(async key => saved.get(key) ?? null);
+  jest.mocked(SecureStore.setItemAsync).mockImplementation(async (key, value) => { saved.set(key, value); });
+  jest.mocked(SecureStore.deleteItemAsync).mockImplementation(async key => { saved.delete(key); });
+  return saved;
+}
+
+async function open(content = <Workspace />, gcTime = 0) {
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime } } });
   await render(<QueryClientProvider client={cache}>{content}</QueryClientProvider>);
+  return cache;
 }
 
 async function press(name: string) {
@@ -124,6 +157,119 @@ test.each([
   expect(read.mock.calls[1][0]).toBe(session.csrf_token);
 });
 
+test.each(['Account refresh', 'funding POST', 'receipt lookup'])('%s access denial blocks the workspace until explicit revalidation', async source => {
+  const changeState = watchAppState();
+  const saved = mockFundingStore();
+  const check = jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getAccount').mockResolvedValueOnce(accountData).mockRejectedValue(new api.ApiError(403));
+  const fund = jest.spyOn(api, 'fundAccount').mockRejectedValue(
+    source === 'funding POST' ? new api.ApiError(401) : new Error('lost response'),
+  );
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockRejectedValue(new api.ApiError(403));
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await screen.findByText('Transaction history');
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 200,00')).toHaveLength(2);
+  await press(source === 'Account refresh' ? 'Refresh' : 'Fund account');
+
+  const denied = 'Your session changed. Check access again.';
+  expect(await screen.findByText(denied)).toBeVisible();
+  expect(screen.queryAllByRole('tab')).toHaveLength(0);
+  expect(screen.queryAllByText(/R\$|Transaction history|Available balance|Atlas Comércio/)).toHaveLength(0);
+  expect(screen.queryByRole('button', { name: /Fund account|Retry same request|Check status/ })).toBeNull();
+  await changeState('background');
+  await changeState('active');
+  expect(screen.getByText(denied)).toBeVisible();
+  expect(check).toHaveBeenCalledTimes(1);
+  await press('Try again');
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(fund).toHaveBeenCalledTimes(source === 'Account refresh' ? 0 : 1);
+  expect(receipt.mock.calls).toEqual(source === 'receipt lookup' ? [[requestId]] : []);
+  expect([...saved.values()]).toEqual(source === 'Account refresh' ? [] : [requestId]);
+});
+
+test('a confirmed credit hides the previous Account and Done until the fresh ledger arrives', async () => {
+  mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
+  const { promise, resolve } = Promise.withResolvers<api.AccountData>();
+  const read = jest.spyOn(api, 'getAccount').mockResolvedValueOnce({ ...accountData, entries: [openingEntry] })
+    .mockReturnValue(promise);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 200,00')).toHaveLength(3);
+  expect(screen.getByText('23/12/2026 · 10:00:00')).toBeVisible();
+  await press('Fund account');
+  expect(await screen.findByText('Updating account…')).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.queryAllByText(/R\$|23\/12\/2026|^Account funded$/)).toHaveLength(0);
+  expect(screen.queryAllByRole('button', { name: /Show amounts|Hide amounts|Done|Fund account/ })).toHaveLength(0);
+
+  await act(async () => resolve(fundedAccount));
+  expect(await screen.findByRole('button', { name: 'Done' })).toBeVisible();
+  if (screen.queryByRole('button', { name: 'Show amounts' })) await press('Show amounts');
+  expect(screen.getAllByText('R$ 500,00')).toHaveLength(2);
+  expect(screen.getByText('R$ 300,00')).toBeVisible();
+});
+
+test('same-actor retry after funding denial returns to masked Home and recovers the saved receipt without replay', async () => {
+  const saved = mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
+  const home = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getAccount').mockResolvedValueOnce(accountData).mockResolvedValue(fundedAccount);
+  const fund = jest.spyOn(api, 'fundAccount').mockRejectedValue(new api.ApiError(403));
+  const receipt = jest.spyOn(api, 'getFundingReceipt').mockResolvedValue(undefined);
+  await open();
+  await press('Show amounts');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Fund account');
+  await screen.findByText('Your session changed. Check access again.');
+  expect([...saved.values()]).toEqual([requestId]);
+  expect(receipt).not.toHaveBeenCalled();
+  await press('Try again');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  expect(home.mock.calls.at(-1)?.[0]).toBe('rotated');
+  expect(screen.getByRole('button', { name: 'Show amounts' })).toBeVisible();
+  expect(screen.queryByText(/R\$/)).toBeNull();
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  expect(await screen.findByRole('button', { name: 'Done' })).toBeVisible();
+  expect(receipt.mock.calls).toEqual([[requestId]]);
+  expect(fund.mock.calls).toEqual([[signedIn.csrf_token, requestId]]);
+});
+
+test('a late funding denial cannot block a new session for the same operator', async () => {
+  mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
+  jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
+  jest.spyOn(api, 'signIn').mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
+  const home = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getAccount').mockResolvedValue(accountData);
+  const { promise, reject } = Promise.withResolvers<void>();
+  const fund = jest.spyOn(api, 'fundAccount').mockReturnValue(promise);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+  await press('Fund account');
+  await waitFor(() => expect(fund).toHaveBeenCalledWith(signedIn.csrf_token, requestId));
+  await press('Sign out');
+  await press('Operator');
+  await press('Sign in');
+  await screen.findByText('Atlas Comércio');
+  expect(home.mock.calls.at(-1)?.[0]).toBe('rotated');
+  await act(async () => reject(new api.ApiError(401)));
+  expect(screen.getByText('Atlas Comércio')).toBeVisible();
+  expect(screen.queryByText(/Your session changed/)).toBeNull();
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 200,00')).toHaveLength(2);
+});
+
 test('a dashboard arriving after logout cannot reappear', async () => {
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
@@ -184,6 +330,113 @@ test.each([
   await press('Sign out');
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
   expect(signOut).toHaveBeenCalledTimes(1);
+});
+
+test('same-user resume hides previous payees and balances until a fresh masked snapshot arrives', async () => {
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  const { promise, resolve } = Promise.withResolvers<api.Dashboard>();
+  jest.spyOn(api, 'getDashboard').mockResolvedValueOnce({ ...overview, payments }).mockReturnValueOnce(promise);
+  await open();
+  await press('Show amounts');
+  expect(screen.getByText('Previous recipient')).toBeVisible();
+  expect(screen.getByText('R$ 13,57')).toBeVisible();
+  await changeState('background');
+  await changeState('active');
+  expect(await screen.findByText('Loading account…')).toBeVisible();
+  expect(screen.queryByText(/Previous recipient|R\$/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Show amounts' })).toBeNull();
+
+  await act(async () => resolve({
+    account: { ...overview.account, posted_balance_centavos: '32104', available_balance_centavos: '32104' },
+    payments: { ...payments, payments: [{ ...draft, payment_id: 'b', payee_name: 'Next recipient' }] },
+  }));
+  expect(await screen.findByText('Next recipient')).toBeVisible();
+  expect(screen.queryByText(/Previous recipient|R\$/)).toBeNull();
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 321,04')).toHaveLength(2);
+  expect(screen.queryByText('R$ 200,00')).toBeNull();
+});
+
+test('same-user resume clears the submitted document before requesting fresh Payments', async () => {
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  const document = '12.345.678/0001-90';
+  const { promise, resolve } = Promise.withResolvers<api.PaymentResults>();
+  const search = jest.spyOn(api, 'searchPayments').mockResolvedValueOnce(overview.payments)
+    .mockResolvedValueOnce(overview.payments).mockReturnValue(promise);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  await fireEvent.press(screen.getByRole('tab', { name: 'Payments' }));
+  await screen.findByText('No matching payments.');
+  await fireEvent.changeText(screen.getByLabelText('Supplier or document'), document);
+  await press('Search');
+  await screen.findByText('No matching payments.');
+  expect(search.mock.calls[1][1]).toEqual({ tab: 'overview', q: document });
+  expect(screen.getByLabelText('Supplier or document')).toHaveDisplayValue(document);
+
+  await changeState('background');
+  expect(screen.queryByDisplayValue(document)).toBeNull();
+  await changeState('active');
+  await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+  expect(search.mock.calls[2][1]).toEqual({ tab: 'overview' });
+  expect(await screen.findByLabelText('Supplier or document')).toHaveDisplayValue('');
+  expect(screen.queryByText(document)).toBeNull();
+  expect(screen.queryByText('No matching payments.')).toBeNull();
+  await act(async () => resolve({
+    counts: payments.counts,
+    payments: [{ ...draft, payee_name: 'Fresh recipient', payee_document: '123', batch_id: null,
+      schedule_paused: false, is_scheduled: false, source: 'manual', entry_channel: 'web',
+      effective_settlement_date: null, rejection_code: null }],
+  }));
+  await fireEvent.press(await screen.findByRole('button', { name: /Fresh recipient/ }));
+  expect(screen.getByText('Document: 123')).toBeVisible();
+});
+
+test('funding removes the previous Home snapshot before a delayed dashboard reload', async () => {
+  mockFundingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getAccount').mockResolvedValue(accountData);
+  jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
+  const { promise, resolve } = Promise.withResolvers<api.Dashboard>();
+  jest.spyOn(api, 'getDashboard').mockResolvedValueOnce({ ...overview, payments }).mockReturnValue(promise);
+  const cache = await open(<Workspace />, Infinity);
+  try {
+    await screen.findByText('Previous recipient');
+    await fireEvent.press(screen.getByRole('tab', { name: 'Account' }));
+    await press('Fund account');
+    expect(await screen.findByText('Account funded.')).toBeVisible();
+    await fireEvent.press(screen.getByRole('tab', { name: 'Home' }));
+    expect(await screen.findByText('Loading account…')).toBeVisible();
+    expect(screen.queryByText('Previous recipient')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Show amounts' })).toBeNull();
+    await act(async () => resolve({
+      ...overview, account: { ...overview.account, posted_balance_centavos: '40000', available_balance_centavos: '40000' },
+    }));
+    await press('Show amounts');
+    expect(screen.getAllByText('R$ 400,00')).toHaveLength(2);
+  } finally {
+    await screen.unmount();
+    cache.clear();
+  }
+});
+
+test('a delayed account read cannot replace Payments after a tab switch', async () => {
+  const approver = { ...signedIn, user: { ...signedIn.user, role: 'approver' as const } };
+  jest.spyOn(api, 'getSession').mockResolvedValue(approver);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  const { promise, resolve } = Promise.withResolvers<api.AccountData>();
+  const account = jest.spyOn(api, 'getAccount').mockReturnValue(promise);
+  jest.spyOn(api, 'searchPayments').mockResolvedValue({ counts: overview.payments.counts, payments: [] });
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Account' }));
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));
+  expect(await screen.findByLabelText('Supplier or document')).toBeVisible();
+  expect(account.mock.calls[0][0].aborted).toBe(true);
+  await act(async () => resolve({ ...overview.account, workspace_id: 'a'.repeat(32), entries: [] }));
+  expect(screen.queryByText('Transaction history')).toBeNull();
+  expect(screen.getByLabelText('Supplier or document')).toBeVisible();
 });
 
 test('resume revalidates the signed-in identity before showing any cached balance', async () => {

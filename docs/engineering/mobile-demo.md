@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, read-only Home and sign-out. Mobile batch decisions are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, Home, Account history, operator-only simulated funding, payment search and sign-out. Mobile batch decisions and ingestion are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -40,8 +40,11 @@ Use existing decision locks, receipts and reservation transactions. Only the win
 
 Home uses `POST /dashboard {}`. A single repeatable-read transaction returns `account` balances and the `payments` summary. Counts and totals cover the workspace. The list contains up to three rows ordered by printed due date, then payment ID, ascending. Never combine separate account and search responses to render Home.
 
-- `GET /account`: posted, held and available centavos plus `entries`. `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
+- `GET /account`: posted, held and available centavos plus `entries` in descending ledger order. An opaque `workspace_id` is stable across sign-ins to this launcher, not across fresh databases. It namespaces pending request IDs; it never grants access.
+- `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Rows include `is_scheduled`, nullable `effective_settlement_date` and `rejection_code`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
 - Operator only: `POST /demo/ingest` and `POST /demo/fund` each take one UUIDv4 `request_id`. On success, return `request_id`, `action`, `applied:true` and either `draft_count` or `amount_centavos`. Identical replays return `already_applied:true` instead of a new result. `GET /requests/{request_id}` returns the owning operator's `request_id`, `action` and `applied:true`, not the original random amount. Read the ledger for the credit.
+
+The native app retains the funding reference until the operator acknowledges the verified credit with **Done**. A 401 or 403 during a read, credit or receipt lookup blocks the workspace until session revalidation. Keep the request ID, not the displayed ledger or search text.
 
 ## Subsequent parity
 

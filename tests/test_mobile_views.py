@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from flask.testing import FlaskClient
@@ -51,7 +52,11 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     headers = login(client, role)
     account = client.get(f"{API}/account")
     assert account.status_code == 200 and account.cache_control.no_store
-    assert account.json == {
+    payload = account.get_json()
+    workspace_id = payload.pop("workspace_id")
+    parsed = UUID(workspace_id)
+    assert parsed.hex == workspace_id and parsed.version == 4
+    assert payload == {
         "posted_balance_centavos": "9007199254760993",
         "active_holds_centavos": "10210",
         "available_balance_centavos": "9007199254750783",
@@ -106,10 +111,15 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
         "due_date": "2026-12-23",
         "amount_centavos": "10210",
         "status": "PROCESSING",
+        "effective_settlement_date": "2026-12-23",
+        "is_scheduled": False,
+        "rejection_code": None,
         "schedule_paused": False,
         "has_quote": False,
     }
     assert all(row.keys() == rows[0].keys() for row in rows)
+    assert rows[1]["status"] == "SCHEDULED" and rows[1]["is_scheduled"] is True
+    assert rows[1]["effective_settlement_date"] == "2026-12-24"
     assert "key-dashboard-" not in overview.text
     home = client.post(DASHBOARD, json={}, headers=headers)
     assert home.status_code == 200 and home.cache_control.no_store
@@ -137,6 +147,37 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     approvals = client.get(f"{API}/approvals")
     assert approvals.status_code == (200 if role == "approver" else 403)
     assert approvals.is_json and approvals.cache_control.no_store
+
+
+def test_workspace_id_survives_relogin_but_not_relaunch(
+    client: FlaskClient, database_url: str
+) -> None:
+    headers = login(client)
+    workspace_id = client.get(f"{API}/account").json["workspace_id"]
+    assert client.post(f"{API}/logout", headers=headers, json={}).status_code == 200
+    login(client)
+    assert client.get(f"{API}/account").json["workspace_id"] == workspace_id
+
+    relaunched = _build_app(database_url, mobile=True).test_client()
+    login(relaunched)
+    assert relaunched.get(f"{API}/account").json["workspace_id"] != workspace_id
+
+
+def test_search_preserves_rejection_and_missing_settlement_date(
+    client: FlaskClient, db: Connection
+) -> None:
+    db.execute("""
+        UPDATE payments SET status='REJECTED', rejection_code='WRONG_PAYEE'
+        WHERE payment_id='dashboard-6';
+        UPDATE payments SET effective_settlement_date=NULL, is_scheduled=false
+        WHERE payment_id='dashboard-8';
+    """)
+    db.commit()
+    result = client.post(SEARCH, json={}, headers=login(client)).get_json()
+    rows = {row["payment_id"]: row for row in result["payments"]}
+    assert rows["dashboard-6"]["status"] == "REJECTED"
+    assert rows["dashboard-6"]["rejection_code"] == "WRONG_PAYEE"
+    assert rows["dashboard-8"]["effective_settlement_date"] is None
 
 
 def test_dashboard_requires_login_csrf_and_empty_json(client: FlaskClient) -> None:

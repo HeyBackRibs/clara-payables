@@ -1,0 +1,62 @@
+appId: dev.clarapayables.demo
+---
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Account"
+- assertVisible: "Transaction history"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Fund account"
+- assertVisible: 'Account funded\.'
+- assertNotVisible: "Fund account"
+- tapOn: "Done"
+- assertVisible: "Fund account"
+- tapOn: "Show amounts"
+- assertVisible: '.*R\$.*'
+- tapOn:
+    id: "nav-Payments"
+- assertNotVisible: '.*R\$.*'
+- tapOn:
+    id: "payment-search"
+- inputText: "NoSuchSupplier987"
+- tapOn: "Search"
+- assertVisible: 'No matching payments\.'
+- tapOn: "Clear filters"
+- tapOn: 'Drafts: 2'
+- assertVisible: '.*Oficina Vila Mariana.*'
+- tapOn: 'All: 7'
+- assertVisible: '.*São Bento Logística.*'
+- assertVisible: '.*Gráfica Ipê.*'
+- tapOn: "Filters"
+- tapOn: "Draft"
+- scrollUntilVisible:
+    element: "Apply filters"
+    direction: DOWN
+- tapOn: "Apply filters"
+- assertVisible: 'All: 2'
+- assertVisible: '.*Oficina Vila Mariana.*'
+- assertVisible: '.*Papelaria Estação Sul.*'
+- assertNotVisible: '.*São Bento Logística.*'
+- tapOn:
+    id: "nav-Home"
+- assertVisible: "Atlas Comércio"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Sign out"
+- tapOn: "Admin"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Account"
+- assertVisible: "Transaction history"
+- assertNotVisible: "Fund account"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

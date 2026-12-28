@@ -1,4 +1,6 @@
 // Hallmark · Stat-Led · modern-minimal · Clara · N9 / Ft2 · finance demo · no motion
+import type { Dashboard } from './api';
+
 // Native sRGB values for the web palette in payables/static/tokens.css.
 export const colors = {
   paper: '#f6f8fc',
@@ -18,6 +20,13 @@ export const colors = {
 } as const;
 
 export const space = { xs: 4, sm: 8, md: 16, lg: 24, xl: 32, xxl: 48 } as const;
+
+export function paymentStatus({ status, schedule_paused }: Dashboard['payments']['payments'][number]) {
+  const label = status.charAt(0) + status.slice(1).toLowerCase().replaceAll('_', ' ');
+  const paused = status === 'AUTHORIZED' ||
+    (schedule_paused && ['PENDING_APPROVAL', 'SCHEDULED', 'RETRY_SCHEDULED'].includes(status));
+  return paused ? `${label} · paused` : label;
+}
 
 // The API sends decimal strings. Never pass a ledger amount through Number.
 export function brl(centavos: string): string {
