@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves the [native client](../../README.md#run-the-native-demo) and the web workspace. Mobile supports sign-in, Home, Account history, operator-only simulated funding, payment search, individual boleto capture and submission, assigned single and batch decisions, and sign-out. Mobile ingestion is API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves the [native client](../../README.md#run-the-native-demo) and the web workspace. Mobile supports sign-in, Home, Account history, operator-only simulated funding and ingestion, payment search, individual boleto capture, weekly runs, assigned single and batch decisions, and sign-out. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -18,7 +18,7 @@ All paths below are relative to that prefix. Return no-store JSON, not redirects
 - Reuse Flask’s signed HttpOnly, SameSite=Strict session cookie. Extend the existing CSRF check to require `X-CSRF-Token` on every API POST, including login and raw uploads. Reject client company overrides in headers, query or body. Recheck active company/user/email/role membership on every authenticated request, under the existing locks for writes. Derive actor and permissions server-side.
 - Use a private cookie jar per client and demo origin, separate from browser sessions. Verify [native cookie handling](https://reactnative.dev/docs/network#known-issues-with-fetch-and-cookie-based-authentication) on both platforms. `POST /logout` clears the session. On logout, expiry or role switch clear cookies, CSRF, challenges and cached views. Discard late responses, bootstrap again and require fresh login. Do not log payment instructions, credentials or codes.
 
-Send a JSON object with unique string fields, or `{}` for a parameterless POST. Use a separate cookie jar from web even on the same host. The two session types cannot authorize each other's routes. The API does not accept browser form tokens or caller-supplied identities.
+Send a JSON object with unique string fields, or `{}` for a parameterless POST. The only array is `bill_id` on weekly review. Use a separate cookie jar from web even on the same host. The two session types cannot authorize each other's routes. The API does not accept browser form tokens or caller-supplied identities.
 
 ## First handoff: web submission, mobile decision
 
@@ -34,7 +34,13 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 
 Use existing decision locks, receipts and reservation transactions. Only the winner holding committed claims invokes `dispatch.send`; a concurrent loser reloads status, never sends. Scheduled approval reserves nothing now. Reject self-approval, reassigned signers and attempts to edit locked fields. Preserve OTP failure evidence: expire after 120 seconds, lock after three failures for 15 minutes. Request a fresh challenge after expiry or invalidation.
 
-`POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile. The current API accepts `approve`, not `submit`, on batch challenges. Submission stays on web.
+`POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile.
+
+### Weekly runs on mobile
+
+- **Operator:** `GET /weekly?week_start=…` returns the week containing the chosen date (default: today in São Paulo), eligible bills, exclusions, flags, the current selection and saved review. `POST /weekly/review {request_id,week_start,bill_id,requested_date,prior_batch_id?,new_run?}` takes a Monday and a list of unique internal bill IDs. The receipt includes `action:"review"`, `applied:true`, `request_id`, `batch_id` and `week_start`. Reload the same week and check its batch ID. A stale or incomplete review cannot authorize a payment.
+- **Requester only:** use `/batches/{id}/code` and `/confirm` with `action:"submit"` instead of `approve`. Abandon a draft code with `/invalidate`. Use `/cancel {}` for pending requests, schedules or remaining noon retries and `/retry {}` to open a fresh draft for eligible definitive failures. Review again before submitting. Narrow a retry by selecting fewer failed items, or send `new_run:"yes"` to start a separate run.
+- New members created at submission take the submitting client’s origin. Existing drafts keep their original channel. Approval never changes the entry channel.
 
 ### Individual approval and recovery
 
@@ -67,8 +73,6 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 
 The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 - Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
-- Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission.
-- Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
 
 ## Denials, recovery and origin
 

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FlatList, RefreshControl, StyleSheet, Text, View } from 'react-native';
 
 import type { AccountData, LedgerEntry } from './api';
-import { Funding } from './Funding';
+import { DemoAction } from './DemoAction';
 import { Balance, PageHeader, type ScreenProps } from './Screen';
 import { brl, colors, space } from './theme';
 
@@ -53,8 +53,8 @@ export function Account({ user, data, token, onFunded, onAccessDenied, refreshin
             <Balance account={data} masked={masked} onToggle={() => setMasked(current => !current)} />
           )}
           {user.role === 'operator' && (
-            <Funding user={user} workspaceId={data.workspace_id} token={token} refreshing={refreshing}
-              onFunded={onFunded} onAccessDenied={onAccessDenied} />
+            <DemoAction action="fund" user={user} workspaceId={data.workspace_id} token={token} refreshing={refreshing}
+              onApplied={onFunded} onAccessDenied={onAccessDenied} />
           )}
           <View style={styles.heading}>
             <Text accessibilityRole="header" style={styles.title}>Transaction history</Text>

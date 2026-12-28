@@ -1,11 +1,15 @@
 import { fireEvent, render, screen } from '@testing-library/react-native';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import type { PaymentResults, PaymentRow } from '../src/api';
 import { Payments } from '../src/Payments';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
 jest.mock('expo-secure-store', () => ({ getItemAsync: async () => null }));
+
+const initialState = AppState.currentState;
+beforeEach(() => { AppState.currentState = 'active'; });
+afterEach(() => { AppState.currentState = initialState; });
 
 const payment: PaymentRow = {
   draft_id: null, requester_user_id: 'demo-001', designated_approver_id: 'demo-002', has_quote: true,
@@ -22,6 +26,7 @@ const data: PaymentResults = {
 const props = {
   onOpen: jest.fn(),
   onApproval: jest.fn(),
+  token: 'session', onIngested: jest.fn(), onAccessDenied: jest.fn(),
   user: { user_id: 'demo-003', email: 'admin@example.test', role: 'admin', company_name: 'Atlas Comércio' },
   refreshing: false, onRefresh: jest.fn(), onLogout: jest.fn(), filters: { tab: 'overview' }, data,
 } as const;
@@ -57,14 +62,25 @@ test.each([
   { reason: 'admin', user: { ...operator, role: 'admin' }, batch_id: null },
   { reason: 'approver', user: { ...operator, role: 'approver' }, batch_id: null },
   { reason: 'other requester', user: { ...operator, user_id: 'demo-002' }, batch_id: null },
-  { reason: 'batch member', user: operator, batch_id: 'weekly-1' },
+  { reason: 'other operator’s batch', user: { ...operator, user_id: 'other' }, batch_id: 'weekly-1' },
 ] as const)('$reason cannot open drafts or submitted payments', async ({ user, batch_id }) => {
   const payments = [submitted, draft].map(row => ({ ...row, batch_id }));
   await render(<Payments {...props} user={user} data={{ ...data, payments }} onFilters={jest.fn()} />);
   await press(/^Papelaria,/);
   await press(/^Livraria,/);
   expect(screen.queryByRole('button', { name: /Open draft|View status/ })).toBeNull();
-  if (user.role !== 'operator') expect(screen.queryByRole('button', { name: 'New payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'View batch' })).toBeNull();
+  if (user.role !== 'operator') expect(screen.queryByRole('button', { name: /New payment|Auto-ingest/ })).toBeNull();
+});
+
+test('the requester opens an entire run instead of acting on an individual batch member', async () => {
+  const onApproval = jest.fn();
+  await render(<Payments {...props} user={operator} onApproval={onApproval} onFilters={jest.fn()} />);
+  expect(await screen.findByRole('button', { name: 'Auto-ingest' })).toBeEnabled();
+  await press(/^Papelaria,/);
+  await press('View batch');
+  expect(onApproval.mock.calls).toEqual([[{ kind: 'batch', id: 'weekly-1' }, data.workspace_id]]);
+  expect(screen.queryByRole('button', { name: /Open draft|View status/ })).toBeNull();
 });
 
 test('an assigned approver reopens the parent batch, never a member, or the assigned single only', async () => {

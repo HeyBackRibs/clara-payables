@@ -159,7 +159,20 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
   **Done** to acknowledge the credit before starting another one.
 - **Payments** lists all, pending or draft payments. Search by supplier or
   document, filter by status or inclusive due dates and tap a row for details.
-  Use **Auto-ingest** in the web workspace on port 8003 to populate the list.
+  As Operator, **Auto-ingest** adds 5–10 unpaid sample drafts to the current
+  São Paulo week. **Done** acknowledges the receipt. If interrupted, check
+  the saved request or retry that same ID, not a second import.
+- **Weekly** is for operators. Choose the week, check exclusions, select
+  eligible boletos and set one payment date. **Review** saves the itemized
+  quotes, not an authorization. If a quote is missing, remove or correct the
+  affected item and review again. Future dates are previews unless scheduling
+  is enabled. With execution enabled, use **View batch → Submit batch → Use
+  mock code → Confirm**. Under the default policy the batch goes to Tasks;
+  automatic approval can release it immediately. **Recover submission**
+  reads an interrupted result without sending again. From **Payments**,
+  expand a member and choose **View batch** to check status, cancel eligible
+  work or **Review failed items**. A retry needs fresh consent and excludes
+  paid and uncertain items.
 - **Tasks** appears only for the Approver. Open an assigned payment or batch
   and check the requester, dates, charges and total. **Reject** requires a
   reason and **Confirm rejection**. To approve, request your own code.
@@ -200,6 +213,9 @@ Auto-filled boleto for approval without a debit. On a fresh one-approver
 demo with `--enable-execution`, `maestro test maestro/approvals.yaml` runs
 that submission, abandons the approver’s code, rejects the request and
 reopens the result from Payments.
+On another fresh one-approver demo with `--enable-execution`, run
+`maestro test maestro/weekly.yaml` to ingest drafts, submit one weekly
+batch and reject it as a separate signer without debiting the account.
 
 For the Account and Payments journey, start a fresh `mobile-demo` with
 execution **off**. Before adding any drafts, load the fixed dashboard from
