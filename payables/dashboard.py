@@ -94,6 +94,7 @@ def payments(
     rail: str,
     due_from: date | None,
     due_to: date | None,
+    limit: int | None = None,
 ) -> dict:
     document = q.translate(_DOCUMENT_FORMAT)
     params = {
@@ -107,6 +108,7 @@ def payments(
         "rail": rail,
         "start": due_from,
         "end": due_to,
+        "limit": limit,
     }
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -141,6 +143,7 @@ def payments(
                 + """
                   AND (%(tab_status)s = '' OR p.display_status = %(tab_status)s)
                 ORDER BY b.due_date, p.payment_id
+                LIMIT %(limit)s
                 """,
                 params,
             )

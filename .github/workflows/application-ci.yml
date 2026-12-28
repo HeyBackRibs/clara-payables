@@ -45,7 +45,8 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-fund --no-audit
           npm run typecheck
-          npm test -- --ci
+          npm test -- --ci --preset jest-expo/ios
+          npm test -- --ci --preset jest-expo/android
       - name: Check Python, JavaScript, financial invariants and all application tests
         env:
           PAYABLES_PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml

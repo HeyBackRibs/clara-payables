@@ -80,6 +80,15 @@ def _workspace(dsn, *, role=None, writing=False):
         yield conn
 
 
+def _format_payments(result):
+    for row in result["payments"]:
+        row["amount_centavos"] = str(row["amount_centavos"])
+        row["due_date"] = row["due_date"].isoformat()
+    for key in ("sent", "pending"):
+        result[f"{key}_centavos"] = str(result.pop(key))
+    return result
+
+
 def register(app, dsn, batch):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
 
@@ -152,6 +161,34 @@ def register(app, dsn, batch):
             row["created_at_sp"] = row["created_at_sp"].isoformat()
         return {**{k: str(v) for k, v in funds.items()}, "entries": entries}
 
+    @api.post("/dashboard")
+    def snapshot():
+        form = _fields()
+        if form:
+            abort(400)
+        filters = dashboard.payment_filters(form, "overview")
+        with _workspace(dsn) as conn:
+            funds = balances.balance(conn, COMPANY)
+            result = dashboard.payments(conn, COMPANY, limit=3, **filters)
+        _format_payments(result)
+        fields = (
+            "payment_id",
+            "payee_name",
+            "amount_centavos",
+            "due_date",
+            "status",
+            "schedule_paused",
+        )
+        return {
+            "account": {k: str(v) for k, v in funds.items()},
+            "payments": {
+                "counts": result["counts"],
+                "sent_centavos": result["sent_centavos"],
+                "pending_centavos": result["pending_centavos"],
+                "payments": [{k: row[k] for k in fields} for row in result["payments"]],
+            },
+        }
+
     @api.post("/payments/search")
     def search():
         form = _fields()
@@ -160,12 +197,7 @@ def register(app, dsn, batch):
         filters = dashboard.payment_filters(form, form.get("tab", "overview"))
         with _workspace(dsn) as conn:
             result = dashboard.payments(conn, COMPANY, **filters)
-        for row in result["payments"]:
-            row["amount_centavos"] = str(row["amount_centavos"])
-            row["due_date"] = row["due_date"].isoformat()
-        for key in ("sent", "pending"):
-            result[f"{key}_centavos"] = str(result.pop(key))
-        return result
+        return _format_payments(result)
 
     @api.get("/approvals")
     def approvals():

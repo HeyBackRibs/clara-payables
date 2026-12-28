@@ -130,8 +130,10 @@ workspace on port 8003, then pull down or tap **Refresh** in the app.
 **Sign out** before trying another role. The two clients share simulated
 records, not login sessions. No native approval or payment actions yet.
 
-Run `npm run typecheck` and `npm test` inside `mobile/` for the mobile checks.
-The hosted application workflow runs both alongside the web checks.
+Inside `mobile/`, run `npm run typecheck`, `npm test -- --preset jest-expo/ios`
+and `npm test -- --preset jest-expo/android`. The hosted application workflow
+runs both presets. With a local build installed and the API running, use
+`maestro test maestro/home.yaml` to check the two-role journey.
 
 ## Explore payments and the account
 

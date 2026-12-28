@@ -107,7 +107,7 @@ export async function signIn(token: string, credentials: Credentials): Promise<S
   const { role, email, password } = credentials;
   const data = await request('/login', undefined, token, { role, email, password });
   const actor = user(data.user);
-  valid(actor.role === role);
+  valid(actor.role === role && actor.email === email.trim());
   return { csrf_token: text(data.csrf_token), user: actor };
 }
 
@@ -129,29 +129,31 @@ function count(value: unknown): number {
 function payment(value: unknown) {
   const row = object(value);
   const due_date = text(row.due_date);
-  valid(row.schedule_paused === undefined || typeof row.schedule_paused === 'boolean');
-  valid(/^\d{4}-\d{2}-\d{2}$/.test(due_date) &&
-    new Date(due_date).toISOString().slice(0, 10) === due_date);
+  valid(typeof row.schedule_paused === 'boolean');
+  const date = new Date(due_date);
+  valid(/^\d{4}-\d{2}-\d{2}$/.test(due_date) && Number.isFinite(date.getTime()) &&
+    date.toISOString().slice(0, 10) === due_date);
   return {
     payment_id: text(row.payment_id),
     payee_name: row.payee_name === null ? null : text(row.payee_name),
     status: text(row.status),
-    ...(row.schedule_paused === undefined ? {} : { schedule_paused: row.schedule_paused }),
+    schedule_paused: row.schedule_paused,
     amount_centavos: cents(row.amount_centavos),
     due_date,
   };
 }
 
 export async function getDashboard(token: string, signal: AbortSignal): Promise<Dashboard> {
-  const funds = await request('/account', signal);
+  const data = await request('/dashboard', signal, token);
+  const funds = object(data.account);
   const posted = cents(funds.posted_balance_centavos);
   const available = cents(funds.available_balance_centavos);
   const holds = cents(funds.active_holds_centavos);
   valid(BigInt(posted) === BigInt(available) + BigInt(holds));
 
-  const result = await request('/payments/search', signal, token);
+  const result = object(data.payments);
   const counts = object(result.counts);
-  valid(Array.isArray(result.payments));
+  valid(Array.isArray(result.payments) && result.payments.length <= 3);
   return {
     account: {
       posted_balance_centavos: posted,

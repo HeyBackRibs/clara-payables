@@ -38,6 +38,8 @@ Use existing decision locks, receipts and reservation transactions. Only the win
 
 ### Other available routes
 
+Home uses `POST /dashboard {}`. A single repeatable-read transaction returns `account` balances and the `payments` summary. Counts and totals cover the workspace. The list contains up to three rows ordered by printed due date, then payment ID, ascending. Never combine separate account and search responses to render Home.
+
 - `GET /account`: posted, held and available centavos plus `entries`. `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
 - Operator only: `POST /demo/ingest` and `POST /demo/fund` each take one UUIDv4 `request_id`. On success, return `request_id`, `action`, `applied:true` and either `draft_count` or `amount_centavos`. Identical replays return `already_applied:true` instead of a new result. `GET /requests/{request_id}` returns the owning operator's `request_id`, `action` and `applied:true`, not the original random amount. Read the ledger for the credit.
 

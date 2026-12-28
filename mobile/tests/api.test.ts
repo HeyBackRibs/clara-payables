@@ -29,8 +29,8 @@ afterEach(() => {
 });
 
 test('uses the cookie jar and the current CSRF token on every POST', async () => {
-  const credentials = { role: 'approver', email: 'approver@clara.test', password: 'demo' } as const;
-  const user = { user_id: 'id', role: credentials.role, email: credentials.email, company_name: 'Atlas' };
+  const credentials = { role: 'approver', email: ' approver@clara.test ', password: 'demo' } as const;
+  const user = { user_id: 'id', role: credentials.role, email: 'approver@clara.test', company_name: 'Atlas' };
   const fetch = jest.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(json({ csrf_token: 'after', user }))
     .mockResolvedValueOnce(json({ user: null }));
@@ -50,14 +50,23 @@ test('uses the cookie jar and the current CSRF token on every POST', async () =>
   ]);
 });
 
-test('preserves exact centavos and pause state without caching unneeded details', async () => {
-  const fetch = jest.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(json({ ...account, entries: [] }))
-    .mockResolvedValueOnce(json({ ...payments, payments: [{ ...row, payee_document: '123' }] }));
+test('rejects a different actor with the selected role', async () => {
+  const credentials = { role: 'approver', email: 'approver@clara.test', password: 'demo' } as const;
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    csrf_token: 'after',
+    user: { user_id: 'id', role: credentials.role, email: 'other@clara.test', company_name: 'Atlas' },
+  }));
+  await expect(signIn('before', credentials)).rejects.toThrow(TypeError);
+});
+
+test('loads one snapshot with exact centavos and pause state without caching unneeded details', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    account: { ...account, entries: [] },
+    payments: { ...payments, payments: [{ ...row, payee_document: '123' }] },
+  }));
   await expect(getDashboard('current', new AbortController().signal)).resolves.toEqual({ account, payments });
   expect(fetch.mock.calls).toEqual([
-    [`${base}/account`, expect.objectContaining({ method: 'GET', credentials: 'include' })],
-    [`${base}/payments/search`, expect.objectContaining({
+    [`${base}/dashboard`, expect.objectContaining({
       method: 'POST', credentials: 'include', body: '{}',
       headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'current' },
     })],
@@ -71,27 +80,27 @@ test.each([
   { payments: [{ ...row, amount_centavos: '1e3' }] },
   { payments: [{ ...row, due_date: '2026-02-30' }] },
   { payments: [{ ...row, schedule_paused: 'false' }] },
-])('rejects the whole dashboard on malformed search data: %j', async (invalid) => {
-  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(account))
-    .mockResolvedValueOnce(json({ ...payments, ...invalid }));
+  { payments: [{ ...row, schedule_paused: undefined }] },
+  { payments: [row, row, row, row] },
+])('rejects the whole dashboard on malformed payment data: %j', async (invalid) => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ account, payments: { ...payments, ...invalid } }));
   await expect(getDashboard('token', new AbortController().signal)).rejects.toThrow(TypeError);
 });
 
-test('rejects an inconsistent account before requesting payments', async () => {
+test('rejects the whole dashboard on inconsistent account balances', async () => {
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
-    ...account, posted_balance_centavos: '9007199254760992',
+    account: { ...account, posted_balance_centavos: '9007199254760992' }, payments,
   }));
   await expect(getDashboard('token', new AbortController().signal)).rejects.toThrow(TypeError);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-test.each([401, 403])('propagates revocation (%i) without retrying or exposing server text', async (status) => {
-  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(account))
-    .mockResolvedValueOnce(json({ message: 'private' }, status));
+test.each([401, 403, 500])('propagates dashboard errors (%i) without retrying or exposing server text', async (status) => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ message: 'private' }, status));
   const result = getDashboard('token', new AbortController().signal);
   await expect(result).rejects.toBeInstanceOf(ApiError);
   await expect(result).rejects.toMatchObject({ status, message: expect.not.stringContaining('private') });
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test('rejects HTML and incomplete session bootstrap data', async () => {

@@ -50,6 +50,62 @@ test('a failed sign-in stays on the form; sign-out hides balances even when the 
   expect(screen.getByLabelText('Password')).toHaveDisplayValue('');
 });
 
+test.each([
+  { ...signedIn.user, role: 'admin' as const },
+  { ...signedIn.user, email: 'another@clara.test' },
+])('a different actor after an interrupted login stays behind sign-out', async user => {
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(guest).mockResolvedValueOnce({ ...signedIn, user }).mockResolvedValue(guest);
+  const submit = jest.spyOn(api, 'signIn').mockRejectedValue(new TypeError('unexpected identity'));
+  const load = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
+  await open();
+  await press('Operator');
+  await press('Sign in');
+  expect(await screen.findByText(/does not match your selection/)).toBeVisible();
+  expect(screen.queryByText('Atlas Comércio')).toBeNull();
+  expect(load).not.toHaveBeenCalled();
+  expect(submit).toHaveBeenCalledTimes(1);
+  await press('Sign out');
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
+});
+
+test('a lost login response that committed leaves no stale error after expiry', async () => {
+  const events = jest.spyOn(AppState, 'addEventListener');
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(guest).mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
+  const submit = jest.spyOn(api, 'signIn').mockRejectedValue(new TypeError('disconnected'));
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  await open();
+  await press('Operator');
+  await press('Sign in');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  await act(async () => {
+    for (const [type, notify] of events.mock.calls) if (type === 'change') notify('active');
+  });
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+test('a lost login response without a session reports failure and does not replay', async () => {
+  jest.spyOn(api, 'getSession').mockResolvedValue(guest);
+  const submit = jest.spyOn(api, 'signIn').mockRejectedValue(new TypeError('disconnected'));
+  await open();
+  await press('Operator');
+  await press('Sign in');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Sign-in interrupted/);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+test('retry explicitly reloads account data after immediate same-user revalidation', async () => {
+  const check = jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  const read = jest.spyOn(api, 'getDashboard').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(overview);
+  await open();
+  await press('Try again');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
 test('a dashboard arriving after logout cannot reappear', async () => {
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
