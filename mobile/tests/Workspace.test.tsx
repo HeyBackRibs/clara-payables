@@ -26,7 +26,22 @@ async function press(name: string) {
   await fireEvent.press(button);
 }
 
-afterEach(() => { jest.restoreAllMocks(); });
+function watchAppState() {
+  const events = jest.spyOn(AppState, 'addEventListener');
+  return async (state: 'background' | 'active') => {
+    AppState.currentState = state;
+    await act(async () => {
+      for (const [type, notify] of events.mock.calls) if (type === 'change') notify(state);
+    });
+  };
+}
+
+const initialState = AppState.currentState;
+beforeEach(() => { AppState.currentState = 'active'; });
+afterEach(() => {
+  AppState.currentState = initialState;
+  jest.restoreAllMocks();
+});
 
 test('a failed sign-in stays on the form; sign-out hides balances even when the server is unreachable', async () => {
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(guest).mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
@@ -70,7 +85,7 @@ test.each([
 });
 
 test('a lost login response that committed leaves no stale error after expiry', async () => {
-  const events = jest.spyOn(AppState, 'addEventListener');
+  const changeState = watchAppState();
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(guest).mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   const submit = jest.spyOn(api, 'signIn').mockRejectedValue(new TypeError('disconnected'));
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
@@ -78,9 +93,7 @@ test('a lost login response that committed leaves no stale error after expiry', 
   await press('Operator');
   await press('Sign in');
   expect(await screen.findByText('Atlas Comércio')).toBeVisible();
-  await act(async () => {
-    for (const [type, notify] of events.mock.calls) if (type === 'change') notify('active');
-  });
+  await changeState('active');
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
   expect(screen.queryByRole('alert')).toBeNull();
   expect(submit).toHaveBeenCalledTimes(1);
@@ -96,14 +109,18 @@ test('a lost login response without a session reports failure and does not repla
   expect(submit).toHaveBeenCalledTimes(1);
 });
 
-test('retry explicitly reloads account data after immediate same-user revalidation', async () => {
-  const check = jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
-  const read = jest.spyOn(api, 'getDashboard').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(overview);
+test.each([
+  { reason: 'offline', error: new Error('offline'), session: signedIn },
+  { reason: '403', error: new api.ApiError(403), session: { ...signedIn, csrf_token: 'rotated' } },
+])('retry after $reason reloads once with the revalidated same-user token', async ({ error, session }) => {
+  const check = jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(session);
+  const read = jest.spyOn(api, 'getDashboard').mockRejectedValueOnce(error).mockResolvedValue(overview);
   await open();
   await press('Try again');
   expect(await screen.findByText('Atlas Comércio')).toBeVisible();
   expect(check).toHaveBeenCalledTimes(2);
   expect(read).toHaveBeenCalledTimes(2);
+  expect(read.mock.calls[1][0]).toBe(session.csrf_token);
 });
 
 test('a dashboard arriving after logout cannot reappear', async () => {
@@ -120,17 +137,52 @@ test('a dashboard arriving after logout cannot reappear', async () => {
   expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled();
 });
 
+test('an inactive launch keeps a restored session paused until activation', async () => {
+  AppState.currentState = 'inactive';
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  const load = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  await open();
+  expect(await screen.findByText('Demo paused')).toBeVisible();
+  expect(screen.queryByText('Atlas Comércio')).toBeNull();
+  expect(load).not.toHaveBeenCalled();
+  await changeState('active');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  expect(load).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { ...signedIn.user, user_id: 'demo-002' },
+  { ...signedIn.user, role: 'admin' as const },
+])('resume blocks a changed restored actor ($user_id, $role) until sign-out', async user => {
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValueOnce({ ...signedIn, user }).mockResolvedValue(guest);
+  const load = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  const signOut = jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
+  await open();
+  await press('Show amounts');
+  await changeState('background');
+  await changeState('active');
+  expect(await screen.findByText(/does not match your selection/)).toBeVisible();
+  expect(screen.queryByText('Atlas Comércio')).toBeNull();
+  expect(screen.queryByText(/R\$/)).toBeNull();
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(signOut).not.toHaveBeenCalled();
+  await press('Sign out');
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
+  expect(signOut).toHaveBeenCalledTimes(1);
+});
+
 test('resume revalidates the signed-in identity before showing any cached balance', async () => {
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
-  const event = jest.spyOn(AppState, 'addEventListener');
+  const changeState = watchAppState();
   await open();
   await press('Show amounts');
-  const listeners = event.mock.calls.filter(([type]) => type === 'change');
-  await act(async () => { for (const [, notify] of listeners) notify('background'); });
+  await changeState('background');
   expect(screen.getByText('Demo paused')).toBeVisible();
   expect(screen.queryByText(/R\$/)).toBeNull();
-  await act(async () => { for (const [, notify] of listeners) notify('active'); });
+  await changeState('active');
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
   expect(screen.queryByText('Atlas Comércio')).toBeNull();
 });

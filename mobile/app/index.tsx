@@ -3,13 +3,20 @@ import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, Pressable, StyleSheet, Text } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ApiError, getDashboard, getSession, signIn, signOut, type Credentials } from '../src/api';
+import { ApiError, getDashboard, getSession, signIn, signOut, type Credentials, type Session, type User } from '../src/api';
 import { Home } from '../src/Home';
 import { SignIn } from '../src/SignIn';
 import { colors, space } from '../src/theme';
 
 const sessionKey = ['session'] as const;
 const dashboardKey = ['dashboard'] as const;
+
+type Identity = Pick<User, 'role' | 'email'> & { user_id?: string };
+
+function matches(expected: Identity, user: User) {
+  return expected.role === user.role && expected.email === user.email &&
+    (expected.user_id === undefined || expected.user_id === user.user_id);
+}
 
 function Notice({ message, retry, logout }: {
   message: string;
@@ -37,10 +44,10 @@ function Notice({ message, retry, logout }: {
 
 export default function Workspace() {
   const cache = useQueryClient();
-  const [active, setActive] = useState(AppState.currentState !== 'background');
+  const [active, setActive] = useState(AppState.currentState === 'active');
   const [busy, setBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [expected, setExpected] = useState<Pick<Credentials, 'role' | 'email'> | null>(null);
+  const [expected, setExpected] = useState<Identity | null>(null);
   const [leaving, setLeaving] = useState(false);
   const changingSession = useRef(false);
   const session = useQuery({
@@ -50,11 +57,24 @@ export default function Workspace() {
   });
   const current = session.data;
   const user = current?.user;
-  const mismatch = !!(user && expected && (user.role !== expected.role || user.email !== expected.email));
+  const mismatch = !!(user && expected && !matches(expected, user));
+  const verified = !busy && !session.isFetching && !session.isError;
+
+  useEffect(() => {
+    if (!verified) return;
+    if (user === null) setExpected(null);
+    else if (user && !mismatch && !expected?.user_id) setExpected(user);
+  }, [verified, user, mismatch, expected]);
+
   const dashboard = useQuery({
     queryKey: [...dashboardKey, user?.user_id, user?.role],
-    queryFn: current?.user ? ({ signal }) => getDashboard(current.csrf_token, signal) : skipToken,
-    enabled: !!user && !mismatch && active && !leaving && !session.isFetching && !session.isError,
+    queryFn: user ? ({ signal }) => {
+      // Revalidation can rotate the token before React observes the session update.
+      const latest = cache.getQueryData<Session>(sessionKey);
+      if (!latest?.user || !matches(user, latest.user)) throw new ApiError(401);
+      return getDashboard(latest.csrf_token, signal);
+    } : skipToken,
+    enabled: !!user && !!expected?.user_id && !mismatch && active && !leaving && verified,
   });
 
   useEffect(() => {
@@ -109,8 +129,7 @@ export default function Workspace() {
   async function retryAccount() {
     const result = await session.refetch();
     const actor = result.data?.user;
-    if (!result.isError && actor && actor.user_id === user?.user_id &&
-        actor.role === user.role && actor.email === user.email && !changingSession.current) {
+    if (!result.isError && actor && user && matches(user, actor) && !changingSession.current) {
       // React may batch the revalidation notifications, so don't rely on enabled toggling.
       await cache.invalidateQueries({ queryKey: dashboardKey }, { cancelRefetch: false });
     }
@@ -139,7 +158,7 @@ export default function Workspace() {
     return <Notice message={expired ? 'Your session changed. Check access again.' : 'Account data is unavailable. Check the demo connection.'}
       retry={retryAccount} logout={logout} />;
   }
-  if (!dashboard.data) return <Notice message="Loading account…" />;
+  if (!expected?.user_id || !dashboard.data) return <Notice message="Loading account…" />;
   return <Home user={current.user} data={dashboard.data} refreshing={dashboard.isFetching}
     onRefresh={() => void dashboard.refetch()} onLogout={logout} />;
 }
