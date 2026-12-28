@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from uuid import uuid4
 
-from flask import Blueprint, abort, request, session
+from flask import Blueprint, abort, g, request, session
 from psycopg.rows import dict_row
 from werkzeug.datastructures import MultiDict
 from werkzeug.exceptions import HTTPException
@@ -93,6 +93,17 @@ def _format_payments(result):
     return result
 
 
+def _with_viewer(result):
+    # The designated signer is not necessarily the person reading a batch.
+    if isinstance(result, dict):
+        result.update(
+            viewer_user_id=session["user_id"],
+            viewer_role=session["role"],
+            viewer_email=session["email"],
+        )
+    return result
+
+
 def register(app, dsn, batch, draft, approval):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
     workspace_id = uuid4().hex
@@ -102,10 +113,16 @@ def register(app, dsn, batch, draft, approval):
         # Routing failures (404/405) have no blueprint yet.
         if not request.path.startswith(_PREFIX + "/"):
             return exc
-        return {
-            "error": HTTPStatus(exc.code).name,
-            "message": exc.description,
-        }, exc.code
+        error = HTTPStatus(exc.code).name
+        if (
+            exc.code in (401, 403)
+            and request.endpoint in ("mobile.payment_batch", "mobile.payment_command")
+            and request.view_args["operation"] in ("confirm", "reject")
+            and not g.get("decision_started")
+        ):
+            # A denial on the post-dispatch read is not evidence of non-payment.
+            error = "DECISION_NOT_STARTED"
+        return {"error": error, "message": exc.description}, exc.code
 
     @api.before_request
     def guard():
@@ -237,7 +254,10 @@ def register(app, dsn, batch, draft, approval):
     )
     def payment_command(payment_id, operation):
         form = _fields() if request.method == "POST" else MultiDict()
+        g.decision_started = True
         result = approval(payment_id, operation, form=form)
+        if operation in ("approval", "code") and session.get("role") == "approver":
+            return _with_viewer(result)
         if not isinstance(result, dict) or "schedule_paused" in result:
             return result
         # Dispatch commits separately. Recheck the actor before returning its outcome.
@@ -309,7 +329,8 @@ def register(app, dsn, batch, draft, approval):
     )
     def payment_batch(batch_id, operation):
         form = _fields() if request.method == "POST" else None
-        return batch(batch_id, operation, form=form)
+        g.decision_started = True
+        return _with_viewer(batch(batch_id, operation, form=form))
 
     @api.post("/demo/<any(ingest,fund):action>")
     def demo_action(action):

@@ -17,13 +17,18 @@ def mobile(mobile_client):
     return mobile_client, login(mobile_client, "approver")
 
 
-def _code(mobile, path, now):
+def _issue_code(mobile, path, now):
     client, headers = mobile
     response = client.post(f"{path}/code", headers=headers, json={"action": "approve"})
     assert response.status_code == 200, response.text
     data = response.json
     assert data["expires_at_sp"] == (now + timedelta(seconds=120)).isoformat()
     assert len(data["mock_code"]) == 5 and data["mock_code"].isdigit()
+    return data
+
+
+def _code(mobile, path, now):
+    data = _issue_code(mobile, path, now)
     return {
         "action": "approve",
         "challenge_id": data["challenge_id"],
@@ -233,11 +238,16 @@ def test_only_a_definitive_refusal_releases_funds(run, mobile, db, sends, late):
 
 
 @pytest.mark.parametrize(
-    "day,fine,interest,total",
-    [(28, "0", "0", "10001"), (29, "200", "10", "10211")],
+    "day,effective_due,fine,interest,total",
+    [
+        (23, "2026-12-26", "0", "0", "10001"),
+        (24, "2026-12-26", "0", "0", "10001"),
+        (28, "2026-12-28", "0", "0", "10001"),
+        (29, "2026-12-28", "200", "10", "10211"),
+    ],
 )
 def test_mobile_batch_distinguishes_grace_from_interest_start(
-    run, mobile, sends, day, fine, interest, total
+    run, mobile, sends, day, effective_due, fine, interest, total
 ):
     run.now = run.now.replace(day=day)
     draft = run.post("/drafts").json["draft_id"]
@@ -248,15 +258,18 @@ def test_mobile_batch_distinguishes_grace_from_interest_start(
     bid = run.review([saved["bill_id"]], requested=requested)
     assert run.confirm(bid, run.code(bid)).json["status"] == "PENDING_APPROVAL"
     client, _ = mobile
-    detail = client.get(f"{API}/batches/{bid}").json
-    (item,) = detail["items"]
-    assert detail["effective_settlement_date"] == requested
-    assert item["due_date"] == "2026-12-26"
-    assert item["effective_due_date"] == "2026-12-28"
-    assert item["principal_centavos"] == "10001"
-    assert item["fine_centavos"] == fine
-    assert item["interest_centavos"] == interest
-    assert item["amount_centavos"] == detail["total_centavos"] == total
+    path = f"{API}/batches/{bid}"
+    review = client.get(path)
+    assert review.status_code == 200, review.text
+    for detail in (review.json, _issue_code(mobile, path, run.now)):
+        (item,) = detail["items"]
+        assert detail["effective_settlement_date"] == requested
+        assert item["due_date"] == "2026-12-26"
+        assert item["effective_due_date"] == effective_due
+        assert item["principal_centavos"] == "10001"
+        assert item["fine_centavos"] == fine
+        assert item["interest_centavos"] == interest
+        assert item["amount_centavos"] == detail["total_centavos"] == total
     assert not sends
 
 
@@ -300,9 +313,20 @@ def test_only_assigned_signer_can_decide_boleto_batch(run, mobile, db, sends):
     client, headers = mobile
     path = f"{API}/batches/{bid}"
     form = _code(mobile, path, run.now)
+
+    def assert_viewer(viewer, role):
+        response = viewer.get(path)
+        assert response.status_code == 200, response.text
+        detail = response.json
+        assert detail["approver_email"] == DEMO_USERS["approver"][1]
+        assert detail["viewer_role"] == role
+        assert (detail["viewer_user_id"], detail["viewer_email"]) == DEMO_USERS[role]
+
+    assert_viewer(client, "approver")
     for role in ("operator", "admin"):
         peer = client.application.test_client()
         other = login(peer, role)
+        assert_viewer(peer, role)
         for operation, body in (
             ("code", {"action": "approve"}),
             ("confirm", form),

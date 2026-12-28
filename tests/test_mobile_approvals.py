@@ -3,6 +3,7 @@ from datetime import timedelta
 from functools import partial
 
 import pytest
+from flask import request, request_finished
 
 from payables.scheduler import run_due
 from tests import test_mobile_submit as submission
@@ -51,6 +52,9 @@ def _code(client, headers, quote, *, scheduled=False, enabled=True):
     assert detail["execution_enabled"] is enabled
     assert detail["quote_id"] == quote["quote_id"]
     assert detail["approver_email"] == "approver@clara.test"
+    assert detail["viewer_user_id"] == "demo-002"
+    assert detail["viewer_email"] == "approver@clara.test"
+    assert detail["viewer_role"] == "approver"
     assert detail["requested_date"] == detail["settlement_date"] == "2026-12-24"
     parts = ("principal", "fine", "interest", "amount")
     amounts = [detail[f"{k}_centavos"] for k in parts]
@@ -179,6 +183,88 @@ def test_approval_without_immediate_dispatch(
         {"payment_id": pid, "approver_user_id": "demo-002", "approval_latency_ms": 0}
     ]
     assert not _events(db, "ap_payment_execution_attempted")
+    assert sends == []
+    submission._unreserved(db)
+
+
+@pytest.mark.parametrize(
+    "scheduled,error", [(False, "STALE_OTP"), (True, "REVIEW_REQUIRED")]
+)
+def test_enabling_execution_invalidates_mobile_approval(
+    client, db, database_url, sends, scheduled, error
+):
+    _, quote, _ = _pending(client, db, scheduled=scheduled)
+    pid = quote["payment_id"]
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+    db.commit()
+    headers = login(client, "approver")
+    approve = _code(client, headers, quote, scheduled=scheduled, enabled=False)
+    before = submission._state(db)
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+    db.commit()
+
+    denied = client.post(f"{API}/payments/{pid}/confirm", headers=headers, json=approve)
+    assert (denied.status_code, denied.json["error"]) == (409, error)
+    assert db.execute(
+        """SELECT action, ap_payment_execution_enabled, accepted, rejection_code
+           FROM boundary_audit_logs WHERE payment_id=%s AND actor_user_id='demo-002'
+             AND action IN ('approve_code', 'approve_confirm', 'reserve') ORDER BY action""",
+        (pid,),
+    ).fetchall() == [
+        ("approve_code", False, True, None),
+        ("approve_confirm", True, False, error),
+    ]
+    if scheduled:
+        run_due(database_url, clock=lambda: MORNING)
+    submission._status(client, pid, "PENDING_APPROVAL", paused=scheduled)
+    assert submission._state(db) == before
+    assert not _events(db, "ap_payment_approved")
+    assert sends == []
+    submission._unreserved(db)
+
+
+def test_access_lost_after_dispatch_does_not_report_an_unsent_decision(
+    client, pending, db, sends
+):
+    _, quote, submit = pending
+    headers = login(client, "approver")
+    approve = _code(client, headers, quote)
+
+    def revoke(sender, **kwargs):
+        if request.path == "/mock-registry/boletos/pay":
+            db.execute(
+                "UPDATE users SET email='new@clara.test' WHERE user_id='demo-002'"
+            )
+            db.commit()
+
+    with request_finished.connected_to(revoke):
+        response = client.post(
+            f"{API}/payments/{quote['payment_id']}/confirm",
+            headers=headers,
+            json=approve,
+        )
+    assert (response.status_code, response.json["error"]) == (401, "UNAUTHORIZED")
+    assert sends == [10210]
+    submission._paid(db, quote, submit, approve, origin="web")
+
+
+def test_assigned_approver_cannot_cancel(client, pending, db, sends):
+    _, quote, _ = pending
+    pid = quote["payment_id"]
+    headers = login(client, "approver")
+    _code(client, headers, quote)
+    before = submission._state(db)
+    challenge = db.execute("SELECT * FROM payment_otp").fetchall()
+
+    denied = client.post(f"{API}/payments/{pid}/cancel", headers=headers, json={})
+    assert (denied.status_code, denied.json["error"]) == (403, "FORBIDDEN")
+    assert db.execute(
+        """SELECT accepted, rejection_code FROM boundary_audit_logs
+           WHERE payment_id=%s AND actor_user_id='demo-002' AND action='payment_cancel'""",
+        (pid,),
+    ).fetchall() == [(False, "FORBIDDEN")]
+    assert db.execute("SELECT * FROM payment_otp").fetchall() == challenge
+    assert submission._state(db) == before
     assert sends == []
     submission._unreserved(db)
 

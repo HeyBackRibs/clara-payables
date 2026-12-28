@@ -11,6 +11,7 @@ const item: ApprovalItem = {
 const second = { ...item, id: 'box', payee_name: 'Embalagens', payee_document: '111.222.333-44',
   principal_centavos: '9790', fine_centavos: '0', interest_centavos: '0', amount_centavos: '9790' };
 const batch: ApprovalDetail = {
+  viewer_user_id: 'signer-1', viewer_email: 'ana@example.test', viewer_role: 'approver',
   kind: 'batch', id: 'batch-1', requester_email: 'operator@example.test', approver_email: 'ana@example.test',
   requested_date: '2026-12-20', effective_settlement_date: '2026-12-21', total_centavos: '20000', paid_centavos: null,
   status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: true, schedule_paused: false,

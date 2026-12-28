@@ -505,6 +505,7 @@ const inbox = {
   workspace_id: accountData.workspace_id, signer_user_id: signer.user.user_id, signer_email: signer.user.email, approvals: [task],
 };
 const pending: api.ApprovalDetail = {
+  viewer_user_id: signer.user.user_id, viewer_role: signer.user.role, viewer_email: signer.user.email,
   ...task, approver_email: signer.user.email, requested_date: '2026-12-24', paid_centavos: null, quote_id: null,
   status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: false, schedule_paused: false,
   is_scheduled: false, locked: false, invalidated: false,
@@ -551,6 +552,72 @@ test.each([{ signer_user_id: 'another' }, { signer_email: 'backup@clara.test' }]
     expect(SecureStore.getItemAsync).not.toHaveBeenCalled();
   },
 );
+
+test.each([
+  { viewer_role: 'admin' as const, viewer_user_id: 'admin', viewer_email: 'admin@clara.test' },
+  { viewer_role: 'operator' as const, viewer_user_id: 'demo-001', viewer_email: preset.email },
+  { viewer_user_id: 'backup' }, { viewer_email: 'backup@clara.test' },
+])('blocks an authorized batch read from a different viewer: %j', async changed => {
+  mockPendingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signer);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getApprovals').mockResolvedValue(inbox);
+  jest.spyOn(api, 'getApproval').mockResolvedValue({ ...pending, ...changed });
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Tasks' }));
+  await fireEvent.press(await screen.findByTestId('task-batch-run-1'));
+  expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+  expect(screen.queryByText('Papelaria')).toBeNull();
+  expect(screen.queryByText('Approve batch')).toBeNull();
+  expect(SecureStore.getItemAsync).toHaveBeenCalledTimes(1); // Inbox only.
+  expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+});
+
+test.each([401, 403])('a pre-handler %i releases a new decision so another can proceed after sign-in', async status => {
+  const { saved } = await reviewTask();
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new api.ApiError(status, 'DECISION_NOT_STARTED'));
+  await press('Approve batch');
+  await press('Use mock code');
+  await press('Confirm');
+  await screen.findByText('Your session changed. Check access again.');
+  expect(saved.size).toBe(0);
+  const other = { ...task, id: 'run-2' };
+  jest.mocked(api.getSession).mockResolvedValueOnce({ ...guest, presets: { ...guest.presets,
+    approver: { ...preset, email: signer.user.email } } });
+  jest.spyOn(api, 'signIn').mockResolvedValue({ ...signer, csrf_token: 'new-token' });
+  jest.mocked(api.getApprovals).mockResolvedValue({ ...inbox, approvals: [task, other] });
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...other });
+  await press('Try again');
+  await press('Approver');
+  await press('Sign in');
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Tasks' }));
+  await fireEvent.press(await screen.findByTestId('task-batch-run-2'));
+  await press('Reject');
+  await fireEvent.press(screen.getByRole('radio', { name: 'Duplicate' }));
+  const reject = jest.spyOn(api, 'rejectApproval').mockResolvedValue(undefined);
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...other, status: 'REJECTED' });
+  await press('Confirm rejection');
+  await screen.findByText('Batch result');
+  expect(reject).toHaveBeenCalledWith('new-token', { kind: 'batch', id: 'run-2' }, 'DUPLICATE');
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+});
+
+test.each([true, false])('a denial preserves existing uncertainty or an ambiguous new attempt (prior: %s)', async prior => {
+  const { saved } = await reviewTask();
+  if (prior) {
+    jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('interrupted'));
+    await press('Approve batch');
+    await press('Use mock code');
+    await press('Confirm');
+    await screen.findByText(/Decision not confirmed/);
+  }
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new api.ApiError(401, prior ? 'DECISION_NOT_STARTED' : 'UNAUTHORIZED'));
+  await press('Approve batch');
+  await press('Use mock code');
+  await press('Confirm');
+  await screen.findByText('Your session changed. Check access again.');
+  expect([...saved.values()]).toEqual(['batch:run-1']);
+});
 
 test('a pending read before a delayed approval commit cannot acknowledge the decision', async () => {
   const { saved } = await reviewTask();

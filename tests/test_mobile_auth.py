@@ -134,6 +134,22 @@ def test_mobile_and_browser_session_boundaries(client):
     assert browser.get("/account/reconciliation.csv").status_code == 200
 
 
+@pytest.mark.parametrize("resource", ["payments", "batches"])
+@pytest.mark.parametrize("action", ["confirm", "reject"])
+def test_pre_handler_denial_is_distinct_from_an_interrupted_decision(
+    client, db, resource, action
+):
+    path = f"{API}/{resource}/pending/{action}"
+    guest = client.get(SESSION).json["csrf_token"]
+    missing = client.post(path, json={}, headers={"X-CSRF-Token": guest})
+    assert (missing.status_code, missing.json["error"]) == (401, "DECISION_NOT_STARTED")
+    login(client, "approver")
+    stale = client.post(path, json={}, headers={"X-CSRF-Token": guest})
+    assert (stale.status_code, stale.json["error"]) == (403, "DECISION_NOT_STARTED")
+    assert db.execute("SELECT count(*) FROM boundary_audit_logs").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM authorization_receipts").fetchone() == (0,)
+
+
 def test_duplicate_keys_and_invalid_bodies_never_change_balance(client, db):
     headers = login(client)
     path = f"{API}/demo/fund"

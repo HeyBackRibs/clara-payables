@@ -147,6 +147,9 @@ export type ApprovalItem = {
   rejection_code: string | null;
 };
 export type ApprovalDetail = ApprovalRef & {
+  viewer_user_id: string;
+  viewer_role: Role;
+  viewer_email: string;
   requester_email: string;
   approver_email: string;
   requested_date: string;
@@ -717,10 +720,13 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   valid(typeof execution_enabled === 'boolean' && typeof schedule_enabled === 'boolean' &&
     typeof schedule_paused === 'boolean' && typeof is_scheduled === 'boolean' &&
     typeof locked === 'boolean' && typeof invalidated === 'boolean');
+  const viewer_role = data.viewer_role;
+  valid(viewer_role === 'operator' || viewer_role === 'approver' || viewer_role === 'admin');
   const common = {
+    viewer_user_id: text(data.viewer_user_id), viewer_role, viewer_email: text(data.viewer_email),
     kind, id, requester_email, approver_email, requested_date, effective_settlement_date,
     execution_enabled, schedule_enabled, schedule_paused, is_scheduled, locked, invalidated,
-  };
+  } as const;
   if (!batch) {
     valid(data.rail === 'boleto');
     const quote_id = data.quote_id === null ? null : identifier(data.quote_id);
@@ -741,8 +747,8 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
     const row = object(value);
     const effective_due_date = isoDate(row.effective_due_date);
     const item = approvalItem(row, identifier(row.bill_id), effective_due_date);
-    valid(effective_due_date === item.due_date ||
-      (effective_due_date > item.due_date && effective_due_date <= effective_settlement_date));
+    valid(effective_due_date >= item.due_date &&
+      (effective_settlement_date <= item.due_date || effective_due_date <= effective_settlement_date));
     valid(!seen.has(item.id));
     seen.add(item.id);
     if (status === 'PENDING_APPROVAL') valid(item.status === status);

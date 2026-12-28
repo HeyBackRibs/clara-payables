@@ -38,6 +38,8 @@ Use existing decision locks, receipts and reservation transactions. Only the win
 
 ### Individual approval and recovery
 
+Mobile approval details identify the authenticated viewer separately from the designated signer. The native decision screen requires the same approver ID, email and role even when the API allows a requester or admin to inspect a batch. Only `DECISION_NOT_STARTED` on a 401/403 before the decision handler can release a newly saved reference on access denial. A failed read after dispatch cannot.
+
 For an assigned standalone payment, `GET /payments/{id}/approval` returns the submitted detail to the designated approver, including `requested_date`, `settlement_date`, current status, charges and `quote_id`. A legacy request without a reviewed quote can be rejected, not approved. `POST /payments/{id}/code` takes `{action:"approve",quote_id}`. Use the same confirmation, rejection, invalidation and reconciliation bodies as batches. Operators retain their own status-only read. Admins cannot use these mobile commands.
 
 The phone checks the challenge against the review, stores only the target kind and ID before either decision and reloads the original resource on interruption. A pending read can precede a delayed commit. **Close** retains that reference; **Done** acknowledges a known outcome. Tasks offers **Recover decision** even when the inbox is empty. A different task cannot overwrite an unacknowledged decision. **Payments** opens the original payment or parent batch for its assigned approver.

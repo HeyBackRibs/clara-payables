@@ -85,7 +85,8 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     setDetail(null);
     try {
       const fresh = await api.getApproval(target);
-      if (fresh.approver_email !== user.email) throw new api.ApiError(403);
+      if (fresh.viewer_role !== 'approver' || fresh.viewer_user_id !== user.user_id ||
+          fresh.viewer_email !== user.email || fresh.approver_email !== user.email) throw new api.ApiError(403);
       const uncertain = fresh.status === 'PENDING_APPROVAL' && await store.getItemAsync(key) === reference;
       if (active()) {
         setUnresolved(uncertain);
@@ -132,7 +133,11 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     try {
       await send();
     } catch (problem) {
-      if (denied(problem)) throw problem;
+      if (denied(problem)) {
+        onAccessDenied();
+        if (!saved && problem instanceof api.ApiError && problem.code === 'DECISION_NOT_STARTED') await forgetMatching();
+        return;
+      }
       if (problem instanceof api.ApiError && problem.code && [400, 404, 409, 423].includes(problem.status)) {
         // Only a definitive denial of this attempt can release its own reference.
         if (!saved) await forgetMatching();

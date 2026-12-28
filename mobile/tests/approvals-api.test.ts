@@ -8,6 +8,7 @@ const workspace_id = 'a'.repeat(32);
 const batch = { kind: 'batch', id: 'batch-1' } as const;
 const payment = { kind: 'payment', id: 'payment-2' } as const;
 const common = {
+  viewer_user_id: 'signer-1', viewer_email: 'signer@example.com', viewer_role: 'approver',
   approval_rule: 'one_approver', requester_email: 'requester@example.com', approver_email: 'signer@example.com',
   requested_date: '2026-12-23', status: 'PENDING_APPROVAL', is_scheduled: true,
   execution_enabled: true, schedule_enabled: true, schedule_paused: false, locked: false,
@@ -125,6 +126,23 @@ test('retains provider grace dates and the printed due date for early settlement
   expect((await getApproval(batch)).items.map(row => row.effective_due_date)).toEqual(['2026-12-22', '2026-12-28']);
 });
 
+test.each([
+  ['2026-12-26', '2026-12-28'], ['2026-12-28', '2026-12-26'],
+])('binds an early Saturday boleto to the reviewed effective date %s', async (effective_due_date, changed) => {
+  const early = {
+    ...item, due_date: '2026-12-26', effective_due_date, principal_centavos: '10001',
+    fine_centavos: '0', interest_centavos: '0', amount_centavos: '10001',
+  };
+  const review = { ...run, total_centavos: '10008', items: [early, second] };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(review))
+    .mockResolvedValueOnce(json({ ...review, ...otp }))
+    .mockResolvedValueOnce(json({ ...review, ...otp, items: [{ ...early, effective_due_date: changed }, second] }));
+  const detail = await getApproval(batch);
+  expect(detail.items[0]).toMatchObject({ due_date: early.due_date, effective_due_date });
+  await expect(requestApprovalCode('token', detail)).resolves.toEqual(otp);
+  await expect(requestApprovalCode('token', detail)).rejects.toThrow(TypeError);
+});
+
 test('counts a reversal in paid before reversals and keeps the refusal alongside it', async () => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
     ...run, status: 'PARTIALLY_SETTLED', paid_centavos: item.amount_centavos,
@@ -138,6 +156,7 @@ test('counts a reversal in paid before reversals and keeps the refusal alongside
 });
 
 test.each([
+  { viewer_user_id: 'signer-2' }, { viewer_email: 'other@example.com' }, { viewer_role: 'admin' },
   { approver_email: 'other@example.com' }, { requester_email: 'other@example.com' }, { schedule_paused: true },
   { execution_enabled: false }, { schedule_enabled: false }, { is_scheduled: false }, { invalidated: true },
   { requested_date: '2026-12-22' }, { effective_settlement_date: '2026-12-25' }, { locked: true },
