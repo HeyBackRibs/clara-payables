@@ -352,10 +352,6 @@ def capture(
                 rail = "invalid"
                 raise drafts.DraftError(str(exc)) from exc
             rail = "boleto"
-            # Reviewing can materialize a legacy draft. Reject native overrides first.
-            if action == "quote" and mobile:
-                draft = drafts.for_review(conn, company, user, draft_id)
-                result["payment_id"] = draft["payment_id"]
 
         with conn.transaction():
             if action == "start":
@@ -391,8 +387,12 @@ def capture(
                     form["amount"] = f"{cents[:-2] or '0'},{cents[-2:].zfill(2)}"
                 result = drafts.save(conn, company, user, draft_id, code, form)
             elif action == "quote":
+                if mobile:
+                    # Legacy materialization and the identifier check must roll back together.
+                    draft = drafts.for_review(conn, company, user, draft_id)
                 if code != draft["payment_code"]:
                     raise drafts.DraftError("DRAFT_CONFLICT")
+                result["payment_id"] = draft["payment_id"]
                 now = current_app.config["QUOTE_CLOCK"]()
                 if now.utcoffset() is None:
                     now = None

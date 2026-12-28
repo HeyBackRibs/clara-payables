@@ -6,6 +6,7 @@ from payables.app import _build_app
 from payables.seed import seed
 from tests.mobile_helpers import API, login
 from tests.test_capture import AFTER_CUTOFF, CSRF, NEW, SEEDED, XML, _sign_in
+from tests.test_quotes import OTHER
 
 DRAFTS = f"{API}/drafts"
 UPLOAD = {"Content-Type": "application/octet-stream", "X-File-Extension": ".xml"}
@@ -175,6 +176,35 @@ def test_rail_denials_record_attempted_rail_without_changing_draft(client, db, d
     ).fetchall() == [(None, None)]
 
 
+@pytest.mark.parametrize("action", ["lookup", "upload"])
+def test_utility_digits_alone_reject_without_changing_draft(client, db, draft, action):
+    path, headers = draft
+    before = db.execute("SELECT * FROM payment_drafts").fetchall()
+    code = NEW + "0"
+    if action == "lookup":
+        response = client.post(
+            f"{path}/lookup", headers=headers, json={"payment_code": code}
+        )
+    else:
+        response = client.post(
+            f"{path}/upload",
+            headers=headers | UPLOAD,
+            data=XML.replace(SEEDED.encode(), code.encode()),
+        )
+    error = "UNSUPPORTED_UTILITY_BILL"
+    assert (response.status_code, response.json["error"]) == (400, error)
+    draft_id = path.rsplit("/", 1)[1]
+    assert db.execute("""
+        SELECT action, draft_id, rail_classification, rejection_code
+        FROM boundary_audit_logs WHERE NOT accepted
+    """).fetchall() == [(action, draft_id, "utility_bill", error)]
+    assert db.execute("""
+        SELECT payload->>'draft_id', payload->>'bill_type', payload->>'rejection_code'
+        FROM outbox_events WHERE event_name = 'ap_bill_validation_rejected'
+    """).fetchall() == [(draft_id, "utility_bill", error)]
+    assert db.execute("SELECT * FROM payment_drafts").fetchall() == before
+
+
 def test_invalid_raw_uploads_record_failure_but_missing_csrf_does_not(
     client, db, draft
 ):
@@ -292,6 +322,39 @@ def test_autofill_and_quote_use_provider_calendar(client, db, draft, timing):
     assert db.execute("SELECT status, submitted_at_sp FROM payments").fetchall() == [
         ("DRAFT", None)
     ]
+
+
+def test_conflicting_legacy_review_only_records_denial(client, db):
+    headers = login(client)
+    db.execute("""
+        INSERT INTO payments (company_id, payment_id, bill_id, draft_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+        VALUES ('clara-demo', 'legacy', 'bill-2', 'draft-legacy', 'demo-001',
+                'legacy', 'terms', 9790, 'boleto', 'web', 'DRAFT')
+    """)
+    db.commit()
+    before = db.execute("SELECT * FROM payments").fetchall()
+    path = f"{DRAFTS}/draft-legacy/quote"
+    form = {"canonical_payment_code": SEEDED, "timing": "now"}
+    denied = client.post(path, headers=headers, json=form)
+    assert (denied.status_code, denied.json["error"]) == (409, "DRAFT_CONFLICT")
+    assert db.execute("""
+        SELECT action, accepted, rejection_code FROM boundary_audit_logs
+    """).fetchall() == [("quote", False, "DRAFT_CONFLICT")]
+    assert not db.execute("SELECT 1 FROM payment_drafts").fetchone()
+    assert not db.execute("SELECT 1 FROM registry_quotes").fetchone()
+    assert not db.execute("SELECT 1 FROM outbox_events").fetchone()
+    assert db.execute("SELECT * FROM payments").fetchall() == before
+
+    review = client.post(
+        path, headers=headers, json=form | {"canonical_payment_code": OTHER}
+    )
+    assert review.status_code == 200, review.text
+    assert review.json["payment_id"] == "legacy"
+    assert db.execute("""
+        SELECT d.draft_id, d.payment_id, q.quote_id::text FROM payment_drafts d
+        JOIN registry_quotes q USING (company_id, payment_id)
+    """).fetchall() == [("draft-legacy", "legacy", review.json["quote_id"])]
 
 
 def test_mobile_save_keeps_web_draft_origin(client, db):

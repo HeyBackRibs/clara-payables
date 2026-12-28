@@ -9,7 +9,12 @@ import { PaymentReview } from './PaymentReview';
 import { pendingKey, store } from './pending';
 import { colors, paymentStatus, space } from './theme';
 
-export type PaymentTarget = { workspaceId: string; scheduleEnabled: boolean; row: api.PaymentRow | null };
+export type PaymentTarget = {
+  workspaceId: string;
+  scheduleEnabled: boolean;
+  row: api.PaymentRow | null;
+  recovery?: { kind: 'start' | 'submit'; id: string };
+};
 type Props = PaymentTarget & {
   user: api.User; token: string; onClose: () => void; onAccessDenied: () => void;
   onPicking: (active: boolean) => void;
@@ -30,7 +35,7 @@ function denied(error: unknown) {
   return error instanceof api.ApiError && (error.status === 401 || error.status === 403);
 }
 
-export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, onClose, onAccessDenied, onPicking }: Props) {
+export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, recovery, onClose, onAccessDenied, onPicking }: Props) {
   const startKey = pendingKey('start', workspaceId, user.user_id);
   const submitKey = pendingKey('submit', workspaceId, user.user_id);
   const [step, setStep] = useState<Step>({ kind: 'opening' });
@@ -111,9 +116,16 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
       setStep({ kind: 'edit', draftId: row.draft_id, saved });
       return;
     }
+    // A previous screen can finish clearing storage while this one waits for its request.
+    // A recovery tap must never be interpreted as permission to start another draft.
+    if (recovery?.kind === 'submit') return status(recovery.id);
     if (paymentId) return status(paymentId);
     const previous = await store.getItemAsync(startKey);
     if (!active()) return;
+    if (recovery) {
+      if (previous && previous !== recovery.id) throw new TypeError('Draft reference changed');
+      return start(recovery.id, 'lookup');
+    }
     if (previous !== null) return start(previous, 'lookup');
     const requestId = randomUUID().toLowerCase();
     await store.setItemAsync(startKey, requestId);
@@ -132,6 +144,7 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
         }
         throw problem;
       });
+      if (!active()) return;
       saved = { draft_id: draftId, payment_id: paymentId, payment_code: fields.payment_code,
         expense_details: fields.expense_details, bill: fields };
       setStep({ ...step, saved });

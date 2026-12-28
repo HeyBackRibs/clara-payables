@@ -24,19 +24,38 @@ function calendarDate(iso: string) {
   return iso.split('-').reverse().join('/');
 }
 
-function NewPayment({ workspace, userId, onPress }: { workspace: string; userId: string; onPress: () => void }) {
-  const [label, setLabel] = useState('Checking requests…');
+type Recovery = PaymentTarget['recovery'];
+
+function NewPayment({ workspace, userId, onPress }: {
+  workspace: string; userId: string; onPress: (recovery: Recovery) => void;
+}) {
+  const [pending, setPending] = useState<Recovery | 'loading' | 'error'>('loading');
+  const [attempt, retry] = useState(0);
   useEffect(() => {
     let current = true;
     const read = (kind: 'start' | 'submit') => store.getItemAsync(pendingKey(kind, workspace, userId));
     Promise.all([read('submit'), read('start')]).then(([payment, draft]) => {
-      if (current) setLabel(payment ? 'Recover payment' : draft ? 'Resume draft' : 'New payment');
-    }, () => { if (current) setLabel('Check saved request'); });
+      if (current) setPending(payment ? { kind: 'submit', id: payment } : draft ? { kind: 'start', id: draft } : undefined);
+    }, () => { if (current) setPending('error'); });
     return () => { current = false; };
-  }, [workspace, userId]);
+  }, [workspace, userId, attempt]);
+
+  if (pending === 'error') {
+    return (
+      <Pressable accessibilityRole="button" style={styles.primary} onPress={() => {
+        setPending('loading');
+        retry(n => n + 1);
+      }}>
+        <Text style={styles.primaryText}>Retry saved request check</Text>
+      </Pressable>
+    );
+  }
+  const loading = pending === 'loading';
   return (
-    <Pressable accessibilityRole="button" disabled={label === 'Checking requests…'} style={styles.primary} onPress={onPress}>
-      <Text style={styles.primaryText}>{label}</Text>
+    <Pressable accessibilityRole="button" disabled={loading} style={styles.primary}
+      onPress={() => { if (!loading) onPress(pending); }}>
+      <Text style={styles.primaryText}>{loading ? 'Checking requests…' :
+        pending?.kind === 'submit' ? 'Recover payment' : pending ? 'Resume draft' : 'New payment'}</Text>
     </Pressable>
   );
 }
@@ -96,7 +115,8 @@ function Payment({ row, masked, open }: { row: PaymentRow; masked: boolean; open
 
 export function Payments({ user, data, filters, onFilters, onOpen, refreshing, onRefresh, onLogout }: Props) {
   const open = data && user.role === 'operator' && !refreshing
-    ? (row: PaymentRow | null) => onOpen({ workspaceId: data.workspace_id, scheduleEnabled: data.schedule_enabled, row })
+    ? (row: PaymentRow | null, recovery?: Recovery) =>
+      onOpen({ workspaceId: data.workspace_id, scheduleEnabled: data.schedule_enabled, row, recovery })
     : null;
   const [masked, setMasked] = useState(true);
   const [query, setQuery] = useState(filters.q ?? '');
@@ -155,7 +175,8 @@ export function Payments({ user, data, filters, onFilters, onOpen, refreshing, o
         <View style={styles.header}>
           <PageHeader title="Payments" masked={masked} onToggle={() => setMasked(!masked)}
             refreshing={refreshing} onRefresh={onRefresh} onLogout={onLogout} />
-          {open && data && <NewPayment workspace={data.workspace_id} userId={user.user_id} onPress={() => open(null)} />}
+          {open && data && <NewPayment key={data.workspace_id} workspace={data.workspace_id} userId={user.user_id}
+            onPress={recovery => open(null, recovery)} />}
           <View style={styles.row}>
             <TextInput
               testID="payment-search"
