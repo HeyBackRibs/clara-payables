@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from http import HTTPStatus
+from uuid import uuid4
 
 from flask import Blueprint, abort, request, session
 from psycopg.rows import dict_row
@@ -84,6 +85,8 @@ def _format_payments(result):
     for row in result["payments"]:
         row["amount_centavos"] = str(row["amount_centavos"])
         row["due_date"] = row["due_date"].isoformat()
+        if settlement := row["effective_settlement_date"]:
+            row["effective_settlement_date"] = settlement.isoformat()
     for key in ("sent", "pending"):
         result[f"{key}_centavos"] = str(result.pop(key))
     return result
@@ -91,6 +94,7 @@ def _format_payments(result):
 
 def register(app, dsn, batch):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
+    workspace_id = uuid4().hex
 
     @app.errorhandler(HTTPException)
     def http_error(exc):
@@ -159,7 +163,11 @@ def register(app, dsn, batch):
         for row in entries:
             row["amount_centavos"] = str(row["amount_centavos"])
             row["created_at_sp"] = row["created_at_sp"].isoformat()
-        return {**{k: str(v) for k, v in funds.items()}, "entries": entries}
+        return {
+            "workspace_id": workspace_id,
+            **{k: str(v) for k, v in funds.items()},
+            "entries": entries,
+        }
 
     @api.post("/dashboard")
     def snapshot():

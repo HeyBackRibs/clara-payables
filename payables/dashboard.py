@@ -137,7 +137,8 @@ def payments(
                 SELECT p.payment_id, p.draft_id, p.requester_user_id, p.designated_approver_id, p.batch_id,
                        coalesce(inv.payee_name, b.payee_name) AS payee_name, b.payee_document,
                        coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos, p.entry_channel,
-                       p.display_status AS status, p.schedule_paused, p.review_quote_id IS NOT NULL AS has_quote
+                       p.display_status AS status, p.schedule_paused, p.review_quote_id IS NOT NULL AS has_quote,
+                       p.effective_settlement_date, p.is_scheduled, p.rejection_code
                 """
                 + _MATCHING
                 + """
