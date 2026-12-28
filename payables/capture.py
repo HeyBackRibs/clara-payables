@@ -183,13 +183,13 @@ def _requested_date(today: date) -> tuple[date, bool]:
     return selected, True
 
 
-def start_draft(conn, company, user):
-    draft_id = drafts.start(conn, company, user)
+def start_draft(conn, company, user, *, entry_channel="web"):
+    draft_id = drafts.start(conn, company, user, entry_channel=entry_channel)
     _event(
         conn,
         company,
         "ap_payment_draft_started",
-        {"draft_id": draft_id, "entry_channel": "web", "source": "unselected"},
+        {"draft_id": draft_id, "entry_channel": entry_channel, "source": "unselected"},
         draft_id,
     )
     return draft_id

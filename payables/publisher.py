@@ -98,7 +98,7 @@ _ENUMS = {
     "user_role": ("operator", "approver", "admin"),
     "active_tab": ("overview", "pending", "drafts"),
     "source": ("unselected",),
-    "entry_channel": ("web",),
+    "entry_channel": ("web", "mobile"),
     "file_ext": (*EXTENSIONS, "unsupported"),
     "extraction_status": ("success", "failed"),
     "boundary": ("capture", "validation"),

@@ -174,7 +174,20 @@ def test_boleto_identity_and_excluded_rails(db: Connection) -> None:
     )
     db.execute(PAYMENT, ("a", "p", "batch", "alice", "key", "DRAFT", None, None))
     rejects(db, errors.CheckViolation, "UPDATE payments SET rail = 'pix'")
+
+
+def test_operational_entry_channel_is_valid_and_immutable(db: Connection) -> None:
+    payment = ("a", "p", None, "alice", "key", "DRAFT", None, None)
+    rejects(db, errors.CheckViolation, PAYMENT.replace("'web'", "'other'"), *payment)
+    db.execute(PAYMENT, payment)
     rejects(db, errors.CheckViolation, "UPDATE payments SET entry_channel = 'mobile'")
+    draft = """INSERT INTO payment_drafts (company_id, draft_id, requester_user_id, entry_channel)
+               VALUES ('a', 'draft', 'alice', %s)"""
+    rejects(db, errors.CheckViolation, draft, "other")
+    db.execute(draft, ("mobile",))
+    rejects(
+        db, errors.CheckViolation, "UPDATE payment_drafts SET entry_channel = 'web'"
+    )
 
 
 def test_claim_survives_retry_wait_and_settlement_but_not_failure(
