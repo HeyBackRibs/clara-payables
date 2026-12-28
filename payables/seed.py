@@ -32,10 +32,10 @@ def _seed_calendar(conn: Connection, *, new_company: bool) -> None:
             ) as copy:
                 copy.write(source.read_bytes())
             return
-        if count != 15:
+        if count not in (15, 157):
             return
 
-        # Upgrade only the intact old demo schedule, never an operator's calendar.
+        # Match either shipped calendar exactly. Only the 15-day one closed Dec 31.
         cur.execute(
             "CREATE TEMP TABLE demo_days (LIKE provider_calendar) ON COMMIT DROP"
         )
@@ -43,21 +43,27 @@ def _seed_calendar(conn: Connection, *, new_company: bool) -> None:
             "COPY pg_temp.demo_days FROM STDIN WITH (FORMAT CSV, HEADER)"
         ) as copy:
             copy.write(source.read_bytes())
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO provider_calendar SELECT * FROM pg_temp.demo_days
             WHERE NOT EXISTS (
                 SELECT * FROM provider_calendar
                 EXCEPT (
-                    SELECT * FROM pg_temp.demo_days WHERE business_date BETWEEN '2026-12-21' AND '2027-01-04'
-                        AND business_date <> '2026-12-31'
+                    SELECT * FROM pg_temp.demo_days
+                    WHERE business_date <= '2027-01-04'
+                      AND (NOT %(legacy)s OR
+                           (business_date >= '2026-12-21' AND business_date <> '2026-12-31'))
                     UNION ALL SELECT DATE '2026-12-31', false, NULL, NULL, NULL, 'America/Sao_Paulo'
+                    WHERE %(legacy)s
                 )
             )
             ON CONFLICT (business_date) DO UPDATE SET
                 is_business_day=excluded.is_business_day, business_open_time=excluded.business_open_time,
                 business_close_time=excluded.business_close_time, boleto_cutoff_time=excluded.boleto_cutoff_time
-            WHERE excluded.business_date='2026-12-31'
-        """)
+            WHERE %(legacy)s AND excluded.business_date='2026-12-31'
+        """,
+            {"legacy": count == 15},
+        )
         cur.execute("DROP TABLE pg_temp.demo_days")
 
 

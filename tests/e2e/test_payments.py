@@ -138,7 +138,7 @@ def test_demo_fill_requires_both_confirmations_before_debit(site, registry_sends
 
     site.login("operator")
     page.get_by_role("button", name="New Payment").click()
-    fill = page.get_by_role("button", name="Auto-fill demo")
+    fill = page.get_by_role("button", name="Auto-fill", exact=True)
     review = page.get_by_role("button", name="Save & review")
     fill.click()
     expect(review).to_be_enabled()
@@ -174,6 +174,30 @@ def test_demo_fill_requires_both_confirmations_before_debit(site, registry_sends
     confirm_with_mock_code()
     expect(details).to_contain_text("The payment was debited")
     assert registry_sends == ["POST"]
+
+
+@pytest.mark.usefixtures("execution_enabled")
+def test_demo_fill_quotes_january_schedule(site, db, registry_sends, monkeypatch):
+    db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled = true")
+    db.execute("UPDATE companies SET ap_scheduled_payments_enabled = true")
+    db.commit()
+    monkeypatch.setattr("payables.boletos.randbelow", lambda _: 0)
+
+    page = site.page
+    site.login("operator")
+    page.get_by_role("button", name="New Payment").click()
+    page.get_by_role("button", name="Auto-fill", exact=True).click()
+    expect(page.get_by_label("Due date", exact=True)).to_have_value("2026-12-24")
+    page.locator("#timing").select_option(label="Schedule Date")
+    page.locator("#settlement-date").fill("2027-01-05")
+    page.get_by_role("button", name="Save & review").click()
+
+    expect(page.locator("#quote-date")).to_have_text("05/01/2027")
+    expect(page.locator("#quote-principal")).to_have_text("R$ 5,00")
+    expect(page.locator("#quote-fine")).to_have_text("R$ 0,10")
+    expect(page.locator("#quote-interest")).to_have_text("R$ 0,02")
+    expect(page.locator("#draft-total")).to_have_text("R$ 5,12")
+    assert registry_sends == []
 
 
 @pytest.mark.usefixtures("execution_enabled")

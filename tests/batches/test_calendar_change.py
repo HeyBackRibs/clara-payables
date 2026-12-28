@@ -50,7 +50,7 @@ def test_early_weekly_batch_settles_once_without_future_calendar(run, db, sends)
 @pytest.fixture
 def scheduled(run, db, sends):
     db.execute("""
-        DELETE FROM provider_calendar WHERE business_date < '2026-12-21';
+        DELETE FROM provider_calendar WHERE business_date NOT BETWEEN '2026-12-21' AND '2027-01-04';
         UPDATE provider_calendar SET is_business_day=false, business_open_time=NULL,
             business_close_time=NULL, boleto_cutoff_time=NULL WHERE business_date='2026-12-31';
         UPDATE global_flags SET ap_scheduled_payments_enabled=true;
