@@ -26,7 +26,7 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 
 | Interface | Contract |
 |---|---|
-| `GET /approvals` | Return `workspace_id` and `approvals` for the signed-in approver only. Each pending batch appears once: `kind:"batch"`, `batch_id`, `requester_email`, `item_count`, `total_centavos`, `effective_settlement_date`. Standalone payments use `kind:"payment"`, `payment_id` and count 1. Never offer member-level approval. |
+| `GET /approvals` | Return `workspace_id`, `signer_user_id`, `signer_email` and `approvals` for the signed-in approver only. Check the signer before reading recovery storage or displaying tasks. Each pending batch appears once: `kind:"batch"`, `batch_id`, `requester_email`, `item_count`, `total_centavos`, `effective_settlement_date`. Standalone payments use `kind:"payment"`, `payment_id` and count 1. Never offer member-level approval. |
 | `GET /batches/{id}` | Reuse `batches` permissions. Return status, requester, approver, rule, requested/effective dates, total, paid before reversals, flags, lock, invalidation and items. Include bill ID, supplier, document, printed and effective due dates, principal, fine, interest, total, status and rejection code from the reviewed snapshot and current outcomes. |
 | `POST /batches/{id}/code {action:"approve"}` | Return signer- and intent-bound `challenge_id`, `mock_code` and `expires_at_sp`. **Use mock code** fills five digits only; require explicit confirmation. |
 | `POST /batches/{id}/confirm {action:"approve",challenge_id,code}` | Verify the approver’s own challenge against current locked terms. Return refreshed detail, not a promise of settlement. |
@@ -40,7 +40,7 @@ Use existing decision locks, receipts and reservation transactions. Only the win
 
 For an assigned standalone payment, `GET /payments/{id}/approval` returns the submitted detail to the designated approver, including `requested_date`, `settlement_date`, current status, charges and `quote_id`. A legacy request without a reviewed quote can be rejected, not approved. `POST /payments/{id}/code` takes `{action:"approve",quote_id}`. Use the same confirmation, rejection, invalidation and reconciliation bodies as batches. Operators retain their own status-only read. Admins cannot use these mobile commands.
 
-The phone checks the challenge against the review, stores only the target kind and ID before either decision and reloads the original resource on interruption. Tasks offers **Recover decision** even when the inbox is empty. A different task cannot overwrite an unacknowledged decision. **Payments** opens the original payment or parent batch for its assigned approver.
+The phone checks the challenge against the review, stores only the target kind and ID before either decision and reloads the original resource on interruption. A pending read can precede a delayed commit. **Close** retains that reference; **Done** acknowledges a known outcome. Tasks offers **Recover decision** even when the inbox is empty. A different task cannot overwrite an unacknowledged decision. **Payments** opens the original payment or parent batch for its assigned approver.
 
 ### Other available routes
 

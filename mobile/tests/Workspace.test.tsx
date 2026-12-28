@@ -501,12 +501,15 @@ test('same-user resume clears the submitted document before requesting fresh Pay
 const signer = { ...signedIn, user: { ...signedIn.user, user_id: 'demo-002', email: 'approver@clara.test', role: 'approver' } } as const;
 const target = { kind: 'batch', id: 'run-1' } as const;
 const task = { ...target, requester_email: preset.email, item_count: 1, total_centavos: '10210', effective_settlement_date: '2026-12-24' };
-const inbox = { workspace_id: accountData.workspace_id, approvals: [task] };
+const inbox = {
+  workspace_id: accountData.workspace_id, signer_user_id: signer.user.user_id, signer_email: signer.user.email, approvals: [task],
+};
 const pending: api.ApprovalDetail = {
   ...task, approver_email: signer.user.email, requested_date: '2026-12-24', paid_centavos: null, quote_id: null,
   status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: false, schedule_paused: false,
   is_scheduled: false, locked: false, invalidated: false,
-  items: [{ id: 'bill-1', payee_name: 'Papelaria', payee_document: '123', due_date: '2026-12-21', principal_centavos: '10001',
+  items: [{ id: 'bill-1', payee_name: 'Papelaria', payee_document: '123', due_date: '2026-12-21',
+    effective_due_date: '2026-12-21', principal_centavos: '10001',
     fine_centavos: '200', interest_centavos: '9', amount_centavos: '10210', status: 'PENDING_APPROVAL', rejection_code: null }],
 };
 const otp = { challenge_id: 'challenge-1', mock_code: '01234', expires_at_sp: '2026-12-24T12:02:00-03:00' };
@@ -533,6 +536,60 @@ test.each(['admin', 'operator'] as const)('does not offer Tasks to an %s', async
   await open();
   await screen.findByText('Atlas Comércio');
   expect(screen.queryByRole('tab', { name: 'Tasks' })).toBeNull();
+});
+
+test.each([{ signer_user_id: 'another' }, { signer_email: 'backup@clara.test' }])(
+  'an inbox for a changed signer hides private tasks before checking storage: %j', async changed => {
+    mockPendingStore();
+    jest.spyOn(api, 'getSession').mockResolvedValue(signer);
+    jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+    jest.spyOn(api, 'getApprovals').mockResolvedValue({ ...inbox, ...changed });
+    await open();
+    await fireEvent.press(await screen.findByRole('tab', { name: 'Tasks' }));
+    expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+    expect(screen.queryByTestId('task-batch-run-1')).toBeNull();
+    expect(SecureStore.getItemAsync).not.toHaveBeenCalled();
+  },
+);
+
+test('a pending read before a delayed approval commit cannot acknowledge the decision', async () => {
+  const { saved } = await reviewTask();
+  await press('Approve batch');
+  expect(await screen.findByText('Batch ID: run-1')).toBeVisible();
+  await press('Use mock code');
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('response lost'));
+  await press('Confirm');
+  expect(await screen.findByText(/Decision not confirmed/)).toBeVisible();
+  await press('Close');
+  expect(await screen.findByText('Recover decision')).toBeVisible();
+  expect([...saved.values()]).toEqual(['batch:run-1']);
+  jest.mocked(api.getApprovals).mockResolvedValue({ ...inbox, approvals: [] });
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, status: 'SETTLED', paid_centavos: '10210',
+    items: [{ ...pending.items[0], status: 'PAID' }] });
+  await press('Refresh');
+  await screen.findByText('No pending tasks.');
+  await press('Recover decision');
+  expect(await screen.findByText('Settled')).toBeVisible();
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+  expect([...saved.values()]).toEqual(['batch:run-1']);
+  await press('Done');
+  await screen.findByText('No pending tasks.');
+  expect(saved.size).toBe(0);
+});
+
+test.each([true, false])('a forbidden recovery forgets only a verified reassignment (same session: %s)', async same => {
+  const { saved } = await reviewTask();
+  await press('Approve batch');
+  await press('Use mock code');
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('response lost'));
+  jest.mocked(api.getApproval).mockRejectedValueOnce(new api.ApiError(403, 'FORBIDDEN'));
+  if (!same) jest.mocked(api.getSession).mockResolvedValue({ ...signer, csrf_token: 'other',
+    user: { ...signer.user, user_id: 'backup', email: 'backup@clara.test' } });
+  await press('Confirm');
+  expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+  await waitFor(() => expect(api.getSession).toHaveBeenCalledTimes(2));
+  expect([...saved.values()]).toEqual(same ? [] : ['batch:run-1']);
+  expect(screen.queryByText('Papelaria')).toBeNull();
 });
 
 test('lost approval and status replies recover the original batch after resume without another confirmation', async () => {
@@ -567,7 +624,7 @@ test('lost approval and status replies recover the original batch after resume w
 });
 
 test('wrong codes stay editable; Back abandons the challenge and rejection needs an explicit reason', async () => {
-  await reviewTask();
+  const { saved } = await reviewTask();
   const invalidate = jest.spyOn(api, 'invalidateApproval').mockResolvedValue(undefined);
   const reject = jest.spyOn(api, 'rejectApproval').mockResolvedValue(undefined);
   await press('Approve batch');
@@ -575,10 +632,12 @@ test('wrong codes stay editable; Back abandons the challenge and rejection needs
   await fireEvent.changeText(screen.getByLabelText('5-digit code'), '12345');
   await press('Confirm');
   expect(await screen.findByText('Wrong code.')).toBeVisible();
+  expect(saved.size).toBe(0);
   expect(screen.getByLabelText('5-digit code')).toHaveDisplayValue('');
   await press('Back to review');
   expect(invalidate).toHaveBeenCalledWith(signer.csrf_token, target, otp.challenge_id);
   await press('Reject');
+  expect(screen.getByText('Batch ID: run-1')).toBeVisible();
   expect(screen.getByRole('button', { name: 'Confirm rejection' })).toBeDisabled();
   await fireEvent.press(screen.getByRole('radio', { name: 'Duplicate' }));
   expect(reject).not.toHaveBeenCalled();

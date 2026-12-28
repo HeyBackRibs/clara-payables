@@ -127,12 +127,18 @@ export type ApprovalTask = ApprovalRef & {
   total_centavos: string;
   effective_settlement_date: string;
 };
-export type Inbox = { workspace_id: string; approvals: ApprovalTask[] };
+export type Inbox = {
+  workspace_id: string;
+  signer_user_id: string;
+  signer_email: string;
+  approvals: ApprovalTask[];
+};
 export type ApprovalItem = {
   id: string;
   payee_name: string | null;
   payee_document: string;
   due_date: string;
+  effective_due_date: string | null;
   principal_centavos: string;
   fine_centavos: string | null;
   interest_centavos: string | null;
@@ -670,10 +676,15 @@ export async function getApprovals(signal: AbortSignal): Promise<Inbox> {
       effective_settlement_date: isoDate(row.effective_settlement_date),
     };
   });
-  return { workspace_id: workspace(data.workspace_id), approvals };
+  return {
+    workspace_id: workspace(data.workspace_id), signer_user_id: text(data.signer_user_id),
+    signer_email: text(data.signer_email), approvals,
+  };
 }
 
-function approvalItem(row: Record<string, unknown>, id: string, unquoted: boolean): ApprovalItem {
+function approvalItem(
+  row: Record<string, unknown>, id: string, effective_due_date: string | null, unquoted = false,
+): ApprovalItem {
   const principal_centavos = cents(row.principal_centavos);
   const amount_centavos = cents(row.amount_centavos);
   valid(principal_centavos !== '0' && amount_centavos !== '0');
@@ -687,8 +698,8 @@ function approvalItem(row: Record<string, unknown>, id: string, unquoted: boolea
   valid(status !== 'DRAFT');
   return {
     id, payee_name: nullableText(row.payee_name), payee_document: text(row.payee_document),
-    due_date: isoDate(row.due_date), principal_centavos, fine_centavos, interest_centavos, amount_centavos,
-    status, rejection_code: nullableText(row.rejection_code),
+    due_date: isoDate(row.due_date), effective_due_date, principal_centavos, fine_centavos, interest_centavos,
+    amount_centavos, status, rejection_code: nullableText(row.rejection_code),
   };
 }
 
@@ -713,7 +724,7 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   if (!batch) {
     valid(data.rail === 'boleto');
     const quote_id = data.quote_id === null ? null : identifier(data.quote_id);
-    const item = approvalItem(data, id, quote_id === null);
+    const item = approvalItem(data, id, null, quote_id === null);
     return {
       ...common, quote_id, items: [item], status: item.status, total_centavos: item.amount_centavos, paid_centavos: null,
     };
@@ -728,7 +739,10 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   let paid = BigInt(0);
   const items = data.items.map(value => {
     const row = object(value);
-    const item = approvalItem(row, identifier(row.bill_id), false);
+    const effective_due_date = isoDate(row.effective_due_date);
+    const item = approvalItem(row, identifier(row.bill_id), effective_due_date);
+    valid(effective_due_date === item.due_date ||
+      (effective_due_date > item.due_date && effective_due_date <= effective_settlement_date));
     valid(!seen.has(item.id));
     seen.add(item.id);
     if (status === 'PENDING_APPROVAL') valid(item.status === status);

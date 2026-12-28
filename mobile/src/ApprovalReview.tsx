@@ -61,14 +61,17 @@ function row(label: string, value: string) {
   );
 }
 
-function renderItem({ item }: { item: ApprovalItem }) {
+function renderItem(item: ApprovalItem, batch: boolean) {
   return (
     <View style={styles.item}>
       <Text accessibilityRole="header" style={styles.heading}>{item.payee_name || 'Unnamed payee'}</Text>
+      {batch && <Text style={styles.note}>Bill ID: {item.id}</Text>}
       <Text style={styles.note}>CNPJ or CPF: {item.payee_document}</Text>
       <Text style={styles.value}>{paymentStatus(item)}</Text>
       {item.rejection_code && <Text style={styles.warning}>Reason: {paymentStatus({ status: item.rejection_code })}</Text>}
       {row('Printed due date', date(item.due_date))}
+      {item.effective_due_date && item.effective_due_date !== item.due_date &&
+        row('Provider-adjusted due date', date(item.effective_due_date))}
       {row('Principal', brl(item.principal_centavos))}
       {row('Fine', item.fine_centavos === null ? 'Unavailable' : brl(item.fine_centavos))}
       {row('Interest', item.interest_centavos === null ? 'Unavailable' : brl(item.interest_centavos))}
@@ -79,6 +82,7 @@ function renderItem({ item }: { item: ApprovalItem }) {
 
 export function ApprovalReview({ detail, busy, error, onApprove, onReject, onCheck }: Props) {
   const batch = detail.kind === 'batch';
+  const type = batch ? 'Batch' : 'Payment';
   const pending = detail.status === 'PENDING_APPROVAL';
   const block = pending ? approvalBlock(detail) : null;
   const message = block || explanation(detail);
@@ -93,10 +97,11 @@ export function ApprovalReview({ detail, busy, error, onApprove, onReject, onChe
   );
   return (
     <View style={styles.screen}>
-      <FlatList key={`${detail.id}:${detail.status}:${error || ''}`} data={detail.items} renderItem={renderItem}
+      <FlatList key={`${detail.id}:${detail.status}:${error || ''}`} data={detail.items} renderItem={({ item }) => renderItem(item, batch)}
         keyExtractor={item => item.id} ListHeaderComponent={
           <View style={styles.group}>
-            <Text accessibilityRole="header" style={styles.title}>{batch ? 'Batch' : 'Payment'} {pending ? 'review' : 'result'}</Text>
+            <Text accessibilityRole="header" style={styles.title}>{type} {pending ? 'review' : 'result'}</Text>
+            <Text style={styles.note}>{type} ID: {detail.id}</Text>
             {!!error && <Text accessibilityRole="alert" style={styles.warning}>{error}</Text>}
             <View style={styles.summary}>
               <Text accessibilityLiveRegion="polite" style={styles.caption}>{paymentStatus(detail)}</Text>

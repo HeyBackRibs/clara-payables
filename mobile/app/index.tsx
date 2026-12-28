@@ -135,7 +135,7 @@ export default function Workspace() {
           case 'Home': return { tab, data: await getDashboard(latest.csrf_token, signal) } as const;
           case 'Account': return { tab, data: await getAccount(signal) } as const;
           case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
-          case 'Tasks': return { tab, ...await loadTasks(user.user_id, signal) } as const;
+          case 'Tasks': return { tab, ...await loadTasks(user, signal) } as const;
         }
       } catch (error) {
         if (error instanceof ApiError && [401, 403].includes(error.status)) blockAccess(latest.csrf_token);

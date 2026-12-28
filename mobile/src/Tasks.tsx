@@ -34,18 +34,21 @@ export function Tasks({ data, recovery, onOpen, refreshing, onRefresh, onLogout 
       keyExtractor={({ kind, id }) => `${kind}-${id}`}
       renderItem={({ item }) => {
         const { kind, id, item_count, requester_email, effective_settlement_date, total_centavos } = item;
-        const title = `${kind === 'batch' ? 'Batch' : 'Payment'} · ${item_count} boleto${item_count === 1 ? '' : 's'}`;
+        const type = kind === 'batch' ? 'Batch' : 'Payment';
+        const title = `${type} · ${item_count} boleto${item_count === 1 ? '' : 's'}`;
+        const reference = `${type} ID: ${id}`;
         const date = `Effective date: ${effective_settlement_date.split('-').reverse().join('/')}`;
         const amount = masked ? 'Amount hidden' : brl(total_centavos);
         return (
           <Pressable accessibilityRole="button" testID={`task-${kind}-${id}`}
-            accessibilityLabel={`${title}, Requested by ${requester_email}, ${date}, ${amount}`}
+            accessibilityLabel={`${title}, ${reference}, Requested by ${requester_email}, ${date}, ${amount}`}
             style={styles.task} onPress={() => onOpen({ kind, id })}>
             <View style={styles.body}>
               <View style={styles.row}>
                 <Text style={styles.value}>{title}</Text>
                 <Text style={styles.value}>{masked ? '••••••' : amount}</Text>
               </View>
+              <Text style={styles.label}>{reference}</Text>
               <Text style={styles.label}>Requested by {requester_email}</Text>
               <Text style={styles.label}>{date}</Text>
             </View>
@@ -69,7 +72,7 @@ const styles = StyleSheet.create({
   primaryText: { fontSize: 15, fontWeight: '600', color: colors.white },
   disabled: { opacity: 0.6 },
   task: { flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingVertical: space.md, borderTopWidth: 1, borderTopColor: colors.rule },
-  body: { flex: 1, gap: space.xs },
+  body: { flex: 1, minWidth: 0, gap: space.xs },
   row: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: space.sm },
   value: { fontSize: 16, fontWeight: '600', fontVariant: ['tabular-nums'], color: colors.ink },
   label: { fontSize: 14, color: colors.muted },

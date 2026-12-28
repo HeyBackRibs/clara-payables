@@ -17,8 +17,8 @@ const terms = {
   principal_centavos: '9007199254740992', fine_centavos: '0', interest_centavos: '1',
   amount_centavos: '9007199254740993', status: common.status, rejection_code: null,
 };
-const item = { ...terms, bill_id: 'bill-a' };
-const second = { ...terms, bill_id: 'bill-b', principal_centavos: '6', amount_centavos: '7' };
+const item = { ...terms, bill_id: 'bill-a', effective_due_date: terms.due_date };
+const second = { ...item, bill_id: 'bill-b', principal_centavos: '6', amount_centavos: '7' };
 const run = {
   ...common, batch_id: batch.id, invalidated: false, effective_settlement_date: '2026-12-24',
   total_centavos: '9007199254741000', paid_centavos: null, items: [item, second],
@@ -32,6 +32,7 @@ const summary = {
   total_centavos: run.total_centavos, item_count: 2,
 };
 const task = { ...summary, kind: 'batch', batch_id: batch.id };
+const inbox = { workspace_id, signer_user_id: 'signer-1', signer_email: common.approver_email };
 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
@@ -44,10 +45,10 @@ afterEach(() => {
 test('loads one task per decision and strips unneeded fields', async () => {
   const one = { ...summary, item_count: 1, total_centavos: single.amount_centavos };
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
-    workspace_id, approvals: [{ ...task, items: run.items }, { ...one, kind: 'payment', payment_id: payment.id }],
+    ...inbox, approvals: [{ ...task, items: run.items }, { ...one, kind: 'payment', payment_id: payment.id }],
   }));
   await expect(getApprovals(new AbortController().signal)).resolves.toEqual({
-    workspace_id, approvals: [{ ...batch, ...summary }, { ...payment, ...one }],
+    ...inbox, approvals: [{ ...batch, ...summary }, { ...payment, ...one }],
   });
   expect(fetch).toHaveBeenCalledWith(`${base}/approvals`, expect.objectContaining({ method: 'GET', credentials: 'include' }));
 });
@@ -57,8 +58,10 @@ test.each([
   { approvals: [{ ...task, batch_id: '../other' }] }, { approvals: [{ ...task, item_count: 0 }] },
   { approvals: [{ ...task, total_centavos: 100 }] }, { approvals: [{ ...task, kind: 'bill' }] },
   { approvals: [], workspace_id: 'bad' },
+  { approvals: [], signer_user_id: undefined }, { approvals: [], signer_email: undefined },
+  { approvals: [], signer_user_id: ' ' }, { approvals: [], signer_email: null },
 ])('rejects malformed task lists: %j', async invalid => {
-  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ workspace_id, ...invalid }));
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...inbox, ...invalid }));
   await expect(getApprovals(new AbortController().signal)).rejects.toThrow(TypeError);
 });
 
@@ -67,7 +70,8 @@ test('normalizes a single review without retaining private fields or the mock co
   const { approval_rule, ...visible } = common;
   await expect(getApproval(payment)).resolves.toEqual({
     ...visible, ...payment, quote_id: single.quote_id, invalidated: false, total_centavos: terms.amount_centavos,
-    paid_centavos: null, effective_settlement_date: single.settlement_date, items: [{ ...terms, id: payment.id }],
+    paid_centavos: null, effective_settlement_date: single.settlement_date,
+    items: [{ ...terms, id: payment.id, effective_due_date: null }],
   });
 });
 
@@ -101,9 +105,24 @@ test.each([
   { items: [item, { ...second, bill_id: item.bill_id }] }, { items: [item, { ...second, status: 'UNKNOWN' }] },
   { items: [item, { ...second, fine_centavos: null, interest_centavos: null }] },
   { items: [{ ...item, interest_centavos: '0' }, second] },
+  { items: [item, { ...second, effective_due_date: undefined }] },
+  { items: [item, { ...second, effective_due_date: null }] },
+  { items: [item, { ...second, effective_due_date: '2026-12-22T00:00:00Z' }] },
+  { items: [item, { ...second, effective_due_date: '2026-12-20' }] },
+  { items: [item, { ...second, effective_due_date: '2026-12-25' }] },
 ])('rejects a malformed batch review: %j', async invalid => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...run, ...invalid }));
   await expect(getApproval(batch)).rejects.toThrow(TypeError);
+});
+
+test('retains provider grace dates and the printed due date for early settlement', async () => {
+  const early = {
+    ...second, due_date: '2026-12-28', effective_due_date: '2026-12-28', principal_centavos: '7', interest_centavos: '0',
+  };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    ...run, items: [{ ...item, effective_due_date: '2026-12-22' }, early],
+  }));
+  expect((await getApproval(batch)).items.map(row => row.effective_due_date)).toEqual(['2026-12-22', '2026-12-28']);
 });
 
 test('counts a reversal in paid before reversals and keeps the refusal alongside it', async () => {
@@ -124,6 +143,7 @@ test.each([
   { requested_date: '2026-12-22' }, { effective_settlement_date: '2026-12-25' }, { locked: true },
   { items: [item, { ...second, bill_id: 'bill-c' }] }, { items: [item, { ...second, payee_document: '123' }] },
   { items: [{ ...item, fine_centavos: '1', interest_centavos: '0' }, second] },
+  { items: [item, { ...second, effective_due_date: '2026-12-22' }] },
   { mock_code: '1234' }, { expires_at_sp: 'never' }, { challenge_id: '' },
 ])('withholds the code when batch terms drift or the challenge is invalid: %j', async changed => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(run)).mockResolvedValueOnce(json({ ...run, ...otp, ...changed }));

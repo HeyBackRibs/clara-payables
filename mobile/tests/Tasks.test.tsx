@@ -9,6 +9,7 @@ const user: User = {
 const request = { requester_email: 'operator@example.test', effective_settlement_date: '2026-12-24' };
 const data: Inbox = {
   workspace_id: '0123456789abcdef0123456789abcdef',
+  signer_user_id: user.user_id, signer_email: user.email,
   approvals: [
     { ...request, kind: 'batch', id: 'b1', item_count: 2, total_centavos: '9007199254740993' },
     { ...request, kind: 'payment', id: 'p1', item_count: 1, total_centavos: '9790' },
@@ -30,11 +31,25 @@ it('masks totals in the list and spoken labels, then reveals exact amounts toget
   expect(screen.getByText('R$ 90.071.992.547.409,93')).toBeVisible();
   expect(screen.getByText('R$ 97,90')).toBeVisible();
   expect(screen.getByRole('button', {
-    name: 'Batch · 2 boletos, Requested by operator@example.test, Effective date: 24/12/2026, R$ 90.071.992.547.409,93',
+    name: 'Batch · 2 boletos, Batch ID: b1, Requested by operator@example.test, Effective date: 24/12/2026, R$ 90.071.992.547.409,93',
   })).toBeVisible();
   expect(screen.getByRole('button', { name: /^Payment · 1 boleto, .*R\$ 97,90$/ })).toBeVisible();
   await events.press(screen.getByRole('button', { name: 'Hide amounts' }));
   expectMasked();
+});
+
+it.each(['payment', 'batch'] as const)('distinguishes identical %s tasks by their full visible and spoken IDs', async kind => {
+  const events = userEvent.setup();
+  const onOpen = jest.fn();
+  const ids = ['0123456789abcdef0123456789abcde1', '0123456789abcdef0123456789abcde2'];
+  const approvals = ids.map(id => ({ ...request, kind, id, item_count: 1, total_centavos: '9790' }));
+  await render(<Tasks {...props} data={{ ...data, approvals }} onOpen={onOpen} />);
+  for (const id of ids) {
+    const reference = `${kind === 'batch' ? 'Batch' : 'Payment'} ID: ${id}`;
+    expect(screen.getByText(reference)).toBeVisible();
+    await events.press(screen.getByRole('button', { name: new RegExp(reference) }));
+    expect(onOpen).toHaveBeenLastCalledWith({ kind, id });
+  }
 });
 
 it('opens each assigned request independently of a saved decision, even after it leaves the list', async () => {

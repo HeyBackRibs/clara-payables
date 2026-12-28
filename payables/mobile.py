@@ -296,7 +296,12 @@ def register(app, dsn, batch, draft, approval):
             row["effective_settlement_date"] = row[
                 "effective_settlement_date"
             ].isoformat()
-        return {"workspace_id": workspace_id, "approvals": rows}
+        return {
+            "workspace_id": workspace_id,
+            "signer_user_id": session["user_id"],
+            "signer_email": session["email"],
+            "approvals": rows,
+        }
 
     @api.get("/batches/<batch_id>", defaults={"operation": "view"})
     @api.post(

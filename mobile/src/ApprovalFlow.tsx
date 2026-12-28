@@ -20,13 +20,16 @@ const reasons = [['INCORRECT_AMOUNT', 'Incorrect amount'], ['WRONG_PAYEE', 'Wron
 // A resumed screen must not race the previous screen's save, decision or acknowledgment.
 const inFlight = new Map<string, Promise<void>>();
 
-export async function loadTasks(userId: string, signal: AbortSignal) {
-  let data = await api.getApprovals(signal);
-  const key = pendingKey('decision', data.workspace_id, userId);
+export async function loadTasks(user: api.User, signal: AbortSignal): Promise<{
+  data: api.Inbox; recovery: api.ApprovalRef | null;
+}> {
+  const data = await api.getApprovals(signal);
+  if (data.signer_user_id !== user.user_id || data.signer_email !== user.email) throw new api.ApiError(403);
+  const key = pendingKey('decision', data.workspace_id, user.user_id);
   const pending = inFlight.get(key);
   if (pending) {
     await pending;
-    data = await api.getApprovals(signal);
+    return loadTasks(user, signal);
   }
   const saved = await store.getItemAsync(key);
   let recovery: api.ApprovalRef | null = null;
@@ -48,6 +51,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
   const [detail, setDetail] = useState<api.ApprovalDetail | null>(null);
   const [step, setStep] = useState<Step>({ kind: 'review' });
   const [busy, setBusy] = useState(true);
+  const [unresolved, setUnresolved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(false);
   const active = () => mounted.current && AppState.currentState === 'active';
@@ -82,11 +86,20 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     try {
       const fresh = await api.getApproval(target);
       if (fresh.approver_email !== user.email) throw new api.ApiError(403);
-      if (active()) setDetail(fresh);
+      const uncertain = fresh.status === 'PENDING_APPROVAL' && await store.getItemAsync(key) === reference;
+      if (active()) {
+        setUnresolved(uncertain);
+        setDetail(fresh);
+      }
     } catch (problem) {
       // A reassigned request can no longer be recovered by the former signer.
       if (problem instanceof api.ApiError && problem.status === 403 && problem.code === 'FORBIDDEN') {
-        try { await forgetMatching(); } finally { onAccessDenied(); }
+        onAccessDenied();
+        // A different browser session can also receive 403 for the original signer's target.
+        const session = await api.getSession(new AbortController().signal);
+        if (session.csrf_token === token && session.user?.user_id === user.user_id && session.user.email === user.email) {
+          await forgetMatching();
+        }
         return;
       }
       throw problem;
@@ -111,13 +124,21 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       return;
     }
     if (!active()) return;
-    await store.setItemAsync(key, reference);
-    if (!active()) return;
+    if (!saved) await store.setItemAsync(key, reference);
+    if (!active()) {
+      if (!saved) await forgetMatching();
+      return;
+    }
     try {
       await send();
     } catch (problem) {
-      if (denied(problem) || (problem instanceof api.ApiError && problem.code === 'INVALID_OTP')) throw problem;
-      if (problem instanceof api.ApiError && problem.status < 500) setError(problem.message);
+      if (denied(problem)) throw problem;
+      if (problem instanceof api.ApiError && problem.code && [400, 404, 409, 423].includes(problem.status)) {
+        // Only a definitive denial of this attempt can release its own reference.
+        if (!saved) await forgetMatching();
+        if (problem.code === 'INVALID_OTP') throw problem;
+        setError(problem.message);
+      }
     }
     // Only a fresh read establishes the result, including after a lost response.
     if (active()) await reload();
@@ -164,7 +185,8 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
         <Text style={styles.demo}>Demo · Simulated funds</Text>
         {step.kind !== 'review' ? button('Back to review', back) : button(detail && detail.status !== 'PENDING_APPROVAL' ? 'Done' : 'Close', async () => {
           try {
-            if (detail) await forgetMatching();
+            // A pending read can overtake a disconnected decision before it acquires the lock.
+            if (detail && detail.status !== 'PENDING_APPROVAL') await forgetMatching();
           } finally {
             if (active()) onClose();
           }
@@ -178,12 +200,15 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
           {!busy && button('Check status', reload)}
         </View>
       ) : step.kind === 'review' ? (
-        <ApprovalReview detail={detail} busy={busy} error={error} onApprove={() => run(issue)}
+        <ApprovalReview detail={detail} busy={busy}
+          error={error ?? (unresolved ? 'Decision not confirmed. Check status before deciding again. Closing keeps this request in recovery.' : null)}
+          onApprove={() => run(issue)}
           onReject={() => { setError(null); setStep({ kind: 'reject' }); }} onCheck={() => run(check)} />
       ) : (
         <ScrollView contentContainerStyle={styles.group} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>
           <Text accessibilityRole="header" style={styles.title}>{step.kind === 'confirm' ? 'Confirm approval' : 'Reject request'}</Text>
-          <Text style={styles.body}>{detail.kind === 'batch' ? `Entire batch · ${detail.items.length} boletos` : detail.items[0].payee_name}</Text>
+          <Text style={styles.body}>{detail.kind === 'batch' ? 'Batch' : 'Payment'} ID: {detail.id}</Text>
+          <Text style={styles.body}>{detail.kind === 'batch' ? `Entire batch · ${detail.items.length} boleto${detail.items.length === 1 ? '' : 's'}` : detail.items[0].payee_name}</Text>
           <Text style={styles.title}>{brl(detail.total_centavos)}</Text>
           <Text style={styles.body}>Effective date: {detail.effective_settlement_date.split('-').reverse().join('/')}</Text>
           {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}

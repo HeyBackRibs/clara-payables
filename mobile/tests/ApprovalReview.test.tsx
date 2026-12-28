@@ -6,7 +6,7 @@ import { ApprovalReview } from '../src/ApprovalReview';
 const item: ApprovalItem = {
   id: 'paper', payee_name: 'Papelaria', payee_document: '12.345.678/0001-90', due_date: '2026-12-15',
   principal_centavos: '10001', fine_centavos: '200', interest_centavos: '9', amount_centavos: '10210',
-  status: 'PENDING_APPROVAL', rejection_code: null,
+  status: 'PENDING_APPROVAL', rejection_code: null, effective_due_date: null,
 };
 const second = { ...item, id: 'box', payee_name: 'Embalagens', payee_document: '111.222.333-44',
   principal_centavos: '9790', fine_centavos: '0', interest_centavos: '0', amount_centavos: '9790' };
@@ -14,7 +14,9 @@ const batch: ApprovalDetail = {
   kind: 'batch', id: 'batch-1', requester_email: 'operator@example.test', approver_email: 'ana@example.test',
   requested_date: '2026-12-20', effective_settlement_date: '2026-12-21', total_centavos: '20000', paid_centavos: null,
   status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: true, schedule_paused: false,
-  is_scheduled: false, locked: false, invalidated: false, quote_id: null, items: [item, second],
+  is_scheduled: false, locked: false, invalidated: false, quote_id: null,
+  items: [{ ...item, due_date: '2026-12-13', effective_due_date: '2026-12-14' },
+    { ...second, effective_due_date: second.due_date }],
 };
 const single: ApprovalDetail = { ...batch, kind: 'payment', id: 'paper', quote_id: 'quote',
   total_centavos: '10210', items: [item] };
@@ -26,7 +28,8 @@ function button(name: string) {
 
 test('shows submitted terms and only one decision for the entire batch', async () => {
   await render(<ApprovalReview {...props} detail={batch} />);
-  for (const value of ['operator@example.test', 'ana@example.test', '20/12/2026', '21/12/2026', 'R$ 200,00',
+  for (const value of ['Batch ID: batch-1', 'Bill ID: paper', 'Bill ID: box', '13/12/2026', 'Provider-adjusted due date', '14/12/2026',
+    'operator@example.test', 'ana@example.test', '20/12/2026', '21/12/2026', 'R$ 200,00',
     'Papelaria', 'CNPJ or CPF: 12.345.678/0001-90', 'R$ 100,01', 'R$ 2,00', 'R$ 0,09', 'R$ 102,10', 'Embalagens']) {
     expect(screen.getByText(value)).toBeVisible();
   }
@@ -44,7 +47,7 @@ test('keeps paid and refused items visible after partial settlement, with no rep
   const onCheck = jest.fn();
   await render(<ApprovalReview {...props} detail={detail} onCheck={onCheck} />);
   for (const value of ['Partially settled', '2 boletos · Approved total', 'R$ 200,00', 'Paid before reversals: R$ 97,90',
-    'Papelaria', 'Failed', 'Reason: Already paid elsewhere', 'Embalagens', 'Paid']) {
+    'Batch ID: batch-1', 'Bill ID: paper', 'Bill ID: box', 'Papelaria', 'Failed', 'Reason: Already paid elsewhere', 'Embalagens', 'Paid']) {
     expect(screen.getByText(value)).toBeVisible();
   }
   expect(screen.queryByRole('button', { name: /Approve|Reject/ })).toBeNull();
@@ -76,6 +79,8 @@ test.each([
 
 test('distinguishes an immediate payment, a future release and an approval without execution', async () => {
   await render(<ApprovalReview {...props} detail={single} />);
+  expect(screen.getByText('Payment ID: paper')).toBeVisible();
+  expect(screen.queryByText(/^Bill ID:|Provider-adjusted due date/)).toBeNull();
   expect(button('Approve and Pay')).toBeEnabled();
   const scheduled = { ...single, is_scheduled: true };
   await screen.rerender(<ApprovalReview {...props} detail={scheduled} />);
@@ -87,6 +92,7 @@ test('distinguishes an immediate payment, a future release and an approval witho
   expect(screen.getByText(/will not reserve funds or run the scheduled payment/)).toBeVisible();
   await screen.rerender(<ApprovalReview {...props} detail={{ ...paused, status: 'SCHEDULED',
     items: [{ ...item, status: 'SCHEDULED' }] }} />);
+  expect(screen.getByText('Payment ID: paper')).toBeVisible();
   expect(screen.getByText('Scheduled · paused')).toBeVisible();
   expect(screen.getByText(/This schedule will not run/)).toBeVisible();
   expect(screen.queryByRole('button', { name: /Approve|Reject/ })).toBeNull();

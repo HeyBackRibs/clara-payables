@@ -4,6 +4,7 @@ from functools import partial
 
 import pytest
 
+from payables.scheduler import run_due
 from tests import test_mobile_submit as submission
 from tests.batches import conftest as batches
 from tests.batches.test_atomicity import _compete
@@ -11,11 +12,13 @@ from tests.mobile_helpers import API, login
 from tests.test_authorization import _events
 from tests.test_execution import (
     CSRF,
+    MORNING,
     NOW,
     _challenge,
     _outcome,
     _post,
     _review,
+    _scheduled_review,
     _sign_in,
     _update,
 )
@@ -24,20 +27,28 @@ client = submission.client
 sends = batches.sends
 
 
-@pytest.fixture
-def pending(client):
+def _pending(client, db, *, scheduled=False):
     web = client.application.test_client()
     _sign_in(web, "operator")
-    quote = _review(web)
+    quote = _scheduled_review(web, db) if scheduled else _review(web)
     submit = _challenge(web, quote)
     path = f"/payments/{quote['payment_id']}/confirm"
     assert _post(web, path, **submit)["status"] == "PENDING_APPROVAL"
     return web, quote, submit
 
 
-def _code(client, headers, quote):
+@pytest.fixture
+def pending(client, db):
+    return _pending(client, db)
+
+
+def _code(client, headers, quote, *, scheduled=False, enabled=True):
     pid = quote["payment_id"]
-    detail = submission._status(client, pid, "PENDING_APPROVAL").json
+    detail = submission._status(
+        client, pid, "PENDING_APPROVAL", paused=scheduled and not enabled
+    ).json
+    assert detail["is_scheduled"] is scheduled
+    assert detail["execution_enabled"] is enabled
     assert detail["quote_id"] == quote["quote_id"]
     assert detail["approver_email"] == "approver@clara.test"
     assert detail["requested_date"] == detail["settlement_date"] == "2026-12-24"
@@ -51,7 +62,8 @@ def _code(client, headers, quote):
     )
     assert response.status_code == 200, response.text
     otp = response.json
-    assert otp.pop("expires_at_sp") == (NOW + timedelta(seconds=120)).isoformat()
+    now = client.application.config["QUOTE_CLOCK"]()
+    assert otp.pop("expires_at_sp") == (now + timedelta(seconds=120)).isoformat()
     form = {
         "action": "approve",
         "challenge_id": otp.pop("challenge_id"),
@@ -68,6 +80,8 @@ def test_web_submit_mobile_approval_and_recovery(client, pending, db, sends):
     headers = login(client, "approver")
     inbox = client.get(f"{API}/approvals").json
     assert inbox["workspace_id"] == client.get(f"{API}/account").json["workspace_id"]
+    assert inbox["signer_user_id"] == "demo-002"
+    assert inbox["signer_email"] == "approver@clara.test"
     assert inbox["approvals"] == [
         {
             "kind": "payment",
@@ -114,6 +128,59 @@ def test_web_submit_mobile_approval_and_recovery(client, pending, db, sends):
     }
     assert sends == [10210]
     submission._paid(db, quote, submit, approve, origin="web")
+
+
+@pytest.mark.parametrize(
+    "scheduled,enabled", [(False, False), (True, True), (True, False)]
+)
+def test_approval_without_immediate_dispatch(
+    client, db, database_url, sends, scheduled, enabled
+):
+    _, quote, submit = _pending(client, db, scheduled=scheduled)
+    pid = quote["payment_id"]
+    if not enabled:
+        db.execute("UPDATE global_flags SET ap_payment_execution_enabled=false")
+        db.commit()
+    headers = login(client, "approver")
+    approve = _code(client, headers, quote, scheduled=scheduled, enabled=enabled)
+    confirm = partial(
+        client.post, f"{API}/payments/{pid}/confirm", headers=headers, json=approve
+    )
+    status = "SCHEDULED" if scheduled else "AUTHORIZED"
+    paused = scheduled and not enabled
+    expected = {"payment_id": pid, "status": status, "schedule_paused": paused}
+    result = confirm()
+    assert (result.status_code, result.json) == (200, expected)
+    if not enabled:
+        db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+        db.commit()
+    replay = confirm()
+    assert (replay.status_code, replay.json) == (200, expected)
+    if paused:
+        run_due(database_url, clock=lambda: MORNING)
+    submission._status(client, pid, status, paused=paused)
+    now = client.application.config["QUOTE_CLOCK"]()
+    assert db.execute("""
+        SELECT display_status, is_scheduled, schedule_paused, effective_settlement_date,
+               approved_by_user_id, approved_at_sp, authorized_at_sp, dispatch_state
+        FROM payment_overview
+    """).fetchall() == [
+        (status, scheduled, paused, NOW.date(), "demo-002", now, now, None)
+    ]
+    assert db.execute("""
+        SELECT action, user_id, challenge_id::text FROM authorization_receipts
+        ORDER BY action DESC
+    """).fetchall() == [
+        ("submit", "demo-001", submit["challenge_id"]),
+        ("approve", "demo-002", approve["challenge_id"]),
+    ]
+    assert [e["payment_id"] for e in _events(db, "ap_payment_submitted")] == [pid]
+    assert _events(db, "ap_payment_approved") == [
+        {"payment_id": pid, "approver_user_id": "demo-002", "approval_latency_ms": 0}
+    ]
+    assert not _events(db, "ap_payment_execution_attempted")
+    assert sends == []
+    submission._unreserved(db)
 
 
 def test_web_and_mobile_confirm_same_approval(
