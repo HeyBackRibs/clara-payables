@@ -89,6 +89,8 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     result = overview.get_json()
     rows = result.pop("payments")
     assert result == {
+        "workspace_id": workspace_id,
+        "schedule_enabled": False,
         "counts": {"overview": 7, "pending": 2, "drafts": 2},
         "sent_centavos": "19450",
         "pending_centavos": "14475",
@@ -237,6 +239,7 @@ def test_dashboard_reads_balance_and_payments_from_one_snapshot(
 
 def test_search_filters_rows_and_counts_but_not_totals(client: FlaskClient) -> None:
     headers = login(client)
+    workspace_id = client.get(f"{API}/account").json["workspace_id"]
     for filters, ids, counts in (
         ({"tab": "pending"}, [6, 7], (7, 2, 2)),
         ({"q": "  sao bento  "}, [3], (1, 0, 0)),
@@ -252,6 +255,8 @@ def test_search_filters_rows_and_counts_but_not_totals(client: FlaskClient) -> N
             f"dashboard-{n}" for n in ids
         ], filters
         assert result == {
+            "workspace_id": workspace_id,
+            "schedule_enabled": False,
             "counts": dict(zip(("overview", "pending", "drafts"), counts, strict=True)),
             "sent_centavos": "19450",
             "pending_centavos": "14475",

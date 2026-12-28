@@ -53,18 +53,78 @@ export type PaymentRow = Dashboard['payments']['payments'][number] & {
   source: string;
   entry_channel: 'web' | 'mobile';
   batch_id: string | null;
+  draft_id: string | null;
+  requester_user_id: string;
+  has_quote: boolean;
   effective_settlement_date: string | null;
   is_scheduled: boolean;
   rejection_code: string | null;
 };
-export type PaymentResults = { payments: PaymentRow[]; counts: Dashboard['payments']['counts'] };
+export type PaymentResults = {
+  workspace_id: string;
+  schedule_enabled: boolean;
+  payments: PaymentRow[];
+  counts: Dashboard['payments']['counts'];
+};
+
+export type Timing = { timing: 'now' } | { timing: 'schedule'; settlement_date: string };
+export type Bill = { payee_name: string; payee_document: string; due_date: string; amount_centavos: string };
+export type Fields = Bill & { payment_code: string; expense_details: string };
+export type Lookup = {
+  payment_code: string;
+  source: 'typed' | 'upload';
+  bill: Bill | null;
+  encoded_amount_centavos?: string | null;
+  demo?: Bill & { expense_details: string; settlement_date: string };
+};
+export type SavedDraft = {
+  draft_id: string;
+  payment_id: string;
+  payment_code: string;
+  expense_details: string;
+  bill: Bill;
+};
+type Terms = Omit<Bill, 'amount_centavos'> & {
+  payment_id: string;
+  quote_id: string;
+  settlement_date: string;
+  is_scheduled: boolean;
+  principal_centavos: string;
+  fine_centavos: string;
+  interest_centavos: string;
+};
+export type Quote = Terms & {
+  effective_due_date: string;
+  requested_date: string;
+  cutoff_rolled: boolean;
+  quote_centavos: string;
+  interest_days: number;
+  days_late: number;
+};
+export type Challenge = Terms & {
+  challenge_id: string;
+  mock_code: string;
+  expires_at_sp: string;
+  approval_rule: 'none' | 'one_approver';
+  approver_email: string | null;
+  execution_enabled: boolean;
+  schedule_enabled: boolean;
+  schedule_paused: boolean;
+  amount_centavos: string;
+};
+export type PaymentOutcome = {
+  payment_id: string;
+  status: string;
+  schedule_paused: boolean;
+  rejection_code?: string | null;
+};
 
 export const origin = Platform.OS === 'web' ? '' :
   Platform.OS === 'android' ? 'http://10.0.2.2:8003' : 'http://127.0.0.1:8003';
 
 export class ApiError extends Error {
-  constructor(readonly status: number) {
-    super(`Demo request failed (${status}).`);
+  constructor(readonly status: number, readonly code?: string, message?: string) {
+    super(message ?? `Demo request failed (${status}).`);
   }
 }
 
@@ -82,7 +142,22 @@ function text(value: unknown): string {
   return value;
 }
 
-async function request(path: string, signal?: AbortSignal, token?: string, body?: Record<string, string | undefined>) {
+async function responseError(response: Response, json: boolean) {
+  if (json) {
+    const data = await response.json().catch(() => null);
+    if (typeof data?.error === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(data.error) &&
+        typeof data.message === 'string' && data.message.trim() && data.message.length <= 500 &&
+        !/[<>\x00-\x1f]/.test(data.message)) {
+      return new ApiError(response.status, data.error, data.message);
+    }
+  }
+  return new ApiError(response.status);
+}
+
+async function request(
+  path: string, signal?: AbortSignal, token?: string, body?: Record<string, string | undefined>,
+  upload?: { extension: string; bytes: ArrayBuffer },
+) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal?.aborted) abort();
@@ -94,12 +169,17 @@ async function request(path: string, signal?: AbortSignal, token?: string, body?
       signal: controller.signal,
       ...(token === undefined ? { method: 'GET' } : {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token },
-        body: JSON.stringify(body ?? {}),
+        headers: {
+          'X-CSRF-Token': token,
+          ...(upload ? { 'Content-Type': 'application/octet-stream', 'X-File-Extension': upload.extension }
+            : { 'Content-Type': 'application/json' }),
+        },
+        body: upload ? upload.bytes : JSON.stringify(body ?? {}),
       }),
     });
-    if (!response.ok) throw new ApiError(response.status);
-    valid(/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? ''));
+    const json = /^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '');
+    if (!response.ok) throw await responseError(response, json);
+    valid(json);
     return object(await response.json());
   } finally {
     clearTimeout(timeout);
@@ -169,10 +249,15 @@ function nullableText(value: unknown): string | null {
   return value === null ? null : text(value);
 }
 
+function paymentStatus(value: unknown): string {
+  const status = text(value);
+  valid(paymentStatuses.some(known => known === status));
+  return status;
+}
+
 function payment(value: unknown) {
   const row = object(value);
-  const status = text(row.status);
-  valid(paymentStatuses.some(known => known === status));
+  const status = paymentStatus(row.status);
   valid(typeof row.schedule_paused === 'boolean');
   return {
     payment_id: text(row.payment_id),
@@ -220,6 +305,20 @@ export async function getDashboard(token: string, signal: AbortSignal): Promise<
   };
 }
 
+function timestamp(value: unknown): string {
+  const stamp = text(value);
+  isoDate(stamp.slice(0, 10));
+  valid(/^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?[+-](?:[01]\d|2[0-3]):[0-5]\d$/
+    .test(stamp.slice(10)));
+  return stamp;
+}
+
+function workspace(value: unknown): string {
+  const id = text(value);
+  valid(/^[0-9a-f]{32}$/.test(id));
+  return id;
+}
+
 function ledgerEntry(value: unknown): LedgerEntry {
   const row = object(value);
   const { entry_type } = row;
@@ -229,30 +328,30 @@ function ledgerEntry(value: unknown): LedgerEntry {
   valid((entry_type === 'FUNDING') === (payment_id === null));
   const amount_centavos = cents(row.amount_centavos);
   valid(amount_centavos !== '0');
-  const created_at_sp = text(row.created_at_sp);
-  isoDate(created_at_sp.slice(0, 10));
-  valid(/^T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?[+-](?:[01]\d|2[0-3]):[0-5]\d$/
-    .test(created_at_sp.slice(10)));
+  const created_at_sp = timestamp(row.created_at_sp);
   return { entry_id: text(row.entry_id), payment_id, entry_type, amount_centavos, created_at_sp };
 }
 
 export async function getAccount(signal: AbortSignal): Promise<AccountData> {
   const data = await request('/account', signal);
-  const workspace_id = text(data.workspace_id);
-  valid(/^[0-9a-f]{32}$/.test(workspace_id) && Array.isArray(data.entries));
+  const workspace_id = workspace(data.workspace_id);
+  valid(Array.isArray(data.entries));
   return { ...balances(data), workspace_id, entries: data.entries.map(ledgerEntry) };
 }
 
 function searchRow(value: unknown): PaymentRow {
   const row = object(value);
   valid(row.rail === 'boleto' && (row.entry_channel === 'web' || row.entry_channel === 'mobile'));
-  valid(typeof row.is_scheduled === 'boolean');
+  valid(typeof row.is_scheduled === 'boolean' && typeof row.has_quote === 'boolean');
   return {
     ...payment(row),
     payee_document: text(row.payee_document),
     source: text(row.source),
     entry_channel: row.entry_channel,
     batch_id: nullableText(row.batch_id),
+    draft_id: nullableText(row.draft_id),
+    requester_user_id: text(row.requester_user_id),
+    has_quote: row.has_quote,
     effective_settlement_date: row.effective_settlement_date === null ? null : isoDate(row.effective_settlement_date),
     is_scheduled: row.is_scheduled,
     rejection_code: nullableText(row.rejection_code),
@@ -264,8 +363,11 @@ export async function searchPayments(
 ): Promise<PaymentResults> {
   const { tab, q, status, due_from, due_to } = filters;
   const data = await request('/payments/search', signal, token, { tab, q, status, due_from, due_to });
-  valid(Array.isArray(data.payments));
-  return { counts: tabCounts(data.counts), payments: data.payments.map(searchRow) };
+  valid(Array.isArray(data.payments) && typeof data.schedule_enabled === 'boolean');
+  return {
+    workspace_id: workspace(data.workspace_id), schedule_enabled: data.schedule_enabled,
+    counts: tabCounts(data.counts), payments: data.payments.map(searchRow),
+  };
 }
 
 export function isRequestId(value: string): boolean {
@@ -292,4 +394,207 @@ export async function getFundingReceipt(requestId: string): Promise<void> {
   valid(isRequestId(requestId));
   const data = await request(`/requests/${requestId}`);
   verifyFunding(data, requestId, 'GET');
+}
+
+function identifier(value: unknown): string {
+  const id = text(value);
+  valid(/^[\w-][\w.:-]*$/.test(id));
+  return id;
+}
+
+function codeLine(value: unknown): string {
+  const code = text(value);
+  valid(/^\d{47}$/.test(code));
+  return code;
+}
+
+function payee(data: Record<string, unknown>) {
+  return {
+    payee_name: text(data.payee_name), payee_document: text(data.payee_document), due_date: isoDate(data.due_date),
+  };
+}
+
+function encodedAmount(code: string) {
+  return code.slice(37).replace(/^0+/, '') || null;
+}
+
+function bill(value: unknown, paymentCode: string): Bill {
+  const data = object(value);
+  const amount_centavos = cents(data.amount_centavos);
+  const encoded = encodedAmount(paymentCode);
+  valid(amount_centavos !== '0' && (!encoded || amount_centavos === encoded));
+  return { ...payee(data), amount_centavos };
+}
+
+export async function createDraft(token: string, requestId: string): Promise<string> {
+  valid(isRequestId(requestId));
+  const data = await request('/drafts', undefined, token, { request_id: requestId });
+  valid(Object.keys(data).length === 1);
+  return identifier(data.draft_id);
+}
+
+export async function draftReceipt(requestId: string): Promise<string> {
+  valid(isRequestId(requestId));
+  const data = await request(`/requests/${requestId}`);
+  valid(data.request_id === requestId && data.action === 'start' && data.applied === true &&
+    Object.keys(data).length === 4);
+  return identifier(data.draft_id);
+}
+
+export async function loadDraft(draftId: string, signal?: AbortSignal): Promise<SavedDraft> {
+  const data = await request(`/drafts/${identifier(draftId)}`, signal);
+  valid(data.draft_id === draftId && data.status === 'DRAFT' && typeof data.expense_details === 'string');
+  const payment_code = codeLine(data.payment_code);
+  return {
+    draft_id: draftId, payment_id: identifier(data.payment_id), payment_code,
+    expense_details: data.expense_details, bill: bill(data.bill, payment_code),
+  };
+}
+
+function lookup(data: Record<string, unknown>, source: Lookup['source'], demo: boolean): Lookup {
+  valid(data.source === source && (data.demo !== undefined) === demo);
+  const payment_code = codeLine(data.payment_code);
+  if (data.bill !== null) {
+    valid(!demo && data.encoded_amount_centavos === undefined);
+    return { payment_code, source, bill: bill(data.bill, payment_code) };
+  }
+  const encoded = encodedAmount(payment_code);
+  valid(data.encoded_amount_centavos === encoded);
+  const result: Lookup = { payment_code, source, bill: null, encoded_amount_centavos: encoded };
+  if (demo) {
+    const sample = object(data.demo);
+    valid(encoded && (sample.amount_centavos === undefined || sample.amount_centavos === encoded));
+    result.demo = {
+      ...payee(sample), amount_centavos: encoded, expense_details: text(sample.expense_details),
+      settlement_date: isoDate(sample.settlement_date),
+    };
+  }
+  return result;
+}
+
+export async function lookupBoleto(
+  token: string, draftId: string, input: { payment_code: string } | { demo: '1'; timing: 'now' | 'schedule' },
+): Promise<Lookup> {
+  const data = await request(`/drafts/${identifier(draftId)}/lookup`, undefined, token,
+    'demo' in input ? { demo: input.demo, timing: input.timing } : { payment_code: input.payment_code });
+  if ('payment_code' in input) valid(data.payment_code === input.payment_code.replace(/[ .-]/g, ''));
+  return lookup(data, 'typed', 'demo' in input);
+}
+
+export async function uploadBoleto(
+  token: string, draftId: string, extension: string, bytes: Uint8Array,
+): Promise<Lookup> {
+  valid(['.xml', '.pdf', '.jpg', '.png'].includes(extension) && bytes.byteLength <= 10_000_000);
+  const body = bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes.buffer : new Uint8Array(bytes).buffer;
+  const data = await request(`/drafts/${identifier(draftId)}/upload`, undefined, token, undefined,
+    { extension, bytes: body });
+  return lookup(data, 'upload', false);
+}
+
+export async function saveDraft(token: string, draftId: string, fields: Fields): Promise<string> {
+  const { payment_code, payee_name, payee_document, due_date, amount_centavos, expense_details } = fields;
+  const data = await request(`/drafts/${identifier(draftId)}/save`, undefined, token, {
+    payment_code, payee_name, payee_document, due_date, amount_centavos: cents(amount_centavos), expense_details,
+  });
+  valid(data.draft_id === draftId && data.status === 'DRAFT');
+  return identifier(data.payment_id);
+}
+
+export async function cancelDraft(token: string, draftId: string, saved: boolean): Promise<void> {
+  const data = await request(`/drafts/${identifier(draftId)}/${saved ? 'cancel' : 'discard'}`, undefined, token);
+  valid(data.draft_id === draftId && data.status === 'CANCELED');
+}
+
+function terms(data: Record<string, unknown>): Terms {
+  valid(typeof data.is_scheduled === 'boolean');
+  const principal_centavos = cents(data.principal_centavos);
+  valid(principal_centavos !== '0');
+  return {
+    ...payee(data), payment_id: identifier(data.payment_id), quote_id: identifier(data.quote_id),
+    is_scheduled: data.is_scheduled, settlement_date: isoDate(data.settlement_date),
+    principal_centavos, fine_centavos: cents(data.fine_centavos), interest_centavos: cents(data.interest_centavos),
+  };
+}
+
+export async function quoteDraft(
+  token: string, draftId: string, paymentCode: string, timing: Timing,
+): Promise<Quote> {
+  const data = await request(`/drafts/${identifier(draftId)}/quote`, undefined, token, {
+    canonical_payment_code: paymentCode, timing: timing.timing,
+    settlement_date: timing.timing === 'schedule' ? timing.settlement_date : undefined,
+  });
+  const reviewed = terms(data);
+  const encoded = encodedAmount(codeLine(paymentCode));
+  valid(!encoded || reviewed.principal_centavos === encoded);
+  const requested_date = isoDate(data.requested_date);
+  const quote_centavos = cents(data.quote_centavos);
+  valid(reviewed.is_scheduled === (timing.timing === 'schedule'));
+  if (timing.timing === 'schedule') valid(requested_date === timing.settlement_date);
+  valid(reviewed.settlement_date >= requested_date && data.cutoff_rolled === (reviewed.settlement_date !== requested_date));
+  valid(BigInt(quote_centavos) === BigInt(reviewed.principal_centavos) + BigInt(reviewed.fine_centavos) +
+    BigInt(reviewed.interest_centavos));
+  return {
+    ...reviewed, requested_date, quote_centavos, cutoff_rolled: data.cutoff_rolled,
+    effective_due_date: isoDate(data.effective_due_date), days_late: count(data.days_late),
+    interest_days: count(data.interest_days),
+  };
+}
+
+export async function issueCode(token: string, quote: Quote): Promise<Challenge> {
+  const data = await request(`/payments/${identifier(quote.payment_id)}/code`, undefined, token, {
+    action: 'submit', quote_id: quote.quote_id,
+  });
+  const confirmed = terms(data);
+  valid(Object.entries(confirmed).every(([key, value]) => quote[key as keyof Terms] === value));
+  valid(data.amount_centavos === quote.quote_centavos && data.status === 'DRAFT' && data.rail === 'boleto');
+  valid(data.approval_rule === 'none' || data.approval_rule === 'one_approver');
+  const approver_email = nullableText(data.approver_email);
+  valid(data.approval_rule === 'none' || approver_email !== null);
+  valid(typeof data.execution_enabled === 'boolean' && typeof data.schedule_enabled === 'boolean' &&
+    typeof data.schedule_paused === 'boolean');
+  const mock_code = text(data.mock_code);
+  valid(/^\d{5}$/.test(mock_code));
+  return {
+    ...confirmed, amount_centavos: data.amount_centavos, challenge_id: identifier(data.challenge_id),
+    mock_code, expires_at_sp: timestamp(data.expires_at_sp), approval_rule: data.approval_rule, approver_email,
+    execution_enabled: data.execution_enabled, schedule_enabled: data.schedule_enabled,
+    schedule_paused: data.schedule_paused,
+  };
+}
+
+function outcome(data: Record<string, unknown>, paymentId: string): PaymentOutcome {
+  valid(data.payment_id === paymentId && typeof data.schedule_paused === 'boolean');
+  return {
+    payment_id: paymentId, status: paymentStatus(data.status), schedule_paused: data.schedule_paused,
+    ...(data.rejection_code === undefined ? {} : { rejection_code: nullableText(data.rejection_code) }),
+  };
+}
+
+export async function invalidateCode(token: string, challenge: Challenge): Promise<PaymentOutcome> {
+  const data = await request(`/payments/${identifier(challenge.payment_id)}/invalidate`, undefined, token, {
+    challenge_id: challenge.challenge_id,
+  });
+  return outcome(data, challenge.payment_id);
+}
+
+export async function confirmPayment(token: string, challenge: Challenge, code: string): Promise<PaymentOutcome> {
+  const data = await request(`/payments/${identifier(challenge.payment_id)}/confirm`, undefined, token, {
+    action: 'submit', challenge_id: challenge.challenge_id, code,
+  });
+  return outcome(data, challenge.payment_id);
+}
+
+export async function paymentStatusById(paymentId: string, signal?: AbortSignal): Promise<PaymentOutcome> {
+  return outcome(await request(`/payments/${identifier(paymentId)}/approval`, signal), paymentId);
+}
+
+export async function reconcilePayment(token: string, paymentId: string): Promise<PaymentOutcome> {
+  return outcome(await request(`/payments/${identifier(paymentId)}/reconcile`, undefined, token), paymentId);
+}
+
+export async function cancelPayment(token: string, paymentId: string): Promise<PaymentOutcome> {
+  const result = outcome(await request(`/payments/${identifier(paymentId)}/cancel`, undefined, token), paymentId);
+  valid(result.status === 'CANCELED');
+  return result;
 }

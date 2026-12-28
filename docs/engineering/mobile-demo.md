@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, Home, Account history, operator-only simulated funding, payment search and sign-out. Mobile batch decisions and ingestion are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions, individual submission and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, Home, Account history, operator-only simulated funding, payment search, individual boleto capture and submission, and sign-out. Individual approval remains on web. Mobile batch decisions and ingestion are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -46,13 +46,21 @@ Home uses `POST /dashboard {}`. A single repeatable-read transaction returns `ac
 
 The native app retains the funding reference until the operator acknowledges the verified credit with **Done**. A 401 or 403 during a read, credit or receipt lookup blocks the workspace until session revalidation. Keep the request ID, not the displayed ledger or search text.
 
+## Individual boleto submission
+
+Payment search also returns `workspace_id` and the combined `schedule_enabled` permission. `--enable-scheduling` opts the fresh synthetic workspace into scheduling, independently of `--enable-execution`. Only the requesting operator may use these commands.
+
+- `POST /drafts {request_id}` returns `draft_id`. `GET /requests/{request_id}` recovers the same reference with action `start`. `GET /drafts/{id}` resumes a saved draft.
+- POST suffixes on `/drafts/{id}` use `capture` and `drafts`: `/lookup {payment_code}` or **Auto-fill** `{demo:"1",timing}`; `/upload` accepts raw `application/octet-stream` from Expo DocumentPicker with `X-File-Extension` (.pdf/.xml/.png/.jpg, maximum 10,000,000 bytes). This reads test metadata, not OCR. `/save` takes `payment_code`, `payee_name`, `payee_document`, `amount_centavos` as a decimal integer string, `due_date` and `expense_details`. It returns `payment_id`. `/discard` is for unsaved work and `/cancel` for saved drafts. `/quote {canonical_payment_code,timing,settlement_date?}` requests a fresh registry quote with timing `now` or `schedule`.
+- `POST /payments/{id}/code {action:"submit",quote_id}` binds the challenge to current terms. `/confirm {action:"submit",challenge_id,code}` requires a separate tap. `/invalidate {challenge_id}` abandons the code. `GET /payments/{id}/approval` reads the original status, including an unsubmitted draft. `/reconcile {}` checks the original execution key without resending. `/cancel {}` uses the shared cancellation policy. These paths never operate on batch members.
+- Individual outcomes include the persisted `schedule_paused` state. Opening an explicit payment row always targets that payment. A separate pending submission stays recoverable until its own acknowledgment.
+
 ## Subsequent parity
 
-The following routes are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
-- Operators: `POST /drafts {request_id}` returns `draft_id`; `GET /drafts/{id}` resumes owned work. POST suffixes on `/drafts/{id}` use `capture` and `drafts`: `/lookup {payment_code}` or **Auto-fill** `{demo:"1",timing}`; `/upload` accepts raw bytes from Expo DocumentPicker with `X-File-Extension` (.pdf/.xml/.png/.jpg, maximum 10,000,000 bytes). Use the current metadata extractor, not OCR. A lookup may return an unknown bill; require missing details before saving. `/save` takes code, payee name/document, amount in integer centavos as a string, due date and expense details, returning `payment_id`. Adapt to existing exact input validation. `/discard` and `/cancel` respect draft state. `/quote {canonical_payment_code,timing,settlement_date?}` adapts `/mock-registry/boletos/quote` and returns quote ID, pricing breakdown and resolved dates.
+The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 - Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
 - Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission.
-- Add standalone items to `/approvals`. `GET /payments/{id}/approval` and POST `/payments/{id}/{operation}` reuse `approvals` and `authorization`. Both resources support the decision verbs above; individual `/code` also takes `quote_id`. Only requester operators submit (`action:"submit"`) or `/cancel` when permitted. Preserve `none` versus `one_approver`. Authorized participants can POST `/reconcile` for existing attempts. Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
+- Add standalone items to `/approvals`, extend individual review to the designated approver and enable their separate approval and rejection actions. Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
 
 ## Denials, recovery and origin
 

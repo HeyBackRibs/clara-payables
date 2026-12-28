@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { randomUUID } from 'expo-crypto';
+import { getDocumentAsync, type DocumentPickerResult } from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
 import { useLayoutEffect } from 'react';
 import { AppState } from 'react-native';
@@ -10,6 +11,7 @@ import * as api from '../src/api';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
 jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
+jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: jest.fn(), deleteItemAsync: jest.fn() }));
 
 const preset = { email: 'operator@clara.test', password: 'local' };
@@ -24,6 +26,7 @@ const overview = {
 };
 
 const accountData = { ...overview.account, workspace_id: 'a'.repeat(32), entries: [] };
+const searchData = { workspace_id: accountData.workspace_id, schedule_enabled: true, counts: overview.payments.counts, payments: [] };
 const draft = {
   payment_id: 'a', payee_name: 'Previous recipient', amount_centavos: '1357', status: 'DRAFT', due_date: '2026-12-28',
 };
@@ -40,7 +43,7 @@ const fundedAccount = {
   ],
 };
 
-function mockFundingStore() {
+function mockPendingStore() {
   const saved = new Map<string, string>();
   jest.mocked(randomUUID).mockReturnValue(requestId);
   jest.mocked(SecureStore.getItemAsync).mockImplementation(async key => saved.get(key) ?? null);
@@ -75,6 +78,11 @@ beforeEach(() => { AppState.currentState = 'active'; });
 afterEach(() => {
   AppState.currentState = initialState;
   jest.restoreAllMocks();
+  jest.mocked(getDocumentAsync).mockReset();
+  jest.mocked(SecureStore.getItemAsync).mockReset();
+  jest.mocked(SecureStore.setItemAsync).mockReset();
+  jest.mocked(SecureStore.deleteItemAsync).mockReset();
+  jest.mocked(randomUUID).mockReset();
 });
 
 test('a failed sign-in stays on the form; sign-out hides balances even when the server is unreachable', async () => {
@@ -159,7 +167,7 @@ test.each([
 
 test.each(['Account refresh', 'funding POST', 'receipt lookup'])('%s access denial blocks the workspace until explicit revalidation', async source => {
   const changeState = watchAppState();
-  const saved = mockFundingStore();
+  const saved = mockPendingStore();
   const check = jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   jest.spyOn(api, 'getAccount').mockResolvedValueOnce(accountData).mockRejectedValue(new api.ApiError(403));
@@ -193,7 +201,7 @@ test.each(['Account refresh', 'funding POST', 'receipt lookup'])('%s access deni
 });
 
 test('a confirmed credit hides the previous Account and Done until the fresh ledger arrives', async () => {
-  mockFundingStore();
+  mockPendingStore();
   jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
@@ -220,7 +228,7 @@ test('a confirmed credit hides the previous Account and Done until the fresh led
 });
 
 test('same-actor retry after funding denial returns to masked Home and recovers the saved receipt without replay', async () => {
-  const saved = mockFundingStore();
+  const saved = mockPendingStore();
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
   const home = jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   jest.spyOn(api, 'getAccount').mockResolvedValueOnce(accountData).mockResolvedValue(fundedAccount);
@@ -245,7 +253,7 @@ test('same-actor retry after funding denial returns to masked Home and recovers 
 });
 
 test('a late funding denial cannot block a new session for the same operator', async () => {
-  mockFundingStore();
+  mockPendingStore();
   jest.spyOn(api, 'getSession').mockResolvedValueOnce(signedIn).mockResolvedValue(guest);
   jest.spyOn(api, 'signOut').mockResolvedValue(undefined);
   jest.spyOn(api, 'signIn').mockResolvedValue({ ...signedIn, csrf_token: 'rotated' });
@@ -358,14 +366,109 @@ test('same-user resume hides previous payees and balances until a fresh masked s
   expect(screen.queryByText('R$ 200,00')).toBeNull();
 });
 
+const draftId = 'b'.repeat(32);
+const paymentCode = '00190000330000000000000000000000116700000001999';
+
+async function openNewPayment() {
+  const changeState = watchAppState();
+  mockPendingStore();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'searchPayments').mockResolvedValue(searchData);
+  jest.spyOn(api, 'createDraft').mockResolvedValue(draftId);
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));
+  await press('New payment');
+  await fireEvent.changeText(await screen.findByLabelText('Boleto code'), paymentCode);
+  return changeState;
+}
+
+test('resuming during a backgrounded save loads the original saved draft without creating another', async () => {
+  const changeState = await openNewPayment();
+  const bill = { payee_name: 'Private payee', payee_document: '99000001000101', due_date: '2026-12-24', amount_centavos: '1999' };
+  const save = Promise.withResolvers<string>();
+  jest.spyOn(api, 'lookupBoleto').mockResolvedValue({ payment_code: paymentCode, source: 'typed', bill });
+  jest.spyOn(api, 'saveDraft').mockReturnValue(save.promise);
+  jest.spyOn(api, 'draftReceipt').mockResolvedValue(draftId);
+  jest.spyOn(api, 'loadDraft').mockResolvedValue({
+    draft_id: draftId, payment_id: draft.payment_id, payment_code: paymentCode, bill, expense_details: 'Server details',
+  });
+  await press('Check code');
+  await press('Save draft');
+  expect(api.saveDraft).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(bill.payee_name)).toBeVisible();
+  await changeState('background');
+  expect(screen.queryByText(bill.payee_name, { includeHiddenElements: true })).toBeNull();
+  await changeState('active');
+  await press('Resume draft');
+  expect(api.draftReceipt).not.toHaveBeenCalled();
+  await act(async () => save.resolve(draft.payment_id));
+  expect(await screen.findByText('Saved draft')).toBeVisible();
+  expect(screen.getByText('Server details')).toBeVisible();
+  expect(api.draftReceipt).toHaveBeenCalledWith(requestId);
+  expect(api.loadDraft).toHaveBeenCalledWith(draftId);
+  expect(api.createDraft).toHaveBeenCalledTimes(1);
+  expect(api.saveDraft).toHaveBeenCalledTimes(1);
+});
+
+async function resumeFromPicker() {
+  const changeState = await openNewPayment();
+  const picker = Promise.withResolvers<DocumentPickerResult>();
+  const check = Promise.withResolvers<api.Session>();
+  jest.mocked(getDocumentAsync).mockReturnValueOnce(picker.promise);
+  jest.mocked(api.getSession).mockReturnValueOnce(check.promise);
+  await press('Upload file');
+  await changeState('background');
+  expect(screen.getByText('Demo paused')).toBeVisible();
+  expect(screen.queryByDisplayValue(paymentCode)).toBeNull();
+  await changeState('active');
+  await act(async () => picker.resolve({ canceled: true, assets: null }));
+  expect(await screen.findByText('Checking your session…')).toBeVisible();
+  expect(screen.queryByDisplayValue(paymentCode)).toBeNull();
+  return check;
+}
+
+test('returning from the document picker restores the editor only after the same session is verified', async () => {
+  const check = await resumeFromPicker();
+  await act(async () => check.resolve(signedIn));
+  expect(await screen.findByDisplayValue(paymentCode)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Check code' })).toBeEnabled();
+  expect(api.createDraft).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  { reason: 'changed user', result: { ...signedIn, user: { ...signedIn.user, user_id: 'demo-002' } }, notice: /does not match/ },
+  { reason: 'rotated CSRF', result: { ...signedIn, csrf_token: 'rotated' }, notice: /Resume draft/ },
+  { reason: 'failed session check', result: null, notice: /Cannot reach/ },
+])('a $reason after picking a file closes the previous editor', async ({ result, notice }) => {
+  const check = await resumeFromPicker();
+  await act(async () => result ? check.resolve(result) : check.reject(new Error('offline')));
+  expect(await screen.findByText(notice)).toBeVisible();
+  expect(screen.queryByLabelText('Boleto code', { includeHiddenElements: true })).toBeNull();
+  if (!result) {
+    await press('Try again');
+    expect(await screen.findByText('Resume draft')).toBeVisible();
+  }
+});
+
+test('a payment API denial closes the editor and blocks access until revalidation', async () => {
+  await openNewPayment();
+  jest.spyOn(api, 'lookupBoleto').mockRejectedValue(new api.ApiError(401));
+  await press('Check code');
+  expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+  expect(screen.queryByLabelText('Boleto code', { includeHiddenElements: true })).toBeNull();
+  await press('Try again');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+});
+
 test('same-user resume clears the submitted document before requesting fresh Payments', async () => {
   const changeState = watchAppState();
   jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   const document = '12.345.678/0001-90';
   const { promise, resolve } = Promise.withResolvers<api.PaymentResults>();
-  const search = jest.spyOn(api, 'searchPayments').mockResolvedValueOnce(overview.payments)
-    .mockResolvedValueOnce(overview.payments).mockReturnValue(promise);
+  const search = jest.spyOn(api, 'searchPayments').mockResolvedValueOnce(searchData)
+    .mockResolvedValueOnce(searchData).mockReturnValue(promise);
   await open();
   await screen.findByText('Atlas Comércio');
   await fireEvent.press(screen.getByRole('tab', { name: 'Payments' }));
@@ -385,8 +488,9 @@ test('same-user resume clears the submitted document before requesting fresh Pay
   expect(screen.queryByText(document)).toBeNull();
   expect(screen.queryByText('No matching payments.')).toBeNull();
   await act(async () => resolve({
-    counts: payments.counts,
+    ...searchData, counts: payments.counts,
     payments: [{ ...draft, payee_name: 'Fresh recipient', payee_document: '123', batch_id: null,
+      draft_id: 'draft-a', requester_user_id: signedIn.user.user_id, has_quote: false,
       schedule_paused: false, is_scheduled: false, source: 'manual', entry_channel: 'web',
       effective_settlement_date: null, rejection_code: null }],
   }));
@@ -395,7 +499,7 @@ test('same-user resume clears the submitted document before requesting fresh Pay
 });
 
 test('funding removes the previous Home snapshot before a delayed dashboard reload', async () => {
-  mockFundingStore();
+  mockPendingStore();
   jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   jest.spyOn(api, 'getAccount').mockResolvedValue(accountData);
   jest.spyOn(api, 'fundAccount').mockResolvedValue(undefined);
@@ -428,7 +532,7 @@ test('a delayed account read cannot replace Payments after a tab switch', async 
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
   const { promise, resolve } = Promise.withResolvers<api.AccountData>();
   const account = jest.spyOn(api, 'getAccount').mockReturnValue(promise);
-  jest.spyOn(api, 'searchPayments').mockResolvedValue({ counts: overview.payments.counts, payments: [] });
+  jest.spyOn(api, 'searchPayments').mockResolvedValue(searchData);
   await open();
   await fireEvent.press(await screen.findByRole('tab', { name: 'Account' }));
   await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));

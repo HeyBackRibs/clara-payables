@@ -12,6 +12,7 @@ import {
   type Credentials, type PaymentFilters, type Session, type User,
 } from '../src/api';
 import { Home } from '../src/Home';
+import { PaymentFlow, type PaymentTarget } from '../src/PaymentFlow';
 import { Payments } from '../src/Payments';
 import { SignIn } from '../src/SignIn';
 import { colors, space } from '../src/theme';
@@ -63,6 +64,8 @@ export default function Workspace() {
   const [accessBlocked, setAccessBlocked] = useState(false);
   const [tab, setTab] = useState<Tab>('Home');
   const [filters, setFilters] = useState(allPayments);
+  const [editor, setEditor] = useState<(PaymentTarget & { token: string }) | null>(null);
+  const picking = useRef(false);
   const changingSession = useRef(false);
   const session = useQuery({
     queryKey: sessionKey,
@@ -86,6 +89,13 @@ export default function Workspace() {
     } else if (user && !mismatch && !expected?.user_id) setExpected(user);
   }, [verified, user, mismatch, expected]);
 
+  useEffect(() => {
+    if (editor && (session.isError || mismatch || !user || current?.csrf_token !== editor.token)) {
+      setEditor(null);
+      picking.current = false;
+    }
+  }, [editor, session.isError, mismatch, user, current?.csrf_token]);
+
   const actorKey = [...privateKey, user?.user_id, user?.role] as const;
 
   function blockAccess(token = current?.csrf_token) {
@@ -93,6 +103,8 @@ export default function Workspace() {
     const latest = cache.getQueryData<Session>(sessionKey);
     if (!user || !latest?.user || !matches(user, latest.user) || token !== latest.csrf_token) return;
     setAccessBlocked(true);
+    setEditor(null);
+    picking.current = false;
     setTab('Home');
     setFilters(allPayments);
     cache.removeQueries({ queryKey: privateKey });
@@ -123,7 +135,7 @@ export default function Workspace() {
         throw error;
       }
     } : skipToken,
-    enabled: !!user && !!expected?.user_id && !mismatch && active && !leaving && !accessBlocked && verified,
+    enabled: !!user && !!expected?.user_id && !editor && !mismatch && active && !leaving && !accessBlocked && verified,
   });
 
   useEffect(() => {
@@ -131,6 +143,7 @@ export default function Workspace() {
       const foreground = state === 'active';
       setActive(foreground);
       if (!foreground) {
+        if (!picking.current) setEditor(null);
         setFilters(allPayments);
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
@@ -192,6 +205,25 @@ export default function Workspace() {
   }
 
   const logout = () => void authenticate();
+  if (editor && current?.user?.role === 'operator' && editor.token === current.csrf_token &&
+      !mismatch && !accessBlocked && !session.isError && !leaving) {
+    // Android's document picker backgrounds the activity. Keep its editor hidden until revalidation.
+    const visible = active && verified;
+    return (
+      <View style={styles.screen}>
+        <View style={visible ? styles.page : styles.hidden}>
+          <PaymentFlow {...editor} user={current.user} onAccessDenied={blockAccess}
+            onPicking={value => { picking.current = value; }}
+            onClose={() => {
+              cache.removeQueries({ queryKey: privateKey });
+              setFilters(allPayments);
+              setEditor(null);
+            }} />
+        </View>
+        {!visible && <Notice message={active ? 'Checking your session…' : 'Demo paused'} />}
+      </View>
+    );
+  }
   if (!active) return <Notice message="Demo paused" />;
   if (leaving && user) {
     return busy ? <Notice message="Signing out…" /> : (
@@ -220,7 +252,7 @@ export default function Workspace() {
     screen = <Notice message="Account data is unavailable. Check the demo connection." retry={retryAccount} logout={logout} />;
   } else if (tab === 'Payments') {
     screen = <Payments {...props} data={view.data?.tab === 'Payments' ? view.data.data : undefined}
-      filters={filters} onFilters={setFilters} />;
+      filters={filters} onFilters={setFilters} onOpen={target => setEditor({ ...target, token: current.csrf_token })} />;
   } else if (view.data?.tab === 'Account') {
     screen = <Account {...props} data={view.data.data} token={current.csrf_token}
       onFunded={refreshFunds} onAccessDenied={blockAccess} />;
@@ -254,6 +286,7 @@ export default function Workspace() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.paper },
   page: { flex: 1 },
+  hidden: { display: 'none' },
   tabs: { flexDirection: 'row', backgroundColor: colors.white, borderTopWidth: 1, borderTopColor: colors.rule },
   tab: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingVertical: space.sm, gap: space.xs, minHeight: 56 },
   selected: { backgroundColor: colors.blueWash },

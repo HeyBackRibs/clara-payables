@@ -5,10 +5,11 @@ from uuid import uuid4
 from flask import current_app, request
 from psycopg import Connection
 from psycopg.types.json import Jsonb
+from werkzeug.datastructures import MultiDict
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import boletos, calendar, drafts, registry
-from .decisions import decision_time, require_boleto_request
+from .decisions import DecisionError, decision_time, require_boleto_request
 
 _MESSAGES = {
     "INVALID_FORM": "Submit a single value for each field.",
@@ -110,6 +111,7 @@ def _audit(
     error,
     *,
     quote_id=None,
+    audit_id=None,
     at=None,
     requested=None,
     effective=None,
@@ -131,7 +133,7 @@ def _audit(
         boundary = "execution"
     else:
         boundary = "authorization"
-    conn.execute(
+    return conn.execute(
         """INSERT INTO public.boundary_audit_logs
                (audit_id, company_id, payment_id, draft_id, boundary, decided_at_sp, rail_classification,
                 accepted, rejection_code, action, ap_payment_execution_enabled,
@@ -145,9 +147,10 @@ def _audit(
            FROM public.companies c LEFT JOIN public.global_flags g ON true
            LEFT JOIN public.payment_drafts d ON d.company_id = c.company_id
                AND (d.requester_user_id = %s OR d.payment_id = %s) AND d.draft_id = %s
-           WHERE c.company_id = %s""",
+           WHERE c.company_id = %s
+           RETURNING boundary, draft_id, rail_classification""",
         (
-            quote_id or str(uuid4()),
+            audit_id or quote_id or str(uuid4()),
             payment_id,
             boundary,
             at,
@@ -165,13 +168,12 @@ def _audit(
             draft_id,
             company,
         ),
-    )
-    return boundary
+    ).fetchone()
 
 
-def _requested_date(today: date) -> tuple[date, bool]:
-    raw = request.form.get("settlement_date", "")
-    timing = request.form.get("timing", "schedule" if raw else "now")
+def _requested_date(today: date, form: MultiDict[str, str]) -> tuple[date, bool]:
+    raw = form.get("settlement_date", "")
+    timing = form.get("timing", "schedule" if raw else "now")
     if timing == "now" and not raw:
         return today, False
     try:
@@ -195,19 +197,24 @@ def start_draft(conn, company, user, *, entry_channel="web"):
     return draft_id
 
 
-def _demo_boleto(conn: Connection, schedule_enabled: bool) -> dict[str, str]:
-    timing = request.form.get("timing", "now")
+def _demo_boleto(
+    conn: Connection, schedule_enabled: bool, form: MultiDict[str, str]
+) -> dict[str, str]:
+    timing = form.get("timing", "now")
     if (
-        request.form.keys() - {"csrf_token", "demo", "rail", "timing"}
-        or request.form["demo"] != "1"
+        form.keys() - {"csrf_token", "demo", "rail", "timing"}
+        or form["demo"] != "1"
         or timing not in ("now", "schedule")
     ):
         raise drafts.DraftError("INVALID_FORM")
     if timing == "schedule" and not schedule_enabled:
         raise drafts.DraftError("SCHEDULING_DISABLED")
-    now = decision_time()
-    requested = now.date() + timedelta(days=1) if timing == "schedule" else now.date()
-    settlement, _ = calendar.resolve(conn, requested, now)
+    try:
+        now = decision_time()
+        requested = now.date() + timedelta(days=timing == "schedule")
+        settlement, _ = calendar.resolve(conn, requested, now)
+    except OverflowError:
+        raise drafts.DraftError("CALENDAR_UNAVAILABLE") from None
     sample = boletos.demo_boleto(settlement)
     sample["settlement_date"] = settlement.isoformat()
     return sample
@@ -236,6 +243,29 @@ def _quote_event(conn, company, draft_id, quote, at, *, batch_id=None):
     )
 
 
+def _mobile_fields(action: str, form: MultiDict[str, str]) -> None:
+    require_boleto_request(form)
+    if action == "lookup":
+        expected = {"demo", "timing"} if "demo" in form else {"payment_code"}
+    elif action == "save":
+        expected = {
+            "payment_code",
+            "payee_name",
+            "payee_document",
+            "due_date",
+            "amount_centavos",
+            "expense_details",
+        }
+    elif action == "quote":
+        expected = {"canonical_payment_code", "timing"}
+        if form.get("timing") == "schedule":
+            expected.add("settlement_date")
+    else:
+        expected = set()
+    if request.args or form.keys() != expected:
+        raise drafts.DraftError("INVALID_FORM")
+
+
 def capture(
     conn: Connection,
     company: str,
@@ -244,22 +274,27 @@ def capture(
     action: str,
     upload: Upload | None,
     schedule_enabled: bool,
+    *,
+    form: MultiDict[str, str] | None = None,
 ):
     """Commit denials as evidence, never the rejected operation's writes."""
+    mobile = form is not None
+    if form is None:
+        form = request.form if action not in ("upload", "load") else MultiDict()
     rail = "unselected"
     result = {}
     error = None
     now = requested = effective = version = None
     demo = None
     try:
-        if action not in ("upload", "load") and any(
-            len(values) != 1 for _, values in request.form.lists()
-        ):
+        if mobile:
+            _mobile_fields(action, form)
+        if any(len(values) != 1 for _, values in form.lists()):
             raise drafts.DraftError("INVALID_FORM")
         if action in ("lookup", "upload", "save", "quote"):
             # Only server-issued, owned identifiers may enter the event stream.
             if action == "quote":
-                if request.form.keys() - {
+                if form.keys() - {
                     "draft_id",
                     "rail",
                     "pix_key",
@@ -269,8 +304,9 @@ def capture(
                     "csrf_token",
                 }:
                     raise drafts.DraftError("INVALID_FORM")
-                draft = drafts.for_review(conn, company, user, draft_id)
-                result["payment_id"] = draft["payment_id"]
+                if not mobile:
+                    draft = drafts.for_review(conn, company, user, draft_id)
+                    result["payment_id"] = draft["payment_id"]
             elif not conn.execute(
                 """SELECT 1 FROM public.payment_drafts
                    WHERE company_id = %s AND draft_id = %s AND requester_user_id = %s FOR UPDATE""",
@@ -303,19 +339,17 @@ def capture(
                 field = (
                     "canonical_payment_code" if action == "quote" else "payment_code"
                 )
-                raw = request.form.get(field, "")
-                method = request.form.get("rail", "boleto")
+                raw = form.get(field, "")
+                method = form.get("rail", "boleto")
             try:
-                require_boleto_request()
-                if action == "lookup" and "demo" in request.form:
-                    demo = _demo_boleto(conn, schedule_enabled)
+                if not mobile:
+                    require_boleto_request()
+                if action == "lookup" and "demo" in form:
+                    demo = _demo_boleto(conn, schedule_enabled, form)
                     raw = demo.pop("payment_code")
                 code = boletos.canonical(raw, method)
             except ValueError as exc:
-                rail = {
-                    "PIX_RAIL_DISABLED": "pix",
-                    "UNSUPPORTED_UTILITY_BILL": "utility_bill",
-                }.get(str(exc), "invalid")
+                rail = "invalid"
                 raise drafts.DraftError(str(exc)) from exc
             rail = "boleto"
 
@@ -335,17 +369,36 @@ def capture(
                 if not result["bill"]:
                     amount, _ = boletos.encoded_terms(code)
                     result["encoded_amount_centavos"] = str(amount) if amount else None
+                    if mobile and demo is not None:
+                        demo["amount_centavos"] = str(amount)
             elif action == "save":
-                result = drafts.save(conn, company, user, draft_id, code, request.form)
+                if mobile:
+                    cents = form["amount_centavos"]
+                    if (
+                        len(cents) > 19
+                        or not cents.isascii()
+                        or not cents.isdigit()
+                        or cents.startswith("0")
+                    ):
+                        raise drafts.DraftError("INVALID_AMOUNT")
+                    if form["due_date"] != form["due_date"].strip():
+                        raise drafts.DraftError("INVALID_DUE_DATE")
+                    form = form.copy()
+                    form["amount"] = f"{cents[:-2] or '0'},{cents[-2:].zfill(2)}"
+                result = drafts.save(conn, company, user, draft_id, code, form)
             elif action == "quote":
+                if mobile:
+                    # Legacy materialization and the identifier check must roll back together.
+                    draft = drafts.for_review(conn, company, user, draft_id)
                 if code != draft["payment_code"]:
                     raise drafts.DraftError("DRAFT_CONFLICT")
+                result["payment_id"] = draft["payment_id"]
                 now = current_app.config["QUOTE_CLOCK"]()
                 if now.utcoffset() is None:
                     now = None
                     raise drafts.DraftError("CALENDAR_UNAVAILABLE")
                 now = now.astimezone(calendar.SP)
-                requested, scheduled = _requested_date(now.date())
+                requested, scheduled = _requested_date(now.date(), form)
                 if scheduled and not schedule_enabled:
                     raise drafts.DraftError("SCHEDULING_DISABLED")
                 try:
@@ -366,7 +419,7 @@ def capture(
                 )
                 if result["payment_id"]:
                     rail = "boleto"
-    except drafts.DraftError as exc:
+    except (drafts.DraftError, DecisionError) as exc:
         error = str(exc)
 
     if action != "load":
@@ -377,7 +430,7 @@ def capture(
                      AND submitted_at_sp IS NULL""",
                 (None if error else result["quote_id"], company, result["payment_id"]),
             )
-        boundary = _audit(
+        boundary, owned_id, rail = _audit(
             conn,
             company,
             user,
@@ -394,7 +447,7 @@ def capture(
         )
         if action in ("cancel", "discard"):
             result.pop("payment_id", None)
-        if error in (
+        if owned_id and error in (
             "INVALID_PAYMENT_CODE",
             "UNSUPPORTED_UTILITY_BILL",
             "PIX_RAIL_DISABLED",
@@ -404,7 +457,7 @@ def capture(
                 company,
                 "ap_bill_validation_rejected",
                 {
-                    "draft_id": draft_id,
+                    "draft_id": owned_id,
                     "bill_type": rail,
                     "rejection_code": error,
                     "boundary": boundary,

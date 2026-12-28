@@ -1,0 +1,51 @@
+appId: dev.clarapayables.demo
+---
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Payments"
+- assertVisible: 'Pending: [0-9]+'
+- copyTextFrom: 'Pending: [0-9]+'
+- evalScript: ${output.expectedPending = Number(maestro.copiedText.split(' ')[1]) + 1}
+- tapOn: "New payment"
+- scrollUntilVisible:
+    element: "Auto-fill"
+    centerElement: true
+- tapOn: "Auto-fill"
+- scrollUntilVisible:
+    element: "Save & review"
+    centerElement: true
+- tapOn: "Save & review"
+- scrollUntilVisible:
+    element: "Continue to confirmation"
+    centerElement: true
+- tapOn: "Continue to confirmation"
+- scrollUntilVisible:
+    element: "Use mock code"
+    centerElement: true
+- tapOn: "Use mock code"
+- scrollUntilVisible:
+    element: "^Confirm$"
+    centerElement: true
+- tapOn: "^Confirm$"
+- assertVisible: "^Pending approval$"
+- scrollUntilVisible:
+    element: "Done"
+    centerElement: true
+- tapOn: "Done"
+- assertVisible:
+    id: "payment-search"
+- tapOn: 'Pending: ${output.expectedPending}'
+- scrollUntilVisible:
+    element: ".*, Pending approval, .*"
+    centerElement: true
+- tapOn: "Sign out"
+- assertVisible: "Operator"
