@@ -55,6 +55,7 @@ export type PaymentRow = Dashboard['payments']['payments'][number] & {
   batch_id: string | null;
   draft_id: string | null;
   requester_user_id: string;
+  designated_approver_id: string | null;
   has_quote: boolean;
   effective_settlement_date: string | null;
   is_scheduled: boolean;
@@ -118,6 +119,55 @@ export type PaymentOutcome = {
   schedule_paused: boolean;
   rejection_code?: string | null;
 };
+
+export type ApprovalRef = { kind: 'batch' | 'payment'; id: string };
+export type ApprovalTask = ApprovalRef & {
+  requester_email: string;
+  item_count: number;
+  total_centavos: string;
+  effective_settlement_date: string;
+};
+export type Inbox = {
+  workspace_id: string;
+  signer_user_id: string;
+  signer_email: string;
+  approvals: ApprovalTask[];
+};
+export type ApprovalItem = {
+  id: string;
+  payee_name: string | null;
+  payee_document: string;
+  due_date: string;
+  effective_due_date: string | null;
+  principal_centavos: string;
+  fine_centavos: string | null;
+  interest_centavos: string | null;
+  amount_centavos: string;
+  status: string;
+  rejection_code: string | null;
+};
+export type ApprovalDetail = ApprovalRef & {
+  viewer_user_id: string;
+  viewer_role: Role;
+  viewer_email: string;
+  requester_email: string;
+  approver_email: string;
+  requested_date: string;
+  effective_settlement_date: string;
+  total_centavos: string;
+  paid_centavos: string | null;
+  status: string;
+  execution_enabled: boolean;
+  schedule_enabled: boolean;
+  schedule_paused: boolean;
+  is_scheduled: boolean;
+  locked: boolean;
+  invalidated: boolean;
+  quote_id: string | null;
+  items: ApprovalItem[];
+};
+export type ApprovalCode = { challenge_id: string; mock_code: string; expires_at_sp: string };
+export type RejectReason = 'INCORRECT_AMOUNT' | 'WRONG_PAYEE' | 'DUPLICATE' | 'OTHER';
 
 export const origin = Platform.OS === 'web' ? '' :
   Platform.OS === 'android' ? 'http://10.0.2.2:8003' : 'http://127.0.0.1:8003';
@@ -351,6 +401,7 @@ function searchRow(value: unknown): PaymentRow {
     batch_id: nullableText(row.batch_id),
     draft_id: nullableText(row.draft_id),
     requester_user_id: text(row.requester_user_id),
+    designated_approver_id: row.designated_approver_id === null ? null : identifier(row.designated_approver_id),
     has_quote: row.has_quote,
     effective_settlement_date: row.effective_settlement_date === null ? null : isoDate(row.effective_settlement_date),
     is_scheduled: row.is_scheduled,
@@ -553,11 +604,9 @@ export async function issueCode(token: string, quote: Quote): Promise<Challenge>
   valid(data.approval_rule === 'none' || approver_email !== null);
   valid(typeof data.execution_enabled === 'boolean' && typeof data.schedule_enabled === 'boolean' &&
     typeof data.schedule_paused === 'boolean');
-  const mock_code = text(data.mock_code);
-  valid(/^\d{5}$/.test(mock_code));
   return {
-    ...confirmed, amount_centavos: data.amount_centavos, challenge_id: identifier(data.challenge_id),
-    mock_code, expires_at_sp: timestamp(data.expires_at_sp), approval_rule: data.approval_rule, approver_email,
+    ...confirmed, amount_centavos: data.amount_centavos, ...approvalCode(data),
+    approval_rule: data.approval_rule, approver_email,
     execution_enabled: data.execution_enabled, schedule_enabled: data.schedule_enabled,
     schedule_paused: data.schedule_paused,
   };
@@ -597,4 +646,163 @@ export async function cancelPayment(token: string, paymentId: string): Promise<P
   const result = outcome(await request(`/payments/${identifier(paymentId)}/cancel`, undefined, token), paymentId);
   valid(result.status === 'CANCELED');
   return result;
+}
+
+function approvalCode(data: Record<string, unknown>): ApprovalCode {
+  const mock_code = text(data.mock_code);
+  valid(/^\d{5}$/.test(mock_code));
+  return { challenge_id: identifier(data.challenge_id), mock_code, expires_at_sp: timestamp(data.expires_at_sp) };
+}
+
+function approvalPath({ kind, id }: ApprovalRef) {
+  valid(kind === 'batch' || kind === 'payment');
+  return `/${kind === 'batch' ? 'batches' : 'payments'}/${identifier(id)}`;
+}
+
+export async function getApprovals(signal: AbortSignal): Promise<Inbox> {
+  const data = await request('/approvals', signal);
+  valid(Array.isArray(data.approvals));
+  const seen = new Set<string>();
+  const approvals = data.approvals.map((value): ApprovalTask => {
+    const row = object(value);
+    const { kind } = row;
+    valid(kind === 'batch' || kind === 'payment');
+    const id = identifier(kind === 'batch' ? row.batch_id : row.payment_id);
+    const key = `${kind}:${id}`;
+    valid(!seen.has(key));
+    seen.add(key);
+    const item_count = count(row.item_count);
+    const total_centavos = cents(row.total_centavos);
+    valid((kind === 'batch' ? item_count > 0 : item_count === 1) && total_centavos !== '0');
+    return {
+      kind, id, item_count, total_centavos, requester_email: text(row.requester_email),
+      effective_settlement_date: isoDate(row.effective_settlement_date),
+    };
+  });
+  return {
+    workspace_id: workspace(data.workspace_id), signer_user_id: text(data.signer_user_id),
+    signer_email: text(data.signer_email), approvals,
+  };
+}
+
+function approvalItem(
+  row: Record<string, unknown>, id: string, effective_due_date: string | null, unquoted = false,
+): ApprovalItem {
+  const principal_centavos = cents(row.principal_centavos);
+  const amount_centavos = cents(row.amount_centavos);
+  valid(principal_centavos !== '0' && amount_centavos !== '0');
+  const missing = unquoted && row.fine_centavos === null && row.interest_centavos === null;
+  const fine_centavos = missing ? null : cents(row.fine_centavos);
+  const interest_centavos = missing ? null : cents(row.interest_centavos);
+  if (fine_centavos !== null && interest_centavos !== null) {
+    valid(BigInt(amount_centavos) === BigInt(principal_centavos) + BigInt(fine_centavos) + BigInt(interest_centavos));
+  }
+  const status = paymentStatus(row.status);
+  valid(status !== 'DRAFT');
+  return {
+    id, payee_name: nullableText(row.payee_name), payee_document: text(row.payee_document),
+    due_date: isoDate(row.due_date), effective_due_date, principal_centavos, fine_centavos, interest_centavos,
+    amount_centavos, status, rejection_code: nullableText(row.rejection_code),
+  };
+}
+
+function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef): ApprovalDetail {
+  const batch = kind === 'batch';
+  valid((batch ? data.batch_id : data.payment_id) === id && data.approval_rule === 'one_approver');
+  const requester_email = text(data.requester_email);
+  const approver_email = text(data.approver_email);
+  valid(requester_email !== approver_email);
+  const requested_date = isoDate(data.requested_date);
+  const effective_settlement_date = isoDate(batch ? data.effective_settlement_date : data.settlement_date);
+  valid(effective_settlement_date >= requested_date);
+  const { execution_enabled, schedule_enabled, schedule_paused, is_scheduled, locked } = data;
+  const invalidated = batch ? data.invalidated : false;
+  valid(typeof execution_enabled === 'boolean' && typeof schedule_enabled === 'boolean' &&
+    typeof schedule_paused === 'boolean' && typeof is_scheduled === 'boolean' &&
+    typeof locked === 'boolean' && typeof invalidated === 'boolean');
+  const viewer_role = data.viewer_role;
+  valid(viewer_role === 'operator' || viewer_role === 'approver' || viewer_role === 'admin');
+  const common = {
+    viewer_user_id: text(data.viewer_user_id), viewer_role, viewer_email: text(data.viewer_email),
+    kind, id, requester_email, approver_email, requested_date, effective_settlement_date,
+    execution_enabled, schedule_enabled, schedule_paused, is_scheduled, locked, invalidated,
+  } as const;
+  if (!batch) {
+    valid(data.rail === 'boleto');
+    const quote_id = data.quote_id === null ? null : identifier(data.quote_id);
+    const item = approvalItem(data, id, null, quote_id === null);
+    return {
+      ...common, quote_id, items: [item], status: item.status, total_centavos: item.amount_centavos, paid_centavos: null,
+    };
+  }
+
+  const status = text(data.status);
+  valid(['PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING', 'CANCELED', 'REJECTED', 'SETTLED',
+    'PARTIALLY_SETTLED', 'FAILED'].includes(status));
+  valid(Array.isArray(data.items) && data.items.length > 0);
+  const seen = new Set<string>();
+  let total = BigInt(0);
+  let paid = BigInt(0);
+  const items = data.items.map(value => {
+    const row = object(value);
+    const effective_due_date = isoDate(row.effective_due_date);
+    const item = approvalItem(row, identifier(row.bill_id), effective_due_date);
+    valid(effective_due_date >= item.due_date &&
+      (effective_settlement_date <= item.due_date || effective_due_date <= effective_settlement_date));
+    valid(!seen.has(item.id));
+    seen.add(item.id);
+    if (status === 'PENDING_APPROVAL') valid(item.status === status);
+    const amount = BigInt(item.amount_centavos);
+    total += amount;
+    if (item.status === 'PAID' || item.status === 'REVERSED') paid += amount;
+    return item;
+  });
+  const total_centavos = cents(data.total_centavos);
+  const paid_centavos = data.paid_centavos === null ? null : cents(data.paid_centavos);
+  valid(total.toString() === total_centavos && paid.toString() === (paid_centavos ?? '0'));
+  return { ...common, quote_id: null, status, total_centavos, paid_centavos, items };
+}
+
+export async function getApproval(target: ApprovalRef, signal?: AbortSignal): Promise<ApprovalDetail> {
+  const path = approvalPath(target) + (target.kind === 'payment' ? '/approval' : '');
+  return approvalDetail(await request(path, signal), target);
+}
+
+export async function requestApprovalCode(token: string, detail: ApprovalDetail): Promise<ApprovalCode> {
+  valid(detail.status === 'PENDING_APPROVAL' && !detail.locked && !detail.invalidated);
+  const data = await request(`${approvalPath(detail)}/code`, undefined, token, {
+    action: 'approve', quote_id: detail.kind === 'payment' ? identifier(detail.quote_id) : undefined,
+  });
+  const confirmed = approvalDetail(data, detail);
+  valid(Object.entries(confirmed).every(([key, value]) => key === 'items' || detail[key as keyof ApprovalDetail] === value));
+  valid(confirmed.items.length === detail.items.length && confirmed.items.every((item, index) =>
+    Object.entries(item).every(([key, value]) => detail.items[index][key as keyof ApprovalItem] === value)));
+  return approvalCode(data);
+}
+
+async function approvalCommand(
+  token: string, target: ApprovalRef, command: string, body?: Record<string, string>,
+): Promise<void> {
+  const data = await request(`${approvalPath(target)}/${command}`, undefined, token, body);
+  if (target.kind === 'batch') approvalDetail(data, target);
+  else outcome(data, target.id);
+}
+
+export async function confirmApproval(
+  token: string, target: ApprovalRef, challengeId: string, code: string,
+): Promise<void> {
+  valid(/^\d{5}$/.test(code));
+  await approvalCommand(token, target, 'confirm', { action: 'approve', challenge_id: identifier(challengeId), code });
+}
+
+export async function rejectApproval(token: string, target: ApprovalRef, reason: RejectReason): Promise<void> {
+  await approvalCommand(token, target, 'reject', { reason });
+}
+
+export async function invalidateApproval(token: string, target: ApprovalRef, challengeId: string): Promise<void> {
+  await approvalCommand(token, target, 'invalidate', { challenge_id: identifier(challengeId) });
+}
+
+export async function reconcileApproval(token: string, target: ApprovalRef): Promise<void> {
+  await approvalCommand(token, target, 'reconcile');
 }

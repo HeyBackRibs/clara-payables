@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions, individual submission and the first batch handoff. The [native client](../../README.md#run-the-native-demo) supports sign-in, Home, Account history, operator-only simulated funding, payment search, individual boleto capture and submission, and sign-out. Individual approval remains on web. Mobile batch decisions and ingestion are API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves the [native client](../../README.md#run-the-native-demo) and the web workspace. Mobile supports sign-in, Home, Account history, operator-only simulated funding, payment search, individual boleto capture and submission, assigned single and batch decisions, and sign-out. Mobile ingestion is API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -26,7 +26,7 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 
 | Interface | Contract |
 |---|---|
-| `GET /approvals` | Return `approvals` for the signed-in approver only. Each pending batch appears once: `kind:"batch"`, `batch_id`, `requester_email`, `item_count`, `total_centavos`, `effective_settlement_date`. Never offer member-level approval. |
+| `GET /approvals` | Return `workspace_id`, `signer_user_id`, `signer_email` and `approvals` for the signed-in approver only. Check the signer before reading recovery storage or displaying tasks. Each pending batch appears once: `kind:"batch"`, `batch_id`, `requester_email`, `item_count`, `total_centavos`, `effective_settlement_date`. Standalone payments use `kind:"payment"`, `payment_id` and count 1. Never offer member-level approval. |
 | `GET /batches/{id}` | Reuse `batches` permissions. Return status, requester, approver, rule, requested/effective dates, total, paid before reversals, flags, lock, invalidation and items. Include bill ID, supplier, document, printed and effective due dates, principal, fine, interest, total, status and rejection code from the reviewed snapshot and current outcomes. |
 | `POST /batches/{id}/code {action:"approve"}` | Return signer- and intent-bound `challenge_id`, `mock_code` and `expires_at_sp`. **Use mock code** fills five digits only; require explicit confirmation. |
 | `POST /batches/{id}/confirm {action:"approve",challenge_id,code}` | Verify the approver’s own challenge against current locked terms. Return refreshed detail, not a promise of settlement. |
@@ -35,6 +35,14 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 Use existing decision locks, receipts and reservation transactions. Only the winner holding committed claims invokes `dispatch.send`; a concurrent loser reloads status, never sends. Scheduled approval reserves nothing now. Reject self-approval, reassigned signers and attempts to edit locked fields. Preserve OTP failure evidence: expire after 120 seconds, lock after three failures for 15 minutes. Request a fresh challenge after expiry or invalidation.
 
 `POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile. The current API accepts `approve`, not `submit`, on batch challenges. Submission stays on web.
+
+### Individual approval and recovery
+
+Mobile approval details identify the authenticated viewer separately from the designated signer. The native decision screen requires the same approver ID, email and role even when the API allows a requester or admin to inspect a batch. Only `DECISION_NOT_STARTED` on a 401/403 before the decision handler can release a newly saved reference on access denial. A failed read after dispatch cannot.
+
+For an assigned standalone payment, `GET /payments/{id}/approval` returns the submitted detail to the designated approver, including `requested_date`, `settlement_date`, current status, charges and `quote_id`. A legacy request without a reviewed quote can be rejected, not approved. `POST /payments/{id}/code` takes `{action:"approve",quote_id}`. Use the same confirmation, rejection, invalidation and reconciliation bodies as batches. Operators retain their own status-only read. Admins cannot use these mobile commands.
+
+The phone checks the challenge against the review, stores only the target kind and ID before either decision and reloads the original resource on interruption. A pending read can precede a delayed commit. **Close** retains that reference; **Done** acknowledges a known outcome. Tasks offers **Recover decision** even when the inbox is empty. A different task cannot overwrite an unacknowledged decision. **Payments** opens the original payment or parent batch for its assigned approver.
 
 ### Other available routes
 
@@ -60,7 +68,7 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 - Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
 - Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission.
-- Add standalone items to `/approvals`, extend individual review to the designated approver and enable their separate approval and rejection actions. Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
+- Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
 
 ## Denials, recovery and origin
 

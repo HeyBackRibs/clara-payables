@@ -1,0 +1,46 @@
+appId: dev.clarapayables.demo
+---
+# Start with an empty one-approver workspace. Submit once as the operator.
+- runFlow: individual.yaml
+- tapOn: "Approver"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Tasks"
+- tapOn:
+    id: 'task-payment-.*'
+- assertVisible: "Payment review"
+- tapOn: "Approve and Pay"
+- tapOn: "Use mock code"
+- assertVisible: "Confirm approval"
+- runFlow:
+    when:
+      platform: Android
+    commands:
+      - back
+- runFlow:
+    when:
+      platform: iOS
+    commands:
+      - tapOn: "Back to review"
+- assertVisible: "Payment review"
+- tapOn: "Reject"
+- tapOn: "Duplicate"
+- tapOn: "Confirm rejection"
+- assertVisible: "Payment result"
+- scrollUntilVisible:
+    element: "Reason: Duplicate"
+- tapOn: "Done"
+- assertVisible: "No pending tasks."
+- tapOn:
+    id: "nav-Payments"
+- tapOn: '.*, Rejected, .*'
+- scrollUntilVisible:
+    element: "View status"
+- tapOn: "View status"
+- assertVisible: "Payment result"
+- assertNotVisible: "Reject"
+- tapOn: "Done"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

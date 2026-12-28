@@ -3,7 +3,7 @@ import ChevronUp from 'lucide-react-native/icons/chevron-up';
 import { useEffect, useState } from 'react';
 import { FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { paymentStatuses, type PaymentFilters, type PaymentResults, type PaymentRow } from './api';
+import { paymentStatuses, type ApprovalRef, type PaymentFilters, type PaymentResults, type PaymentRow } from './api';
 import { DueDate } from './DueDate';
 import type { PaymentTarget } from './PaymentFlow';
 import { pendingKey, store } from './pending';
@@ -15,6 +15,7 @@ type Props = ScreenProps & {
   filters: PaymentFilters;
   onFilters: (next: PaymentFilters) => void;
   onOpen: (target: PaymentTarget) => void;
+  onApproval: (target: ApprovalRef, workspaceId: string) => void;
 };
 
 const tabs = [['overview', 'All'], ['pending', 'Pending'], ['drafts', 'Drafts']] as const;
@@ -104,7 +105,7 @@ function Payment({ row, masked, open }: { row: PaymentRow; masked: boolean; open
           {row.status === 'REVERSED' && <Text style={styles.detail}>Payment reversed.</Text>}
           {open && (
             <Pressable accessibilityRole="button" style={styles.button} onPress={open}>
-              <Text style={styles.action}>{row.status === 'DRAFT' ? 'Open draft' : 'View status'}</Text>
+              <Text style={styles.action}>{row.batch_id ? 'View batch' : row.status === 'DRAFT' ? 'Open draft' : 'View status'}</Text>
             </Pressable>
           )}
         </View>
@@ -113,11 +114,22 @@ function Payment({ row, masked, open }: { row: PaymentRow; masked: boolean; open
   );
 }
 
-export function Payments({ user, data, filters, onFilters, onOpen, refreshing, onRefresh, onLogout }: Props) {
+export function Payments({ user, data, filters, onFilters, onOpen, onApproval, refreshing, onRefresh, onLogout }: Props) {
   const open = data && user.role === 'operator' && !refreshing
     ? (row: PaymentRow | null, recovery?: Recovery) =>
       onOpen({ workspaceId: data.workspace_id, scheduleEnabled: data.schedule_enabled, row, recovery })
     : null;
+  function rowAction(row: PaymentRow) {
+    if (!data || refreshing) return;
+    if (user.role === 'approver' && user.user_id === row.designated_approver_id &&
+        user.user_id !== row.requester_user_id && row.status !== 'DRAFT') {
+      const target: ApprovalRef = row.batch_id ? { kind: 'batch', id: row.batch_id } : { kind: 'payment', id: row.payment_id };
+      return () => onApproval(target, data.workspace_id);
+    }
+    if (open && !row.batch_id && row.requester_user_id === user.user_id &&
+        (row.status === 'DRAFT' ? row.draft_id : row.has_quote)) return () => open(row);
+  }
+
   const [masked, setMasked] = useState(true);
   const [query, setQuery] = useState(filters.q ?? '');
   const [draft, setDraft] = useState<PaymentFilters | null>(null);
@@ -168,8 +180,7 @@ export function Payments({ user, data, filters, onFilters, onOpen, refreshing, o
       data={results?.payments}
       keyExtractor={row => row.payment_id}
       renderItem={({ item }) => (
-        <Payment row={item} masked={masked} open={open && !item.batch_id && item.requester_user_id === user.user_id &&
-          (item.status === 'DRAFT' ? item.draft_id : item.has_quote) ? () => open(item) : undefined} />
+        <Payment row={item} masked={masked} open={rowAction(item)} />
       )}
       ListHeaderComponent={
         <View style={styles.header}>

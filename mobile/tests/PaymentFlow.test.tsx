@@ -126,7 +126,7 @@ test('viewing and canceling another payment does not consume the interrupted sub
     ...supplier, payee_name: 'Other supplier', payment_id: 'other', amount_centavos: '3000',
     status: 'SCHEDULED', is_scheduled: true, schedule_paused: true, source: 'typed', entry_channel: 'web',
     effective_settlement_date: '2026-12-30', rejection_code: null, batch_id: null, draft_id: 'second',
-    requester_user_id: props.user.user_id, has_quote: true,
+    requester_user_id: props.user.user_id, designated_approver_id: null, has_quote: true,
   };
   const status = jest.spyOn(api, 'paymentStatusById')
     .mockResolvedValueOnce({ payment_id: 'other', status: 'SCHEDULED', schedule_paused: true })

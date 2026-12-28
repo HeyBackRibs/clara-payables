@@ -149,6 +149,18 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     approvals = client.get(f"{API}/approvals")
     assert approvals.status_code == (200 if role == "approver" else 403)
     assert approvals.is_json and approvals.cache_control.no_store
+    if role == "approver":
+        assert approvals.json["workspace_id"] == workspace_id
+        assert [row["payment_id"] for row in approvals.json["approvals"]] == [
+            "dashboard-6",
+            "dashboard-7",
+        ]
+        review = client.get(f"{API}/payments/dashboard-6/approval").json
+        assert (
+            review["quote_id"],
+            review["fine_centavos"],
+            review["interest_centavos"],
+        ) == (None, None, None)
 
 
 def test_workspace_id_survives_relogin_but_not_relaunch(

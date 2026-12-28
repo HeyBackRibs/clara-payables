@@ -235,7 +235,7 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, re
         {!!payee && <Text style={styles.text}>{payee}</Text>}
         <Text style={styles.text}>Payment ID: {id}</Text>
         {paused && <Text style={styles.text}>This schedule will not run. Cancel it and submit a new review to pay.</Text>}
-        {!paused && result.status === 'PENDING_APPROVAL' && <Text style={styles.text}>Waiting for a separate approver on the web. No funds have been sent.</Text>}
+        {!paused && result.status === 'PENDING_APPROVAL' && <Text style={styles.text}>Waiting for a separate approver. No funds have been sent.</Text>}
         {result.status === 'AUTHORIZED' && <Text style={styles.text}>Execution is paused. No funds were sent.</Text>}
         {result.status === 'DRAFT' && <Text style={styles.text}>No submission is recorded yet. Check status again before reviewing this draft.</Text>}
         {result.status === 'PROCESSING' && <Text style={styles.text}>Funds are on hold. Check status without sending another payment.</Text>}

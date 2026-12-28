@@ -161,7 +161,7 @@ test.each([
 const context = { workspace_id: ledger.workspace_id, schedule_enabled: true };
 const detail = {
   ...row, payee_document: '00000000000004', source: 'typed', entry_channel: 'web',
-  draft_id: 'legacy-draft', requester_user_id: 'operator', has_quote: true,
+  draft_id: 'legacy-draft', requester_user_id: 'operator', designated_approver_id: 'approver', has_quote: true,
   batch_id: null, effective_settlement_date: '2026-12-24', is_scheduled: true, rejection_code: null,
 };
 
@@ -190,7 +190,7 @@ test('sends only search filters in the POST body and retains only public row fie
 test.each([
   { rail: 'pix' }, { status: 'SETTLED' }, { entry_channel: 'unknown' }, { is_scheduled: 'false' },
   { batch_id: 0 }, { rejection_code: undefined }, { payee_document: null },
-  { draft_id: 1 }, { requester_user_id: '' }, { has_quote: 'false' },
+  { draft_id: 1 }, { requester_user_id: '' }, { designated_approver_id: '../other' }, { has_quote: 'false' },
   { effective_settlement_date: '2026-04-31' }, { amount_centavos: '0.01' },
 ])('rejects malformed payment results: %j', async (invalid) => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
