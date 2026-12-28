@@ -1,4 +1,5 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
+import ClipboardCheck from 'lucide-react-native/icons/clipboard-check';
 import House from 'lucide-react-native/icons/house';
 import ReceiptText from 'lucide-react-native/icons/receipt-text';
 import Wallet from 'lucide-react-native/icons/wallet';
@@ -9,17 +10,19 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Account } from '../src/Account';
 import {
   ApiError, getAccount, getDashboard, getSession, searchPayments, signIn, signOut,
-  type Credentials, type PaymentFilters, type Session, type User,
+  type ApprovalRef, type Credentials, type PaymentFilters, type Session, type User,
 } from '../src/api';
+import { ApprovalFlow, loadTasks } from '../src/ApprovalFlow';
 import { Home } from '../src/Home';
 import { PaymentFlow, type PaymentTarget } from '../src/PaymentFlow';
 import { Payments } from '../src/Payments';
 import { SignIn } from '../src/SignIn';
+import { Tasks } from '../src/Tasks';
 import { colors, space } from '../src/theme';
 
 const sessionKey = ['session'] as const;
 const privateKey = ['workspace'] as const;
-const tabs = [['Home', House], ['Account', Wallet], ['Payments', ReceiptText]] as const;
+const tabs = [['Home', House], ['Account', Wallet], ['Payments', ReceiptText], ['Tasks', ClipboardCheck]] as const;
 type Tab = typeof tabs[number][0];
 const allPayments: PaymentFilters = { tab: 'overview' };
 
@@ -65,6 +68,7 @@ export default function Workspace() {
   const [tab, setTab] = useState<Tab>('Home');
   const [filters, setFilters] = useState(allPayments);
   const [editor, setEditor] = useState<(PaymentTarget & { token: string }) | null>(null);
+  const [decision, setDecision] = useState<{ target: ApprovalRef; workspaceId: string; token: string } | null>(null);
   const picking = useRef(false);
   const changingSession = useRef(false);
   const session = useQuery({
@@ -90,11 +94,12 @@ export default function Workspace() {
   }, [verified, user, mismatch, expected]);
 
   useEffect(() => {
+    if (decision && (session.isError || mismatch || !user || current?.csrf_token !== decision.token)) setDecision(null);
     if (editor && (session.isError || mismatch || !user || current?.csrf_token !== editor.token)) {
       setEditor(null);
       picking.current = false;
     }
-  }, [editor, session.isError, mismatch, user, current?.csrf_token]);
+  }, [editor, decision, session.isError, mismatch, user, current?.csrf_token]);
 
   const actorKey = [...privateKey, user?.user_id, user?.role] as const;
 
@@ -104,6 +109,7 @@ export default function Workspace() {
     if (!user || !latest?.user || !matches(user, latest.user) || token !== latest.csrf_token) return;
     setAccessBlocked(true);
     setEditor(null);
+    setDecision(null);
     picking.current = false;
     setTab('Home');
     setFilters(allPayments);
@@ -129,13 +135,15 @@ export default function Workspace() {
           case 'Home': return { tab, data: await getDashboard(latest.csrf_token, signal) } as const;
           case 'Account': return { tab, data: await getAccount(signal) } as const;
           case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
+          case 'Tasks': return { tab, ...await loadTasks(user.user_id, signal) } as const;
         }
       } catch (error) {
         if (error instanceof ApiError && [401, 403].includes(error.status)) blockAccess(latest.csrf_token);
         throw error;
       }
     } : skipToken,
-    enabled: !!user && !!expected?.user_id && !editor && !mismatch && active && !leaving && !accessBlocked && verified,
+    enabled: !!user && !!expected?.user_id && !editor && !decision && !mismatch && active && !leaving &&
+      !accessBlocked && verified && (tab !== 'Tasks' || user.role === 'approver'),
   });
 
   useEffect(() => {
@@ -144,6 +152,7 @@ export default function Workspace() {
       setActive(foreground);
       if (!foreground) {
         if (!picking.current) setEditor(null);
+        setDecision(null);
         setFilters(allPayments);
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
@@ -245,6 +254,15 @@ export default function Workspace() {
     return <Notice message="Your session changed. Check access again." retry={retryAccount} logout={logout} />;
   }
   if (!expected?.user_id) return <Notice message="Loading account…" />;
+  if (decision && current.user.role === 'approver' && decision.token === current.csrf_token) {
+    return <ApprovalFlow {...decision} user={current.user} onAccessDenied={blockAccess}
+      onClose={() => {
+        cache.removeQueries({ queryKey: privateKey });
+        setDecision(null);
+      }} />;
+  }
+  const openApproval = (target: ApprovalRef, workspaceId: string) =>
+    setDecision({ target, workspaceId, token: current.csrf_token });
   const refresh = () => void view.refetch();
   const props = { user: current.user, refreshing: view.isFetching, onRefresh: refresh, onLogout: logout };
   let screen;
@@ -252,7 +270,11 @@ export default function Workspace() {
     screen = <Notice message="Account data is unavailable. Check the demo connection." retry={retryAccount} logout={logout} />;
   } else if (tab === 'Payments') {
     screen = <Payments {...props} data={view.data?.tab === 'Payments' ? view.data.data : undefined}
-      filters={filters} onFilters={setFilters} onOpen={target => setEditor({ ...target, token: current.csrf_token })} />;
+      filters={filters} onFilters={setFilters} onOpen={target => setEditor({ ...target, token: current.csrf_token })}
+      onApproval={openApproval} />;
+  } else if (view.data?.tab === 'Tasks' && current.user.role === 'approver') {
+    const { data, recovery } = view.data;
+    screen = <Tasks {...props} data={data} recovery={recovery} onOpen={target => openApproval(target, data.workspace_id)} />;
   } else if (view.data?.tab === 'Account') {
     screen = <Account {...props} data={view.data.data} token={current.csrf_token}
       onFunded={refreshFunds} onAccessDenied={blockAccess} />;
@@ -267,6 +289,7 @@ export default function Workspace() {
       <View style={styles.page}>{screen}</View>
       <View style={styles.tabs} accessibilityRole="tablist">
         {tabs.map(([name, Icon]) => {
+          if (name === 'Tasks' && user?.role !== 'approver') return null;
           const selected = name === tab;
           const color = selected ? colors.accent : colors.muted;
           return (

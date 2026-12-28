@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import type { Challenge, Quote } from './api';
+import type { ApprovalCode, Challenge, Quote } from './api';
 import { brl, colors, space } from './theme';
 
 type Props = {
@@ -34,7 +34,6 @@ function effect(terms: Challenge) {
 }
 
 function Confirmation({ terms, busy, onConfirm }: Pick<Props, 'busy' | 'onConfirm'> & { terms: Challenge }) {
-  const [code, setCode] = useState('');
   if (terms.is_scheduled && (!terms.schedule_enabled || (terms.schedule_paused && terms.execution_enabled))) {
     return <Text accessibilityRole="alert" style={styles.warning}>Scheduling is paused. Go back for a new review.</Text>;
   }
@@ -44,6 +43,15 @@ function Confirmation({ terms, busy, onConfirm }: Pick<Props, 'busy' | 'onConfir
         ? `One approver required: ${terms.approver_email || 'not designated'}. You cannot approve your own request.`
         : 'No additional approval required'}</Text>
       <Text style={terms.execution_enabled ? styles.body : styles.warning}>{effect(terms)}</Text>
+      <CodeInput terms={terms} busy={busy} onConfirm={onConfirm} />
+    </View>
+  );
+}
+
+export function CodeInput({ terms, busy, onConfirm }: Pick<Props, 'busy' | 'onConfirm'> & { terms: ApprovalCode }) {
+  const [code, setCode] = useState('');
+  return (
+    <View style={styles.group}>
       <Text style={styles.body}>Mock code: {terms.mock_code} · Expires at {terms.expires_at_sp.slice(11, 19)} (São Paulo).</Text>
       <Text style={styles.note}>Valid for 120 seconds. Three failed attempts lock this payment for 15 minutes or until an admin resets it.</Text>
       <Text style={styles.body}>5-digit code</Text>

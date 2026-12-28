@@ -1,0 +1,179 @@
+import {
+  ApiError, confirmApproval, getApproval, getApprovals, invalidateApproval, origin, reconcileApproval,
+  rejectApproval, requestApprovalCode,
+} from '../src/api';
+
+const base = `${origin}/api/demo/v1`;
+const workspace_id = 'a'.repeat(32);
+const batch = { kind: 'batch', id: 'batch-1' } as const;
+const payment = { kind: 'payment', id: 'payment-2' } as const;
+const common = {
+  approval_rule: 'one_approver', requester_email: 'requester@example.com', approver_email: 'signer@example.com',
+  requested_date: '2026-12-23', status: 'PENDING_APPROVAL', is_scheduled: true,
+  execution_enabled: true, schedule_enabled: true, schedule_paused: false, locked: false,
+};
+const terms = {
+  payee_name: 'Supplier', payee_document: '00000000000004', due_date: '2026-12-21',
+  principal_centavos: '9007199254740992', fine_centavos: '0', interest_centavos: '1',
+  amount_centavos: '9007199254740993', status: common.status, rejection_code: null,
+};
+const item = { ...terms, bill_id: 'bill-a' };
+const second = { ...terms, bill_id: 'bill-b', principal_centavos: '6', amount_centavos: '7' };
+const run = {
+  ...common, batch_id: batch.id, invalidated: false, effective_settlement_date: '2026-12-24',
+  total_centavos: '9007199254741000', paid_centavos: null, items: [item, second],
+};
+const single = {
+  ...common, ...terms, payment_id: payment.id, rail: 'boleto', quote_id: 'quote-1', settlement_date: '2026-12-24',
+};
+const otp = { challenge_id: 'challenge-1', mock_code: '01234', expires_at_sp: '2026-12-23T12:02:00-03:00' };
+const summary = {
+  requester_email: common.requester_email, effective_settlement_date: run.effective_settlement_date,
+  total_centavos: run.total_centavos, item_count: 2,
+};
+const task = { ...summary, kind: 'batch', batch_id: batch.id };
+
+function json(value: unknown, status = 200) {
+  return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+test('loads one task per decision and strips unneeded fields', async () => {
+  const one = { ...summary, item_count: 1, total_centavos: single.amount_centavos };
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    workspace_id, approvals: [{ ...task, items: run.items }, { ...one, kind: 'payment', payment_id: payment.id }],
+  }));
+  await expect(getApprovals(new AbortController().signal)).resolves.toEqual({
+    workspace_id, approvals: [{ ...batch, ...summary }, { ...payment, ...one }],
+  });
+  expect(fetch).toHaveBeenCalledWith(`${base}/approvals`, expect.objectContaining({ method: 'GET', credentials: 'include' }));
+});
+
+test.each([
+  { approvals: [task, task] }, { approvals: [{ ...task, kind: 'payment', payment_id: payment.id }] },
+  { approvals: [{ ...task, batch_id: '../other' }] }, { approvals: [{ ...task, item_count: 0 }] },
+  { approvals: [{ ...task, total_centavos: 100 }] }, { approvals: [{ ...task, kind: 'bill' }] },
+  { approvals: [], workspace_id: 'bad' },
+])('rejects malformed task lists: %j', async invalid => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ workspace_id, ...invalid }));
+  await expect(getApprovals(new AbortController().signal)).rejects.toThrow(TypeError);
+});
+
+test('normalizes a single review without retaining private fields or the mock code', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...single, ...otp, registry_key: 'private' }));
+  const { approval_rule, ...visible } = common;
+  await expect(getApproval(payment)).resolves.toEqual({
+    ...visible, ...payment, quote_id: single.quote_id, invalidated: false, total_centavos: terms.amount_centavos,
+    paid_centavos: null, effective_settlement_date: single.settlement_date, items: [{ ...terms, id: payment.id }],
+  });
+});
+
+test('a legacy payment with unknown charges can be rejected but cannot request a code', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    ...single, quote_id: null, fine_centavos: null, interest_centavos: null, payee_name: null,
+  })).mockResolvedValueOnce(json({ payment_id: payment.id, status: 'REJECTED', schedule_paused: false }));
+  const review = await getApproval(payment);
+  expect(review.items[0]).toMatchObject({ fine_centavos: null, interest_centavos: null, payee_name: null });
+  await expect(requestApprovalCode('token', review)).rejects.toThrow(TypeError);
+  await rejectApproval('token', payment, 'OTHER');
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenLastCalledWith(`${base}/payments/${payment.id}/reject`, expect.objectContaining({
+    body: JSON.stringify({ reason: 'OTHER' }),
+  }));
+});
+
+test.each([
+  { payment_id: 'another' }, { rail: 'pix' }, { approval_rule: 'none' }, { quote_id: '../id' },
+  { requester_email: common.approver_email }, { settlement_date: '2026-12-22' }, { locked: 'false' },
+  { fine_centavos: null, interest_centavos: null }, { quote_id: null, fine_centavos: null },
+  { amount_centavos: '9007199254740992' }, { status: 'SETTLED' },
+])('rejects a malformed payment review: %j', async invalid => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...single, ...invalid }));
+  await expect(getApproval(payment)).rejects.toThrow(TypeError);
+});
+
+test.each([
+  { batch_id: 'another' }, { status: 'PAID' }, { invalidated: 0 }, { is_scheduled: 'true' },
+  { total_centavos: '9007199254740999' }, { paid_centavos: '7' }, { items: [] },
+  { items: [item, { ...second, bill_id: item.bill_id }] }, { items: [item, { ...second, status: 'UNKNOWN' }] },
+  { items: [item, { ...second, fine_centavos: null, interest_centavos: null }] },
+  { items: [{ ...item, interest_centavos: '0' }, second] },
+])('rejects a malformed batch review: %j', async invalid => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...run, ...invalid }));
+  await expect(getApproval(batch)).rejects.toThrow(TypeError);
+});
+
+test('counts a reversal in paid before reversals and keeps the refusal alongside it', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
+    ...run, status: 'PARTIALLY_SETTLED', paid_centavos: item.amount_centavos,
+    items: [{ ...item, status: 'REVERSED' }, { ...second, status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA' }],
+  }));
+  const review = await getApproval(batch);
+  expect(review.paid_centavos).toBe(item.amount_centavos);
+  expect(review.items).toMatchObject([
+    { id: item.bill_id, status: 'REVERSED' }, { id: second.bill_id, status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA' },
+  ]);
+});
+
+test.each([
+  { approver_email: 'other@example.com' }, { requester_email: 'other@example.com' }, { schedule_paused: true },
+  { execution_enabled: false }, { schedule_enabled: false }, { is_scheduled: false }, { invalidated: true },
+  { requested_date: '2026-12-22' }, { effective_settlement_date: '2026-12-25' }, { locked: true },
+  { items: [item, { ...second, bill_id: 'bill-c' }] }, { items: [item, { ...second, payee_document: '123' }] },
+  { items: [{ ...item, fine_centavos: '1', interest_centavos: '0' }, second] },
+  { mock_code: '1234' }, { expires_at_sp: 'never' }, { challenge_id: '' },
+])('withholds the code when batch terms drift or the challenge is invalid: %j', async changed => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(run)).mockResolvedValueOnce(json({ ...run, ...otp, ...changed }));
+  await expect(requestApprovalCode('token', await getApproval(batch))).rejects.toThrow(TypeError);
+});
+
+test('withholds a payment code bound to a different quote for the same price', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(single))
+    .mockResolvedValueOnce(json({ ...single, ...otp, quote_id: 'quote-2' }));
+  await expect(requestApprovalCode('token', await getApproval(payment))).rejects.toThrow(TypeError);
+});
+
+test.each([
+  { target: batch, review: run, path: `/batches/${batch.id}`, codeBody: { action: 'approve' } },
+  { target: payment, review: single, path: `/payments/${payment.id}`, codeBody: { action: 'approve', quote_id: single.quote_id } },
+])('uses signer-only bodies and the original $path for every decision', async ({ target, review, path, codeBody }) => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(review))
+    .mockResolvedValueOnce(json({ ...review, ...otp })).mockImplementation(async () => json(review));
+  const detail = await getApproval(target);
+  await expect(requestApprovalCode('csrf', detail)).resolves.toEqual(otp);
+  await confirmApproval('csrf', target, otp.challenge_id, otp.mock_code);
+  await invalidateApproval('csrf', target, otp.challenge_id);
+  await rejectApproval('csrf', target, 'DUPLICATE');
+  await reconcileApproval('csrf', target);
+  const post = (suffix: string, body: object) => [`${base}${path}/${suffix}`, expect.objectContaining({
+    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf' },
+    body: JSON.stringify(body),
+  })];
+  expect(fetch.mock.calls).toEqual([
+    [`${base}${path}${target.kind === 'payment' ? '/approval' : ''}`, expect.objectContaining({ method: 'GET' })],
+    post('code', codeBody), post('confirm', { action: 'approve', challenge_id: otp.challenge_id, code: otp.mock_code }),
+    post('invalidate', { challenge_id: otp.challenge_id }), post('reject', { reason: 'DUPLICATE' }), post('reconcile', {}),
+  ]);
+});
+
+test('rejects mismatched receipts, lockouts and lost responses without replaying decisions', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...single, payment_id: 'other' }))
+    .mockResolvedValueOnce(json({ error: 'OTP_LOCKED', message: 'Locked' }, 423))
+    .mockRejectedValueOnce(new Error('offline'));
+  const confirm = () => confirmApproval('token', payment, otp.challenge_id, otp.mock_code);
+  await expect(confirm()).rejects.toThrow(TypeError);
+  await expect(confirm()).rejects.toMatchObject(new ApiError(423, 'OTP_LOCKED', 'Locked'));
+  await expect(confirm()).rejects.toThrow('offline');
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+test('blocks invalid paths and challenges before sending', async () => {
+  const fetch = jest.spyOn(globalThis, 'fetch');
+  await expect(getApproval({ ...batch, id: '../other' })).rejects.toThrow(TypeError);
+  await expect(confirmApproval('token', payment, '', '12345')).rejects.toThrow(TypeError);
+  await expect(confirmApproval('token', payment, otp.challenge_id, '1234')).rejects.toThrow(TypeError);
+  expect(fetch).not.toHaveBeenCalled();
+});

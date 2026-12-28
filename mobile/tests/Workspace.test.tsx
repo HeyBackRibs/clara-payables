@@ -490,12 +490,134 @@ test('same-user resume clears the submitted document before requesting fresh Pay
   await act(async () => resolve({
     ...searchData, counts: payments.counts,
     payments: [{ ...draft, payee_name: 'Fresh recipient', payee_document: '123', batch_id: null,
-      draft_id: 'draft-a', requester_user_id: signedIn.user.user_id, has_quote: false,
+      draft_id: 'draft-a', requester_user_id: signedIn.user.user_id, designated_approver_id: null, has_quote: false,
       schedule_paused: false, is_scheduled: false, source: 'manual', entry_channel: 'web',
       effective_settlement_date: null, rejection_code: null }],
   }));
   await fireEvent.press(await screen.findByRole('button', { name: /Fresh recipient/ }));
   expect(screen.getByText('Document: 123')).toBeVisible();
+});
+
+const signer = { ...signedIn, user: { ...signedIn.user, user_id: 'demo-002', email: 'approver@clara.test', role: 'approver' } } as const;
+const target = { kind: 'batch', id: 'run-1' } as const;
+const task = { ...target, requester_email: preset.email, item_count: 1, total_centavos: '10210', effective_settlement_date: '2026-12-24' };
+const inbox = { workspace_id: accountData.workspace_id, approvals: [task] };
+const pending: api.ApprovalDetail = {
+  ...task, approver_email: signer.user.email, requested_date: '2026-12-24', paid_centavos: null, quote_id: null,
+  status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: false, schedule_paused: false,
+  is_scheduled: false, locked: false, invalidated: false,
+  items: [{ id: 'bill-1', payee_name: 'Papelaria', payee_document: '123', due_date: '2026-12-21', principal_centavos: '10001',
+    fine_centavos: '200', interest_centavos: '9', amount_centavos: '10210', status: 'PENDING_APPROVAL', rejection_code: null }],
+};
+const otp = { challenge_id: 'challenge-1', mock_code: '01234', expires_at_sp: '2026-12-24T12:02:00-03:00' };
+
+async function reviewTask() {
+  const saved = mockPendingStore();
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signer);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'getApprovals').mockResolvedValue(inbox);
+  jest.spyOn(api, 'getApproval').mockResolvedValue(pending);
+  jest.spyOn(api, 'requestApprovalCode').mockResolvedValue(otp);
+  jest.spyOn(api, 'confirmApproval').mockResolvedValue(undefined);
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Tasks' }));
+  await fireEvent.press(await screen.findByTestId('task-batch-run-1'));
+  expect(await screen.findByText('Papelaria')).toBeVisible();
+  return { saved, changeState };
+}
+
+test.each(['admin', 'operator'] as const)('does not offer Tasks to an %s', async role => {
+  jest.spyOn(api, 'getSession').mockResolvedValue({ ...signedIn, user: { ...signedIn.user, role } });
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  await open();
+  await screen.findByText('Atlas Comércio');
+  expect(screen.queryByRole('tab', { name: 'Tasks' })).toBeNull();
+});
+
+test('lost approval and status replies recover the original batch after resume without another confirmation', async () => {
+  const { saved, changeState } = await reviewTask();
+  await press('Approve batch');
+  await press('Use mock code');
+  expect(api.confirmApproval).not.toHaveBeenCalled();
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('disconnected'));
+  jest.mocked(api.getApproval).mockRejectedValueOnce(new Error('offline'));
+  await press('Confirm');
+  expect(await screen.findByText('Status unknown')).toBeVisible();
+  expect([...saved.values()]).toEqual(['batch:run-1']);
+  expect(api.confirmApproval).toHaveBeenCalledWith(signer.csrf_token, target, otp.challenge_id, otp.mock_code);
+  await changeState('background');
+  jest.mocked(api.getApprovals).mockResolvedValue({ ...inbox, approvals: [] });
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, paid_centavos: '0', status: 'PROCESSING',
+    items: [{ ...pending.items[0], status: 'PROCESSING' }] });
+  await changeState('active');
+  await press('Recover decision');
+  expect(await screen.findByText('Paid before reversals: R$ 0,00')).toBeVisible();
+  expect(api.getApproval).toHaveBeenLastCalledWith(target);
+  const reconcile = jest.spyOn(api, 'reconcileApproval').mockResolvedValue(undefined);
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, paid_centavos: '10210', status: 'SETTLED',
+    items: [{ ...pending.items[0], status: 'PAID' }] });
+  await press('Check status');
+  expect(reconcile).toHaveBeenCalledWith(signer.csrf_token, target);
+  expect(await screen.findByText('Paid before reversals: R$ 102,10')).toBeVisible();
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+  await press('Done');
+  expect(await screen.findByText('No pending tasks.')).toBeVisible();
+  expect(saved.size).toBe(0);
+});
+
+test('wrong codes stay editable; Back abandons the challenge and rejection needs an explicit reason', async () => {
+  await reviewTask();
+  const invalidate = jest.spyOn(api, 'invalidateApproval').mockResolvedValue(undefined);
+  const reject = jest.spyOn(api, 'rejectApproval').mockResolvedValue(undefined);
+  await press('Approve batch');
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new api.ApiError(400, 'INVALID_OTP', 'Wrong code.'));
+  await fireEvent.changeText(screen.getByLabelText('5-digit code'), '12345');
+  await press('Confirm');
+  expect(await screen.findByText('Wrong code.')).toBeVisible();
+  expect(screen.getByLabelText('5-digit code')).toHaveDisplayValue('');
+  await press('Back to review');
+  expect(invalidate).toHaveBeenCalledWith(signer.csrf_token, target, otp.challenge_id);
+  await press('Reject');
+  expect(screen.getByRole('button', { name: 'Confirm rejection' })).toBeDisabled();
+  await fireEvent.press(screen.getByRole('radio', { name: 'Duplicate' }));
+  expect(reject).not.toHaveBeenCalled();
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, status: 'REJECTED',
+    items: [{ ...pending.items[0], status: 'REJECTED', rejection_code: 'DUPLICATE' }] });
+  await press('Confirm rejection');
+  expect(await screen.findByText('Reason: Duplicate')).toBeVisible();
+  expect(reject.mock.calls).toEqual([[signer.csrf_token, target, 'DUPLICATE']]);
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+});
+
+test('a signer change while saving a recovery reference cannot send the code or restore the review', async () => {
+  const { changeState } = await reviewTask();
+  const save = Promise.withResolvers<void>();
+  jest.mocked(SecureStore.setItemAsync).mockReturnValueOnce(save.promise);
+  await press('Approve batch');
+  await press('Use mock code');
+  await press('Confirm');
+  await waitFor(() => expect(SecureStore.setItemAsync).toHaveBeenCalled());
+  await changeState('background');
+  expect(screen.queryByDisplayValue(otp.mock_code, { includeHiddenElements: true })).toBeNull();
+  jest.mocked(api.getSession).mockResolvedValue(signedIn);
+  await changeState('active');
+  await act(async () => save.resolve());
+  expect(await screen.findByText(/does not match/)).toBeVisible();
+  expect(api.confirmApproval).not.toHaveBeenCalled();
+  expect(screen.queryByText('Papelaria')).toBeNull();
+});
+
+test('a decision denial removes the entire private workspace before another access check', async () => {
+  await reviewTask();
+  jest.mocked(api.requestApprovalCode).mockRejectedValueOnce(new api.ApiError(403));
+  await press('Approve batch');
+  expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+  expect(screen.queryByRole('tab', { name: 'Tasks' })).toBeNull();
+  expect(screen.queryByText('Papelaria')).toBeNull();
+  await press('Try again');
+  expect(await screen.findByText('Atlas Comércio')).toBeVisible();
+  expect(api.getApproval).toHaveBeenCalledTimes(1);
 });
 
 test('funding removes the previous Home snapshot before a delayed dashboard reload', async () => {

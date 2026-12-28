@@ -94,11 +94,9 @@ scheduler still needs to run against the printed database.
 
 Open [the companion's web workspace](http://127.0.0.1:8003/login) as Operator.
 Use **Auto-ingest**, review the current week and submit a batch with the mock
-code. Sign in separately as Approver through the [JSON API](docs/engineering/mobile-demo.md#first-handoff-web-submission-mobile-decision).
-Use the assigned batch ID to review, reject or explicitly confirm. Refresh
-both clients to see each outcome. Batch decisions are available through the
-JSON API. The native app can submit individual boletos, not approve requests
-for another user.
+code. Sign in separately as Approver on the phone and open **Tasks**. Review
+and decide the entire batch once. Refresh both clients to compare each
+boleto’s outcome. [Handoff contract](docs/engineering/mobile-demo.md#first-handoff-web-submission-mobile-decision).
 
 Stop the server to remove mobile access. Restarting `mobile-demo` creates a
 different database; it never resumes or deletes the previous one. For an
@@ -162,6 +160,15 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
 - **Payments** lists all, pending or draft payments. Search by supplier or
   document, filter by status or inclusive due dates and tap a row for details.
   Use **Auto-ingest** in the web workspace on port 8003 to populate the list.
+- **Tasks** appears only for the Approver. Open an assigned payment or batch
+  and check the requester, dates, charges and total. **Reject** requires a
+  reason and **Confirm rejection**. To approve, request your own code.
+  **Use mock code** fills it; only **Confirm** submits the approval. **Back**
+  abandons the code. A scheduled approval does not reserve funds now.
+  After interruption, sign in as the same approver and choose **Recover
+  decision** in Tasks. **Check status** never resends a payment. Select
+  **Done** to acknowledge the result. Reopen it from **Payments** with
+  **View status** or **View batch**, even after the task leaves the inbox.
 
 **Individual boleto:** As Operator, open **Payments → New payment**. Type
 a 47-digit cobrança line and select **Check code**, choose **Upload file**
@@ -174,7 +181,7 @@ date. **Save & review** locks the details and requests updated charges.
 Check the requested and effective dates and total before **Continue to
 confirmation**. **Use mock code** only fills the field; select **Confirm**
 to submit. Under the default policy, sign in separately as Approver on web
-to approve. With automatic approval and simulated execution enabled,
+or use **Tasks** on the phone. With automatic approval and simulated execution enabled,
 confirmation can debit the demo account.
 
 If interrupted, reopen **Payments** as the same operator. **Resume draft**
@@ -189,7 +196,10 @@ and `npm test -- --preset jest-expo/android`. The hosted application workflow
 runs both presets. With a local build installed and the API running, use
 `maestro test maestro/home.yaml` to check the two-role journey. On a fresh
 one-approver demo, `maestro test maestro/individual.yaml` submits one
-Auto-filled boleto for web approval without a debit.
+Auto-filled boleto for approval without a debit. On a fresh one-approver
+demo with `--enable-execution`, `maestro test maestro/approvals.yaml` runs
+that submission, abandons the approver’s code, rejects the request and
+reopens the result from Payments.
 
 For the Account and Payments journey, start a fresh `mobile-demo` with
 execution **off**. Before adding any drafts, load the fixed dashboard from

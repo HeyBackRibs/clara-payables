@@ -8,7 +8,7 @@ jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('re
 jest.mock('expo-secure-store', () => ({ getItemAsync: async () => null }));
 
 const payment: PaymentRow = {
-  draft_id: null, requester_user_id: 'demo-001', has_quote: true,
+  draft_id: null, requester_user_id: 'demo-001', designated_approver_id: 'demo-002', has_quote: true,
   payment_id: 'p-1', batch_id: 'weekly-1', payee_name: 'Papelaria', payee_document: '12.345.678/0001-90',
   status: 'RETRY_SCHEDULED', schedule_paused: true, is_scheduled: true, amount_centavos: '9007199254740993',
   source: 'manual', entry_channel: 'web', due_date: '2026-12-23', effective_settlement_date: '2026-12-24',
@@ -21,6 +21,7 @@ const data: PaymentResults = {
 };
 const props = {
   onOpen: jest.fn(),
+  onApproval: jest.fn(),
   user: { user_id: 'demo-003', email: 'admin@example.test', role: 'admin', company_name: 'Atlas Comércio' },
   refreshing: false, onRefresh: jest.fn(), onLogout: jest.fn(), filters: { tab: 'overview' }, data,
 } as const;
@@ -64,6 +65,27 @@ test.each([
   await press(/^Livraria,/);
   expect(screen.queryByRole('button', { name: /Open draft|View status/ })).toBeNull();
   if (user.role !== 'operator') expect(screen.queryByRole('button', { name: 'New payment' })).toBeNull();
+});
+
+test('an assigned approver reopens the parent batch, never a member, or the assigned single only', async () => {
+  const user = { ...props.user, user_id: 'demo-002', role: 'approver' } as const;
+  const payments = [
+    { ...payment, status: 'PAID' },
+    { ...submitted, payment_id: 'p-2', payee_name: 'Livraria' },
+    { ...submitted, payment_id: 'p-3', payee_name: 'Mercado', designated_approver_id: 'backup' },
+  ];
+  const onApproval = jest.fn();
+  await render(<Payments {...props} user={user} data={{ ...data, payments }} onApproval={onApproval} onFilters={jest.fn()} />);
+  await press(/^Papelaria,/);
+  await press('View batch');
+  await press(/^Mercado,/);
+  expect(screen.queryByText('View status')).toBeNull();
+  await press(/^Livraria,/);
+  await press('View status');
+  expect(onApproval.mock.calls).toEqual([
+    [{ kind: 'batch', id: 'weekly-1' }, data.workspace_id],
+    [{ kind: 'payment', id: 'p-2' }, data.workspace_id],
+  ]);
 });
 
 test.each(['Papelaria', '12.345.678/0001-90'])('submits %s explicitly and removes stale rows and counts', async q => {
