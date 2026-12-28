@@ -16,6 +16,6 @@
       }
     },
     "android": { "package": "dev.clarapayables.demo" },
-    "plugins": ["expo-router", "./plugins/local-network"]
+    "plugins": ["expo-router", ["expo-secure-store", { "faceIDPermission": false }], "./plugins/local-network"]
   }
 }

@@ -1,15 +1,26 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
+import House from 'lucide-react-native/icons/house';
+import ReceiptText from 'lucide-react-native/icons/receipt-text';
+import Wallet from 'lucide-react-native/icons/wallet';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, Pressable, StyleSheet, Text } from 'react-native';
+import { ActivityIndicator, AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ApiError, getDashboard, getSession, signIn, signOut, type Credentials, type Session, type User } from '../src/api';
+import { Account } from '../src/Account';
+import {
+  ApiError, getAccount, getDashboard, getSession, searchPayments, signIn, signOut,
+  type Credentials, type PaymentFilters, type Session, type User,
+} from '../src/api';
 import { Home } from '../src/Home';
+import { Payments } from '../src/Payments';
 import { SignIn } from '../src/SignIn';
 import { colors, space } from '../src/theme';
 
 const sessionKey = ['session'] as const;
-const dashboardKey = ['dashboard'] as const;
+const privateKey = ['workspace'] as const;
+const tabs = [['Home', House], ['Account', Wallet], ['Payments', ReceiptText]] as const;
+type Tab = typeof tabs[number][0];
+const allPayments: PaymentFilters = { tab: 'overview' };
 
 type Identity = Pick<User, 'role' | 'email'> & { user_id?: string };
 
@@ -49,6 +60,8 @@ export default function Workspace() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [expected, setExpected] = useState<Identity | null>(null);
   const [leaving, setLeaving] = useState(false);
+  const [tab, setTab] = useState<Tab>('Home');
+  const [filters, setFilters] = useState(allPayments);
   const changingSession = useRef(false);
   const session = useQuery({
     queryKey: sessionKey,
@@ -62,17 +75,24 @@ export default function Workspace() {
 
   useEffect(() => {
     if (!verified) return;
-    if (user === null) setExpected(null);
-    else if (user && !mismatch && !expected?.user_id) setExpected(user);
+    if (user === null) {
+      setExpected(null);
+      setTab('Home');
+      setFilters(allPayments);
+    } else if (user && !mismatch && !expected?.user_id) setExpected(user);
   }, [verified, user, mismatch, expected]);
 
-  const dashboard = useQuery({
-    queryKey: [...dashboardKey, user?.user_id, user?.role],
-    queryFn: user ? ({ signal }) => {
+  const view = useQuery({
+    queryKey: [...privateKey, user?.user_id, user?.role, tab, tab === 'Payments' ? filters : null],
+    queryFn: user ? async ({ signal }) => {
       // Revalidation can rotate the token before React observes the session update.
       const latest = cache.getQueryData<Session>(sessionKey);
       if (!latest?.user || !matches(user, latest.user)) throw new ApiError(401);
-      return getDashboard(latest.csrf_token, signal);
+      switch (tab) {
+        case 'Home': return { tab, data: await getDashboard(latest.csrf_token, signal) } as const;
+        case 'Account': return { tab, data: await getAccount(signal) } as const;
+        case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
+      }
     } : skipToken,
     enabled: !!user && !!expected?.user_id && !mismatch && active && !leaving && verified,
   });
@@ -82,7 +102,7 @@ export default function Workspace() {
       const foreground = state === 'active';
       setActive(foreground);
       if (!foreground) {
-        cache.removeQueries({ queryKey: dashboardKey });
+        cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
         void cache.invalidateQueries({ queryKey: sessionKey });
       }
@@ -106,7 +126,7 @@ export default function Workspace() {
       } else {
         // Hide financial data immediately, even if the sign-out response is lost.
         setLeaving(true);
-        cache.removeQueries({ queryKey: dashboardKey });
+        cache.removeQueries({ queryKey: privateKey });
         await signOut(current.csrf_token);
         const result = await session.refetch();
         if (!result.isError && result.data?.user === null) setLeaving(false);
@@ -133,7 +153,7 @@ export default function Workspace() {
     const actor = result.data?.user;
     if (!result.isError && actor && user && matches(user, actor) && !changingSession.current) {
       // React may batch the revalidation notifications, so don't rely on enabled toggling.
-      await cache.invalidateQueries({ queryKey: dashboardKey }, { cancelRefetch: false });
+      await cache.invalidateQueries({ queryKey: privateKey }, { cancelRefetch: false });
     }
   }
 
@@ -155,17 +175,53 @@ export default function Workspace() {
     return <Notice message="The active account does not match your selection. Sign out to continue."
       logout={logout} />;
   }
-  if (dashboard.isError) {
-    const expired = dashboard.error instanceof ApiError && [401, 403].includes(dashboard.error.status);
-    return <Notice message={expired ? 'Your session changed. Check access again.' : 'Account data is unavailable. Check the demo connection.'}
+  if (!expected?.user_id) return <Notice message="Loading account…" />;
+  const refresh = () => void view.refetch();
+  const props = { user: current.user, refreshing: view.isFetching, onRefresh: refresh, onLogout: logout };
+  let screen;
+  if (view.isError) {
+    const expired = view.error instanceof ApiError && [401, 403].includes(view.error.status);
+    screen = <Notice message={expired ? 'Your session changed. Check access again.' : 'Account data is unavailable. Check the demo connection.'}
       retry={retryAccount} logout={logout} />;
+  } else if (tab === 'Payments') {
+    screen = <Payments {...props} data={view.data?.tab === 'Payments' ? view.data.data : undefined}
+      filters={filters} onFilters={setFilters} />;
+  } else if (view.data?.tab === 'Account') {
+    screen = <Account {...props} data={view.data.data} token={current.csrf_token} onFunded={refresh} />;
+  } else if (view.data?.tab === 'Home') {
+    screen = <Home {...props} data={view.data.data} />;
+  } else {
+    screen = <Notice message="Loading account…" />;
   }
-  if (!expected?.user_id || !dashboard.data) return <Notice message="Loading account…" />;
-  return <Home user={current.user} data={dashboard.data} refreshing={dashboard.isFetching}
-    onRefresh={() => void dashboard.refetch()} onLogout={logout} />;
+
+  return (
+    <SafeAreaView style={styles.screen}>
+      <View style={styles.page}>{screen}</View>
+      <View style={styles.tabs} accessibilityRole="tablist">
+        {tabs.map(([name, Icon]) => {
+          const selected = name === tab;
+          const color = selected ? colors.accent : colors.muted;
+          return (
+            <Pressable key={name} testID={`nav-${name}`} accessibilityRole="tab" accessibilityLabel={name}
+              accessibilityState={{ selected }} onPress={() => setTab(name)}
+              style={({ pressed }) => [styles.tab, (selected || pressed) && styles.selected]}>
+              <Icon color={color} size={21} />
+              <Text style={[styles.tabName, { color }]}>{name}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </SafeAreaView>
+  );
 }
 
 const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: colors.paper },
+  page: { flex: 1 },
+  tabs: { flexDirection: 'row', backgroundColor: colors.white, borderTopWidth: 1, borderTopColor: colors.rule },
+  tab: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingVertical: space.sm, gap: space.xs, minHeight: 56 },
+  selected: { backgroundColor: colors.blueWash },
+  tabName: { fontSize: 13, fontWeight: '600' },
   notice: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.lg, gap: space.md, backgroundColor: colors.paper },
   brand: { color: colors.navy, fontSize: 28, fontWeight: '800', letterSpacing: -1 },
   message: { color: colors.muted, textAlign: 'center', fontSize: 16 },

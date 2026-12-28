@@ -6,6 +6,8 @@ import { AppState } from 'react-native';
 import Workspace from '../app/index';
 import * as api from '../src/api';
 
+jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
+
 const preset = { email: 'operator@clara.test', password: 'local' };
 const guest = { csrf_token: 'guest', user: null, presets: { operator: preset, approver: preset, admin: preset } };
 const signedIn = {
@@ -184,6 +186,53 @@ test.each([
   await press('Sign out');
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeDisabled();
   expect(signOut).toHaveBeenCalledTimes(1);
+});
+
+test('same-user resume hides previous payees and balances until a fresh masked snapshot arrives', async () => {
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  const { promise, resolve } = Promise.withResolvers<api.Dashboard>();
+  const draft = {
+    payment_id: 'a', payee_name: 'Previous recipient', amount_centavos: '1357', status: 'DRAFT', due_date: '2026-12-28',
+  };
+  const payments = { ...overview.payments, counts: { overview: 1, drafts: 1, pending: 0 }, payments: [draft] };
+  jest.spyOn(api, 'getDashboard').mockResolvedValueOnce({ ...overview, payments }).mockReturnValueOnce(promise);
+  await open();
+  await press('Show amounts');
+  expect(screen.getByText('Previous recipient')).toBeVisible();
+  expect(screen.getByText('R$ 13,57')).toBeVisible();
+  await changeState('background');
+  await changeState('active');
+  expect(await screen.findByText('Loading account…')).toBeVisible();
+  expect(screen.queryByText(/Previous recipient|R\$/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Show amounts' })).toBeNull();
+
+  await act(async () => resolve({
+    account: { ...overview.account, posted_balance_centavos: '32104', available_balance_centavos: '32104' },
+    payments: { ...payments, payments: [{ ...draft, payment_id: 'b', payee_name: 'Next recipient' }] },
+  }));
+  expect(await screen.findByText('Next recipient')).toBeVisible();
+  expect(screen.queryByText(/Previous recipient|R\$/)).toBeNull();
+  await press('Show amounts');
+  expect(screen.getAllByText('R$ 321,04')).toHaveLength(2);
+  expect(screen.queryByText('R$ 200,00')).toBeNull();
+});
+
+test('a delayed account read cannot replace Payments after a tab switch', async () => {
+  const approver = { ...signedIn, user: { ...signedIn.user, role: 'approver' as const } };
+  jest.spyOn(api, 'getSession').mockResolvedValue(approver);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  const { promise, resolve } = Promise.withResolvers<api.AccountData>();
+  const account = jest.spyOn(api, 'getAccount').mockReturnValue(promise);
+  jest.spyOn(api, 'searchPayments').mockResolvedValue({ counts: overview.payments.counts, payments: [] });
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Account' }));
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));
+  expect(await screen.findByLabelText('Supplier or document')).toBeVisible();
+  expect(account.mock.calls[0][0].aborted).toBe(true);
+  await act(async () => resolve({ ...overview.account, workspace_id: 'a'.repeat(32), entries: [] }));
+  expect(screen.queryByText('Transaction history')).toBeNull();
+  expect(screen.getByLabelText('Supplier or document')).toBeVisible();
 });
 
 test('resume revalidates the signed-in identity before showing any cached balance', async () => {

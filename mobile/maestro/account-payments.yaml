@@ -1,0 +1,52 @@
+appId: dev.clarapayables.demo
+---
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Account"
+- assertVisible: "Transaction history"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Fund account"
+- assertVisible: 'Account funded\.'
+- tapOn: "Show amounts"
+- assertVisible: '.*R\$.*'
+- tapOn:
+    id: "nav-Payments"
+- assertNotVisible: '.*R\$.*'
+- tapOn:
+    id: "payment-search"
+- inputText: "NoSuchSupplier987"
+- tapOn: "Search"
+- assertVisible: 'No matching payments\.'
+- tapOn: "Clear filters"
+- tapOn: 'Drafts: [0-9]+'
+- tapOn: "Filters"
+- tapOn: "Draft"
+- scrollUntilVisible:
+    element: "Apply filters"
+    direction: DOWN
+- tapOn: "Apply filters"
+- assertVisible: "DRAFT"
+- tapOn:
+    id: "nav-Home"
+- assertVisible: "Atlas Comércio"
+- assertNotVisible: '.*R\$.*'
+- tapOn: "Sign out"
+- tapOn: "Admin"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Account"
+- assertVisible: "Transaction history"
+- assertNotVisible: "Fund account"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

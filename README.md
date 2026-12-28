@@ -94,7 +94,7 @@ Use **Auto-ingest**, review the current week and submit a batch with the mock
 code. Sign in separately as Approver through the [JSON API](docs/engineering/mobile-demo.md#first-handoff-web-submission-mobile-decision).
 Use the assigned batch ID to review, reject or explicitly confirm. Refresh
 both clients to see each outcome. Batch decisions are available through the
-JSON API. The native home screen below is read-only.
+JSON API. The native app can inspect payments but cannot approve or send them.
 
 Stop the server to remove mobile access. Restarting `mobile-demo` creates a
 different database; it never resumes or deletes the previous one. For an
@@ -106,10 +106,30 @@ Ordinary `serve` never exposes the API, even with the environment flag set.
 ### Run the native demo
 
 Start [the local mobile API](#local-mobile-api-demo) on port 8003, without
-`--enable-execution` for a read-only rehearsal. Keep the server bound to
-loopback. Use an iOS Simulator on the same Mac or the Android Studio emulator.
-Use Node 24 LTS, Xcode with an iOS simulator runtime and CocoaPods for iOS,
-or a compatible JDK, Android SDK and a running virtual device for Android.
+`--enable-execution` to keep simulated payment execution off. Funding is
+independent of that flag. Keep the server bound to loopback. Use Node 24 LTS,
+Xcode with an iOS simulator runtime and CocoaPods for iOS, or JDK 17 and
+the Android SDK with a running virtual device for Android.
+
+For a command-line Android setup on Apple silicon, use Google's
+[command-line tools](https://developer.android.com/studio#command-tools)
+in `~/Library/Android/sdk/cmdline-tools/latest`. The development build uses
+SDK 37. With `JAVA_HOME` pointing at JDK 17, set these in each build shell:
+
+```sh
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+```
+
+With Android CLI, install the packages and create the virtual phone **once**:
+
+```sh
+android sdk install platform-tools emulator platforms/android-37.0 build-tools/37.0.0 ndk/27.1.12297006 cmake/3.22.1 system-images/android-36/default/arm64-v8a
+avdmanager create avd -n Clara_API_36 -k 'system-images;android-36;default;arm64-v8a' -d pixel_8
+```
+
+Start `emulator -avd Clara_API_36 -timezone America/Sao_Paulo` in a separate
+terminal. For either platform, run Metro from the repository:
 
 ```sh
 cd mobile
@@ -124,16 +144,26 @@ public tunnel. Native projects are generated locally; rebuild after changing
 native dependencies or the network configuration.
 
 Select **Operator**, **Approver** or **Admin** and press **Sign in**. Tap the
-eye to reveal amounts. The screen shows the account, workspace payment counts
-and the first three payments by due date. Use **Auto-ingest** in the web
-workspace on port 8003, then pull down or tap **Refresh** in the app.
-**Sign out** before trying another role. The two clients share simulated
-records, not login sessions. No native approval or payment actions yet.
+eye to reveal amounts. Returning from the background hides them again.
+**Sign out** before trying another role. Web and mobile share simulated
+records, not login sessions. Pull down or tap **Refresh** to see changes.
+
+- **Home** shows balances, workspace counts and the first three payments by due date.
+- **Account** shows transaction history in São Paulo time. Only the Operator can
+  **Fund account** with a simulated R$ 200–500 credit. This never changes the
+  daily limit. If the response is lost, reopen Account as the same operator
+  on the same server. **Check status** reads the saved receipt. **Retry same
+  request** explicitly uses the original ID, never a second credit.
+- **Payments** lists all, pending or draft payments. Search by supplier or
+  document, filter by status or inclusive due dates and tap a row for details.
+  Use **Auto-ingest** in the web workspace on port 8003 to populate the list.
 
 Inside `mobile/`, run `npm run typecheck`, `npm test -- --preset jest-expo/ios`
 and `npm test -- --preset jest-expo/android`. The hosted application workflow
 runs both presets. With a local build installed and the API running, use
-`maestro test maestro/home.yaml` to check the two-role journey.
+`maestro test maestro/home.yaml` to check the two-role journey. Run
+`maestro test maestro/account-payments.yaml` on a disposable demo to post
+one simulated credit and check account and payment controls.
 
 ## Explore payments and the account
 
