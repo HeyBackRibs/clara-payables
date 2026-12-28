@@ -116,13 +116,6 @@ def test_typed_draft_requires_an_independent_decision(site):
     expect(page.get_by_role("table")).to_contain_text("FUNDING")
 
 
-@pytest.fixture
-def execution_enabled(site, db):
-    db.execute("UPDATE global_flags SET ap_payment_execution_enabled = true")
-    db.execute("UPDATE companies SET ap_payment_execution_enabled = true")
-    db.commit()
-
-
 @pytest.mark.usefixtures("execution_enabled")
 def test_demo_fill_requires_both_confirmations_before_debit(site, registry_sends):
     page = site.page

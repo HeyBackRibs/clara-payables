@@ -64,6 +64,13 @@ def site(browser, database_url, db):
 
 
 @pytest.fixture
+def execution_enabled(site, db):
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled = true")
+    db.execute("UPDATE companies SET ap_payment_execution_enabled = true")
+    db.commit()
+
+
+@pytest.fixture
 def registry_sends():
     sends = []
 

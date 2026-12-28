@@ -183,6 +183,18 @@ def _requested_date(today: date) -> tuple[date, bool]:
     return selected, True
 
 
+def start_draft(conn, company, user):
+    draft_id = drafts.start(conn, company, user)
+    _event(
+        conn,
+        company,
+        "ap_payment_draft_started",
+        {"draft_id": draft_id, "entry_channel": "web", "source": "unselected"},
+        draft_id,
+    )
+    return draft_id
+
+
 def _demo_boleto(conn: Connection, schedule_enabled: bool) -> dict[str, str]:
     timing = request.form.get("timing", "now")
     if (
@@ -309,18 +321,7 @@ def capture(
 
         with conn.transaction():
             if action == "start":
-                draft_id = drafts.start(conn, company, user)
-                _event(
-                    conn,
-                    company,
-                    "ap_payment_draft_started",
-                    {
-                        "draft_id": draft_id,
-                        "entry_channel": "web",
-                        "source": "unselected",
-                    },
-                    draft_id,
-                )
+                draft_id = start_draft(conn, company, user)
                 result = {"draft_id": draft_id}
             elif action == "load":
                 result = drafts.load(conn, company, user, draft_id)

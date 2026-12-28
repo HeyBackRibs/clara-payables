@@ -12,6 +12,13 @@ _DEMO_VENDORS = (
     ("Papelaria Ipê Azul Ltda", "99000001000101", "Printer paper"),
     ("Café Serra de Lua Ltda", "99000004000137", "Office coffee"),
     ("Gráfica Ponto Verde Ltda", "99000005000181", "Business cards"),
+    ("Nuvem Norte Tecnologia", "99000006000126", "Cloud hosting"),
+    ("Via Sul Entregas", "99000007000170", "Local deliveries"),
+    ("Estúdio Horizonte", "99000008000115", "Design services"),
+    ("Embalagens Jacarandá", "99000009000160", "Shipping supplies"),
+    ("Copa & Cozinha", "99000010000194", "Kitchen supplies"),
+    ("Jardins do Vale", "99000011000139", "Plant maintenance"),
+    ("Oficina Central", "99000012000183", "Equipment repairs"),
 )
 
 
@@ -68,12 +75,12 @@ def encoded_terms(code: str) -> tuple[int | None, tuple[date, ...]]:
     return amount, (current - timedelta(days=9000), current)
 
 
-def demo_boleto(settlement: date) -> dict[str, str]:
-    factor = 1000 + (settlement - _CYCLE_START).days
+def demo_boleto(first_day: date, *, max_centavos: int = 3999) -> dict[str, str]:
+    factor = 1000 + (first_day - _CYCLE_START).days
     if not 1000 <= factor <= 9999:
         raise ValueError("INVALID_DUE_DATE")
     days = randbelow(min(7, 10000 - factor))
-    amount = 500 + randbelow(3500)
+    amount = 500 + randbelow(max_centavos - 500 + 1)
     free = f"{randbelow(10**25):025d}"
     fields = ("0009" + free[:5], free[5:15], free[15:])
     prefix = "".join(f"{field}{_field_digit(field)}" for field in fields)
@@ -84,7 +91,7 @@ def demo_boleto(settlement: date) -> dict[str, str]:
         "payment_code": f"{prefix}{check}{terms}",
         "payee_name": name,
         "payee_document": document,
-        "due_date": (settlement + timedelta(days=days)).isoformat(),
+        "due_date": (first_day + timedelta(days=days)).isoformat(),
         "expense_details": f"{expense} · Receipt #{free[-6:]}",
     }
 

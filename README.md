@@ -83,6 +83,13 @@ always cover the full workspace. **Digital Account → Overview** shows the
 posted balance, outstanding holds and transaction history. **Pay** returns to
 Payments. You can rehearse approvals there without sending money.
 
+As **Operator**, select **Auto-ingest** on Payments to add 5–10 unpaid
+demo boletos for the current São Paulo week. Review them in **Drafts** or
+**Weekly Payment Run**. To try just one, select **New Payment → Auto-fill**.
+**Digital Account → Overview → Fund account** posts a random simulated
+credit of R$ 200,00–500,00 to transaction history. Funding does not change
+the daily limit, release holds or send payments.
+
 For Finance, sign in as **Admin** and open **Digital Account → Overview →
 Download reconciliation CSV**. The download includes each observation of
 each attempt, not just its final status. Match by payment, batch, bill and

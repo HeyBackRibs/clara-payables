@@ -4,7 +4,14 @@ from zlib import compress, crc32
 
 import pytest
 
-from payables.boletos import MAX_BYTES, canonical, demo_boleto, encoded_terms, extract
+from payables.boletos import (
+    _DEMO_VENDORS,
+    MAX_BYTES,
+    canonical,
+    demo_boleto,
+    encoded_terms,
+    extract,
+)
 
 pytestmark = pytest.mark.preflight
 
@@ -60,7 +67,9 @@ def test_demo_terms(monkeypatch, draw, settlement, amount, due) -> None:
     assert principal == amount
     assert dates[-1] == due == date.fromisoformat(demo["due_date"])
 
-    document = demo["payee_document"]
+
+@pytest.mark.parametrize("document", [vendor[1] for vendor in _DEMO_VENDORS])
+def test_demo_vendor_document(document: str) -> None:
     assert len(document) == 14 and document.isascii() and document.isdigit()
     for i in (12, 13):
         weights = (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)[-i:]
