@@ -87,7 +87,10 @@
       <p class="notice" id="confirmation-effect"></p>
       <form id="confirm-payment" method="post" autocomplete="off">
         <p id="code-helper">Mock code: <strong id="mock-code"></strong> · Valid for 120 seconds. Three failed attempts lock this payment for 15 minutes or until an admin resets it.</p>
-        <label>5-digit code<input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required aria-describedby="code-helper"></label>
+        <div class="code-entry">
+          <label>5-digit code<input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required aria-describedby="code-helper"></label>
+          <button type="button" id="use-mock-code" class="control">Use mock code</button>
+        </div>
         <button class="primary" aria-describedby="confirmation-effect">Confirm</button>
       </form>
     </section>

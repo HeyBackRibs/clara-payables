@@ -66,6 +66,8 @@ main { padding: var(--space-xl) clamp(1.5rem, 3.5vw, 4rem); }
 .safety dd { text-align:right; font-weight:600; }
 header, .ledger-heading { gap: var(--space-md); justify-content: space-between; }
 .actions, .primary, .control { gap: var(--space-sm); }
+.actions { flex-wrap: wrap; }
+.receipt { margin-top: var(--space-md); padding: var(--space-sm) var(--space-md); border-radius: var(--radius-control); color: var(--color-green); background: var(--color-green-wash); }
 .primary, .control, .icon-button {
   display: inline-flex;
   align-items: center;
@@ -188,5 +190,6 @@ dialog form { text-align: right; }
   .tabs { gap: 0; justify-content: space-between; }
   .tabs button { flex-direction: column; justify-content: center; padding-block: var(--space-sm); }
   aside a { padding-inline: var(--space-sm); }
-  .actions .primary .icon { display: none; }
+  .actions .primary .icon, .actions form .icon { display: none; }
+  .actions .primary, .actions form .control { padding-inline: var(--space-sm); }
 }

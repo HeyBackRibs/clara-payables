@@ -1,7 +1,6 @@
 """Engineering simulations only. Each stage has its own disposable database."""
 
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pytest
 
@@ -121,12 +120,6 @@ def test_thirteen_week_close(db, database_url, sends, cohort):
     db.execute("""ALTER TABLE ledger_entries ADD COLUMN rehearsal_order
                   bigint GENERATED ALWAYS AS IDENTITY""")
     run = _workspace(db, database_url, scheduling=True)
-    # Extend the demo with the eleven additional provider decision dates only.
-    with db.cursor().copy(
-        "COPY provider_calendar FROM STDIN WITH (FORMAT CSV, HEADER)"
-    ) as copy:
-        copy.write(Path(__file__).with_name("provider_calendar.csv").read_bytes())
-    db.commit()
     opening = datetime(2026, 12, 21, 12, tzinfo=SP)
     # Last provider business day up to Thursday each week.
     days = {

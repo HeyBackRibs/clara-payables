@@ -23,7 +23,13 @@
       <fieldset id="capture-fields">
         <legend class="sr-only">Payment information</legend>
         <div id="bill-details">
-          <h3>Payment information</h3>
+          <div class="quote-heading">
+            <h3>Payment information</h3>
+            <button type="button" id="demo-fill" class="control">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path stroke-width="3" stroke-linecap="round" d="M8 8h0m8 0h0m-4 4h0m-4 4h0m8 0h0"/></svg>
+              Auto-fill
+            </button>
+          </div>
           <label>Payment method
             <select name="rail" aria-describedby="supported-rail"><option value="boleto">Boleto de cobrança</option></select>
             <small id="supported-rail">Use a 47-digit boleto. Pix and utility bills are not supported.</small>

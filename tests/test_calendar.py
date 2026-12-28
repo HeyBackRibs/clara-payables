@@ -43,6 +43,17 @@ def test_provider_calendar_boundaries_and_year_end_cutoff(db: Connection) -> Non
     late = cutoff + timedelta(seconds=1)
     assert resolve(db, cutoff.date(), late)[0] == date(2027, 1, 4)
 
+    jan4 = datetime(2027, 1, 4, 17, 0, 1, tzinfo=SP)
+    assert resolve(db, jan4.date(), jan4)[0] == date(2027, 1, 5)
+    assert resolve(db, date(2027, 2, 6), jan4)[0] == date(2027, 2, 10)
+
+    last_cutoff = datetime(2027, 12, 31, 17, tzinfo=SP)
+    assert resolve(db, last_cutoff.date(), last_cutoff)[0] == last_cutoff.date()
+    with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
+        resolve(db, last_cutoff.date(), last_cutoff + timedelta(seconds=1))
+    with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
+        resolve(db, date(2028, 1, 3), last_cutoff)
+
 
 def test_holiday_and_weekend_follow_only_the_consulted_rows(db: Connection) -> None:
     seed(db)
@@ -88,5 +99,3 @@ def test_missing_or_invalid_calendar_blocks_rollover(db: Connection) -> None:
     )
     with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
         resolve(db, now.date(), now)
-    with pytest.raises(ValueError, match="^CALENDAR_UNAVAILABLE$"):
-        resolve(db, date(2027, 1, 5), now)

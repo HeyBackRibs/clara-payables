@@ -480,6 +480,40 @@ def test_schedule_requires_both_flags_and_a_future_local_date(
     _assert_review_only(db)
 
 
+@pytest.mark.preflight
+def test_january_schedule_quotes_updated_boleto_without_submitting(
+    client: FlaskClient, db: Connection, saved: dict
+) -> None:
+    db.execute("""
+        UPDATE global_flags SET ap_scheduled_payments_enabled = true;
+        UPDATE companies SET ap_scheduled_payments_enabled = true
+    """)
+    db.commit()
+    form = {
+        **NOW,
+        "draft_id": saved["draft_id"],
+        "timing": "schedule",
+        "settlement_date": "2027-01-05",
+    }
+    response = client.post(QUOTE, data=form)
+    assert response.status_code == 200
+    quote = response.json
+    assert quote["is_scheduled"] is True
+    assert quote["requested_date"] == quote["settlement_date"] == "2027-01-05"
+    assert quote["cutoff_rolled"] is False
+    assert quote["days_late"] == quote["interest_days"] == 15
+    assert quote["quote_centavos"] == "10246"
+    assert db.execute(
+        """
+        SELECT principal_centavos, fine_centavos, interest_centavos, quote_centavos
+        FROM registry_quotes WHERE quote_id = %s AND is_scheduled
+          AND requested_date = settlement_date AND settlement_date = '2027-01-05'
+        """,
+        (quote["quote_id"],),
+    ).fetchone() == (10001, 200, 45, 10246)
+    _assert_review_only(db)
+
+
 def test_scheduled_quote_rejects_pix_key_even_with_pix_flag_enabled(
     client: FlaskClient, db: Connection, saved: dict
 ) -> None:

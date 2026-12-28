@@ -1,12 +1,22 @@
 import re
 import secrets
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 
-from flask import Flask, Response, abort, redirect, render_template, request, session
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    redirect,
+    render_template,
+    request,
+    session,
+)
 from flask.typing import ResponseReturnValue
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, batches, dispatch, reconciliation, safety, weekly
+from . import approvals, batches, demo, dispatch, reconciliation, safety, weekly
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
@@ -238,6 +248,7 @@ def create_app(dsn: str | None = None) -> Flask:
                 company_name=name,
                 email=email,
                 role=role,
+                demo_request_id=str(uuid4()) if role == "operator" else None,
                 schedule_enabled=schedule_enabled,
                 earliest_schedule=(
                     app.config["QUOTE_CLOCK"]().astimezone(SP).date()
@@ -300,6 +311,32 @@ def create_app(dsn: str | None = None) -> Flask:
                 **values,
             ), error.status if error else 200
 
+    def require_operator(conn):
+        if not conn.execute(
+            """SELECT 1 FROM public.users
+               WHERE company_id = %s AND user_id = %s AND email = %s
+                 AND role = 'operator' AND active FOR SHARE""",
+            (_COMPANY, session["user_id"], session["email"]),
+        ).fetchone():
+            session.clear()
+            abort(403)
+
+    @app.post("/demo/<any(ingest,fund):action>")
+    def demo_action(action: str) -> ResponseReturnValue:
+        if session.get("role") != "operator":
+            abort(403)
+        with connect(dsn) as conn:
+            lock_flags(conn, _COMPANY)
+            require_operator(conn)
+            result = demo.apply(conn, _COMPANY, session["user_id"], action)
+        if result is None:
+            flash("Already applied. No additional changes were made.")
+        elif action == "ingest":
+            flash(f"Added {result} demo boletos to Drafts. No payments were sent.")
+        else:
+            flash(f"Added {_brl(result)} in simulated funds.")
+        return redirect("/account" if action == "fund" else "/", code=303)
+
     @app.post(
         "/mock-registry/boletos/quote", defaults={"draft_id": None, "action": "quote"}
     )
@@ -314,16 +351,6 @@ def create_app(dsn: str | None = None) -> Flask:
         if draft_id is not None and ("\x00" in draft_id or len(draft_id) > 100):
             abort(404)
         user = session["user_id"]
-
-        def require_operator(conn):
-            if not conn.execute(
-                """SELECT 1 FROM public.users
-                   WHERE company_id = %s AND user_id = %s AND email = %s
-                     AND role = 'operator' AND active FOR SHARE""",
-                (_COMPANY, user, session["email"]),
-            ).fetchone():
-                session.clear()
-                abort(403)
 
         upload = None
         if action == "upload":

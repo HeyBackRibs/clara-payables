@@ -335,6 +335,10 @@
     run(confirmation, issue);
   };
   find('retry-code').addEventListener('click', () => run(confirmation, issue));
+  find('use-mock-code').addEventListener('click', () => {
+    code.value = find('mock-code').textContent;
+    code.focus();
+  });
   confirmForm.addEventListener('submit', event => {
     event.preventDefault();
     run(confirmation, async () => {

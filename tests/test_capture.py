@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from io import BytesIO
 from threading import Barrier
 
@@ -17,6 +18,8 @@ HEADERS = {"X-CSRF-Token": CSRF["csrf_token"], "X-File-Extension": ".xml"}
 SEEDED = "00090000010000000000000000000018616670000010001"
 XML = f"<boleto><payment_code>{SEEDED}</payment_code></boleto>".encode()
 NEW = "00190000330000000000000000000000116700000001999"
+DEMO = {"demo": "1", "rail": "boleto", "timing": "now"}
+AFTER_CUTOFF = datetime(2026, 12, 24, 20, 0, 1, tzinfo=UTC)
 
 
 def _sign_in(client: FlaskClient, role: str) -> None:
@@ -94,6 +97,89 @@ def test_capture_requires_live_operator_and_csrf_without_tenant_override(
         ("ap_payment_draft_started",)
     ]
     assert db.execute("SELECT count(*) FROM payment_drafts").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("timing", ["now", "schedule"])
+def test_demo_lookup_requires_explicit_save_and_quotes_after_holiday(
+    client: FlaskClient, db: Connection, draft: str, timing: str
+) -> None:
+    path = f"/drafts/{draft}"
+    form = {**CSRF, **DEMO, "timing": timing}
+    if timing == "schedule":
+        client.application.config["QUOTE_CLOCK"] = lambda: AFTER_CUTOFF.replace(hour=15)
+        disabled = client.post(f"{path}/lookup", data=form)
+        assert disabled.status_code == 409
+        assert disabled.json["error"] == "SCHEDULING_DISABLED"
+        db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=true")
+        db.execute("UPDATE companies SET ap_scheduled_payments_enabled=true")
+        db.commit()
+    else:
+        client.application.config["QUOTE_CLOCK"] = lambda: AFTER_CUTOFF
+    lookup = client.post(f"{path}/lookup", data=form)
+    assert lookup.status_code == 200
+    result = lookup.json
+    assert result["source"] == "typed" and result["bill"] is None
+    code = result["payment_code"]
+    assert len(code) == 47 and code.isascii() and code.isdigit()
+    principal = int(code[-10:])
+    assert 0 < principal < 4000
+    assert result["encoded_amount_centavos"] == str(principal)
+    fields = result["demo"]
+    settlement = fields.pop("settlement_date")
+    assert settlement == "2026-12-28"
+    assert fields["due_date"] >= settlement
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
+
+    amount = f"{principal // 100},{principal % 100:02}"
+    saved = client.post(
+        f"{path}/save", data={**CSRF, **fields, "payment_code": code, "amount": amount}
+    )
+    assert saved.status_code == 200
+    assert client.post(f"{path}/lookup", data=form).status_code == 409
+    assert client.get(path).json["payment_code"] == code
+    request = {
+        **CSRF,
+        "draft_id": draft,
+        "canonical_payment_code": code,
+        "timing": timing,
+    }
+    if timing == "schedule":
+        request["settlement_date"] = settlement
+    review = client.post("/mock-registry/boletos/quote", data=request)
+    assert review.status_code == 200
+    quote = review.json
+    assert quote["payment_id"] == saved.json["payment_id"]
+    assert quote["is_scheduled"] == (timing == "schedule")
+    assert quote["settlement_date"] == settlement
+    assert quote["due_date"] == fields["due_date"]
+    assert quote["principal_centavos"] == quote["quote_centavos"] == str(principal)
+
+
+def test_demo_denials_preserve_previous_lookup(
+    client: FlaskClient, db: Connection, draft: str
+) -> None:
+    client.application.config["QUOTE_CLOCK"] = lambda: AFTER_CUTOFF
+    path = f"/drafts/{draft}/lookup"
+    assert client.post(path, data={**CSRF, "payment_code": NEW}).status_code == 200
+    assert client.post(path, data=DEMO).status_code == 403
+    form = {**CSRF, **DEMO}
+    for extra, error in (
+        ({"payment_code": SEEDED}, "INVALID_FORM"),
+        ({"rail": "pix"}, "PIX_RAIL_DISABLED"),
+        ({"rail": "utility_bill"}, "UNSUPPORTED_UTILITY_BILL"),
+    ):
+        denied = client.post(path, data={**form, **extra})
+        assert (denied.status_code, denied.json["error"]) == (400, error)
+
+    db.execute("DELETE FROM provider_calendar WHERE business_date = '2026-12-26'")
+    db.commit()
+    unavailable = client.post(path, data=form)
+    assert unavailable.status_code == 409
+    assert unavailable.json["error"] == "CALENDAR_UNAVAILABLE"
+    assert db.execute(
+        "SELECT canonical_payment_code, payment_id FROM payment_drafts"
+    ).fetchall() == [(NEW, None)]
+    assert not db.execute("SELECT 1 FROM payments").fetchone()
 
 
 def test_typed_validation_denials_commit_evidence_not_bills(
