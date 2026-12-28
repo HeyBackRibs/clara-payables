@@ -237,7 +237,25 @@ def register(app, dsn, batch, draft, approval):
     )
     def payment_command(payment_id, operation):
         form = _fields() if request.method == "POST" else MultiDict()
-        return approval(payment_id, operation, form=form)
+        result = approval(payment_id, operation, form=form)
+        if not isinstance(result, dict) or "schedule_paused" in result:
+            return result
+        # Dispatch and reconciliation commit separately. Read one owned snapshot.
+        with (
+            _workspace(dsn, role="operator") as (conn, _),
+            conn.cursor(row_factory=dict_row) as cur,
+        ):
+            outcome = cur.execute(
+                """SELECT payment_id, display_status AS status, schedule_paused, rejection_code
+                   FROM payment_overview WHERE company_id=%s AND payment_id=%s
+                     AND requester_user_id=%s AND batch_id IS NULL""",
+                (COMPANY, payment_id, session["user_id"]),
+            ).fetchone()
+        if not outcome:
+            abort(404)
+        if not outcome["rejection_code"]:
+            del outcome["rejection_code"]
+        return outcome
 
     @api.get("/approvals")
     def approvals():

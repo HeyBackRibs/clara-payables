@@ -114,15 +114,14 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
       }
       setCode(result.payment_code);
       setLookup(result);
-      if (!result.demo && lookup?.payment_code === result.payment_code) return;
+      if (lookup?.payment_code !== result.payment_code) {
+        setExpense(result.demo?.expense_details ?? '');
+      } else if (!result.demo) return;
       setName(result.demo?.payee_name ?? '');
       setDocument(result.demo?.payee_document ?? '');
       setDue(result.demo?.due_date ?? '');
       setAmount('');
-      if (result.demo) {
-        setExpense(result.demo.expense_details);
-        if (scheduled && !requested) setRequested(result.demo.settlement_date);
-      }
+      if (result.demo && scheduled && !requested) setRequested(result.demo.settlement_date);
     });
   }
 

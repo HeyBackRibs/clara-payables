@@ -7,6 +7,7 @@ from flask import request, request_started
 
 from payables.app import _build_app
 from payables.seed import seed
+from tests.batches.conftest import Run
 from tests.batches.test_atomicity import _compete
 from tests.mobile_helpers import API, login
 from tests.test_execution import (
@@ -42,11 +43,12 @@ def auto(client):
     return client
 
 
-def _status(client, pid, expected):
+def _status(client, pid, expected, *, paused=False):
     response = client.get(f"{API}/payments/{pid}/approval")
     assert response.status_code == 200, response.text
     assert (response.json["payment_id"], response.json["status"]) == (pid, expected)
     assert "idempotency_key" not in response.json
+    assert response.json["schedule_paused"] is paused
     return response
 
 
@@ -147,7 +149,11 @@ def test_mobile_submit_then_web_approval(client, db):
     headers, quote, submit = _prepare(client)
     pid = quote["payment_id"]
     result = client.post(f"{API}/payments/{pid}/confirm", headers=headers, json=submit)
-    assert result.json == {"payment_id": pid, "status": "PENDING_APPROVAL"}
+    assert result.json == {
+        "payment_id": pid,
+        "status": "PENDING_APPROVAL",
+        "schedule_paused": False,
+    }
     _status(client, pid, "PENDING_APPROVAL")
     _unreserved(db)
     web = client.application.test_client()
@@ -179,7 +185,11 @@ def test_lost_mobile_confirmation_and_web_replay_reserve_once(
     headers = login(fresh)
     _status(fresh, pid, "PAID")
     replay = fresh.post(API + path, headers=headers, json=submit)
-    assert replay.json == {"payment_id": pid, "status": "PAID"}
+    assert replay.json == {
+        "payment_id": pid,
+        "status": "PAID",
+        "schedule_paused": False,
+    }
     wrong = "00000" if submit["code"] != "00000" else "00001"
     denied = fresh.post(API + path, headers=headers, json=submit | {"code": wrong})
     assert (denied.status_code, denied.json["error"]) == (409, "STALE_OTP")
@@ -203,6 +213,7 @@ def test_execution_disabled_authorizes_without_sending(auto, db, scope):
     pid = quote["payment_id"]
     result = auto.post(f"{API}/payments/{pid}/confirm", headers=headers, json=submit)
     assert result.json["status"] == "AUTHORIZED"
+    assert result.json["schedule_paused"] is False
     _status(auto, pid, "AUTHORIZED")
     assert db.execute("""
         SELECT accepted, rejection_code FROM boundary_audit_logs WHERE action='reserve'
@@ -301,12 +312,15 @@ def test_expiry_cutoff_or_invalidation_blocks_submission(auto, db, age, error):
             json={"challenge_id": submit["challenge_id"]},
         )
         assert invalidated.json["status"] == "DRAFT"
+        assert invalidated.json["schedule_paused"] is False
     denied = auto.post(f"{path}/confirm", headers=headers, json=submit)
     assert (denied.status_code, denied.json["error"]) == (409, error)
     _undecided(db)
 
 
-def test_schedule_then_cancel_without_reserving(auto, db):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_schedule_then_cancel_without_reserving(auto, db, enabled):
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=%s", (enabled,))
     db.execute("""
         UPDATE global_flags SET ap_scheduled_payments_enabled=true;
         UPDATE companies SET ap_scheduled_payments_enabled=true;
@@ -314,19 +328,26 @@ def test_schedule_then_cancel_without_reserving(auto, db):
     db.commit()
     auto.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(day=23)
     headers, quote, submit = _prepare(
-        auto, timing="schedule", settlement_date="2026-12-24"
+        auto, enabled=enabled, timing="schedule", settlement_date="2026-12-24"
     )
     pid = quote["payment_id"]
     path = f"{API}/payments/{pid}"
     scheduled = auto.post(f"{path}/confirm", headers=headers, json=submit)
     assert scheduled.json["status"] == "SCHEDULED"
-    _status(auto, pid, "SCHEDULED")
+    paused = not enabled
+    assert scheduled.json["schedule_paused"] is paused
+    db.execute("UPDATE global_flags SET ap_payment_execution_enabled=true")
+    db.commit()
+    _status(auto, pid, "SCHEDULED", paused=paused)
+    replay = auto.post(f"{path}/confirm", headers=headers, json=submit)
+    assert replay.json == scheduled.json
     assert db.execute("""
         SELECT is_scheduled, effective_settlement_date, amount_centavos FROM payments
     """).fetchall() == [(True, NOW.date(), 10210)]
     canceled = auto.post(f"{path}/cancel", headers=headers, json={})
     assert canceled.json["status"] == "CANCELED"
-    _status(auto, pid, "CANCELED")
+    assert canceled.json["schedule_paused"] is paused
+    _status(auto, pid, "CANCELED", paused=paused)
     _unreserved(db)
 
 
@@ -337,6 +358,7 @@ def test_unknown_holds_until_original_key_status_is_paid(auto, db):
     path = f"{API}/payments/{pid}"
     reply = auto.post(f"{path}/confirm", headers=headers, json=submit)
     assert reply.json["status"] == "PROCESSING"
+    assert reply.json["schedule_paused"] is False
     (key,) = db.execute("""
         SELECT idempotency_key FROM payments WHERE dispatch_state='DISPATCH_SENT_UNKNOWN'
     """).fetchone()
@@ -360,6 +382,141 @@ def test_unknown_holds_until_original_key_status_is_paid(auto, db):
     with request_started.connected_to(observe):
         result = fresh.post(f"{path}/reconcile", headers=headers, json={})
     assert calls == [("GET", f"/mock-registry/boletos/status/{key}")]
-    assert result.json == {"payment_id": pid, "status": "PAID"}
+    assert result.json == {
+        "payment_id": pid,
+        "status": "PAID",
+        "schedule_paused": False,
+    }
     _status(fresh, pid, "PAID")
     _paid(db, quote, submit, uncertain="REGISTRY_TIMEOUT", unknown_count=1)
+
+
+def _state(db):
+    return [
+        db.execute(query).fetchall()
+        for query in (
+            "SELECT * FROM payments ORDER BY payment_id",
+            "SELECT * FROM payment_drafts ORDER BY draft_id",
+            "SELECT * FROM payment_batches ORDER BY batch_id",
+            "SELECT * FROM registry_quotes ORDER BY quote_id",
+            "SELECT * FROM authorization_receipts ORDER BY challenge_id",
+            "SELECT row_to_json(e)::text FROM outbox_events e ORDER BY 1",
+        )
+    ]
+
+
+@pytest.mark.parametrize("scope", ["global_flags", "companies"])
+@pytest.mark.parametrize("timing", ["now", "schedule"])
+def test_enabling_execution_invalidates_mobile_consent(auto, db, scope, timing):
+    options = {"timing": timing}
+    if timing == "schedule":
+        db.execute("""
+            UPDATE global_flags SET ap_scheduled_payments_enabled=true;
+            UPDATE companies SET ap_scheduled_payments_enabled=true;
+        """)
+        auto.application.config["QUOTE_CLOCK"] = lambda: NOW.replace(day=23)
+        options["settlement_date"] = "2026-12-24"
+    db.execute(f"UPDATE {scope} SET ap_payment_execution_enabled=false")
+    db.commit()
+    headers, quote, submit = _prepare(auto, enabled=False, **options)
+    pid = quote["payment_id"]
+    before = _state(db)
+    db.execute(f"UPDATE {scope} SET ap_payment_execution_enabled=true")
+    db.commit()
+
+    denied = auto.post(f"{API}/payments/{pid}/confirm", headers=headers, json=submit)
+    assert (denied.status_code, denied.json["error"]) == (409, "STALE_OTP")
+    assert db.execute("""
+        SELECT challenge_id, code_digest, failures FROM payment_otp
+    """).fetchall() == [(None, None, 0)]
+    assert db.execute(
+        """SELECT action, ap_payment_execution_enabled, accepted, rejection_code
+           FROM boundary_audit_logs WHERE payment_id=%s AND actor_user_id='demo-001'
+             AND action IN ('submit_code', 'submit_confirm', 'reserve') ORDER BY action""",
+        (pid,),
+    ).fetchall() == [
+        ("submit_code", False, True, None),
+        ("submit_confirm", True, False, "STALE_OTP"),
+    ]
+    assert _state(db) == before
+    _undecided(db)
+
+
+def _denied_routes(db, actor, headers, user, pid, quote_id, submit, expected):
+    path = f"{API}/payments/{pid}"
+    before = _state(db)
+    challenge = db.execute("SELECT * FROM payment_otp").fetchall()
+    read = actor.get(f"{path}/approval")
+    assert (read.status_code, read.json["error"]) == expected
+    operations = {
+        "code": {"action": "submit", "quote_id": quote_id},
+        "confirm": submit,
+        "invalidate": {"challenge_id": submit["challenge_id"]},
+        "cancel": {},
+        "reconcile": {},
+    }
+    for operation, body in operations.items():
+        result = actor.post(f"{path}/{operation}", headers=headers, json=body)
+        assert (result.status_code, result.json["error"]) == expected, operation
+        assert db.execute("SELECT * FROM payment_otp").fetchall() == challenge
+        assert _state(db) == before
+        _unreserved(db)
+    assert Counter(
+        db.execute(
+            """SELECT action, rejection_code FROM boundary_audit_logs
+               WHERE NOT accepted AND actor_user_id=%s""",
+            (user,),
+        )
+    ) == {
+        (action, expected[1]): 1
+        for action in (
+            "submit_code",
+            "submit_confirm",
+            "invalidate",
+            "payment_cancel",
+            "reconcile",
+        )
+    }
+
+
+def test_other_active_operator_cannot_act_on_requesters_payment(client, db):
+    _, quote, submit = _prepare(client)
+    db.execute("""INSERT INTO users (company_id,user_id,email,role,password_hash)
+        SELECT company_id,'operator-2','operator2@clara.test',role,password_hash
+        FROM users WHERE user_id='demo-001'""")
+    db.commit()
+    peer = client.application.test_client()
+    headers = login(peer, email="operator2@clara.test")
+    _denied_routes(
+        db,
+        peer,
+        headers,
+        "operator-2",
+        quote["payment_id"],
+        quote["quote_id"],
+        submit,
+        (403, "FORBIDDEN"),
+    )
+    _undecided(db)
+
+
+def test_requester_cannot_act_on_batch_member_individually(client, db, database_url):
+    run = Run(db, database_url)
+    bid = run.review()
+    submit = run.code(bid)
+    assert run.confirm(bid, submit).json["status"] == "PENDING_APPROVAL"
+    pid, quote_id = db.execute(
+        """SELECT payment_id, review_quote_id::text FROM payments
+           WHERE batch_id=%s AND bill_id='bill-1' AND requester_user_id='demo-001'""",
+        (bid,),
+    ).fetchone()
+    _denied_routes(
+        db,
+        client,
+        login(client),
+        "demo-001",
+        pid,
+        quote_id,
+        submit,
+        (404, "PAYMENT_NOT_FOUND"),
+    )

@@ -46,7 +46,7 @@ beforeEach(() => {
   jest.spyOn(api, 'saveDraft').mockResolvedValue(payment_id);
   jest.spyOn(api, 'quoteDraft').mockResolvedValue(quote);
   jest.spyOn(api, 'issueCode').mockResolvedValue(challenge);
-  jest.spyOn(api, 'confirmPayment').mockResolvedValue({ payment_id, status: 'PENDING_APPROVAL' });
+  jest.spyOn(api, 'confirmPayment').mockResolvedValue({ payment_id, status: 'PENDING_APPROVAL', schedule_paused: false });
 });
 
 afterEach(() => {
@@ -88,8 +88,8 @@ test('lost confirmation and status responses recover the original payment after 
   const response = Promise.withResolvers<api.PaymentOutcome>();
   jest.mocked(api.confirmPayment).mockReturnValueOnce(response.promise);
   const status = jest.spyOn(api, 'paymentStatusById').mockRejectedValueOnce(new TypeError('offline'))
-    .mockResolvedValue({ payment_id, status: 'PROCESSING' });
-  const reconcile = jest.spyOn(api, 'reconcilePayment').mockResolvedValue({ payment_id, status: 'PAID' });
+    .mockResolvedValue({ payment_id, status: 'PROCESSING', schedule_paused: false });
+  const reconcile = jest.spyOn(api, 'reconcilePayment').mockResolvedValue({ payment_id, status: 'PAID', schedule_paused: false });
   await review();
   await press('Continue to confirmation');
   await press('Use mock code');
@@ -114,9 +114,67 @@ test('lost confirmation and status responses recover the original payment after 
   expect(api.confirmPayment).toHaveBeenCalledTimes(1);
 });
 
+test('viewing and canceling another payment does not consume the interrupted submission', async () => {
+  await review();
+  await press('Continue to confirmation');
+  await press('Use mock code');
+  await press('Confirm');
+  await screen.findByText('Pending approval');
+  await screen.unmount();
+
+  const other: api.PaymentRow = {
+    ...supplier, payee_name: 'Other supplier', payment_id: 'other', amount_centavos: '3000',
+    status: 'SCHEDULED', is_scheduled: true, schedule_paused: true, source: 'typed', entry_channel: 'web',
+    effective_settlement_date: '2026-12-30', rejection_code: null, batch_id: null, draft_id: 'second',
+    requester_user_id: props.user.user_id, has_quote: true,
+  };
+  const status = jest.spyOn(api, 'paymentStatusById')
+    .mockResolvedValueOnce({ payment_id: 'other', status: 'SCHEDULED', schedule_paused: true })
+    .mockResolvedValueOnce({ payment_id, status: 'PENDING_APPROVAL', schedule_paused: false });
+  const cancel = jest.spyOn(api, 'cancelPayment')
+    .mockResolvedValue({ payment_id: 'other', status: 'CANCELED', schedule_paused: true });
+  await render(<PaymentFlow {...props} row={other} />);
+  expect(await screen.findByText('Scheduled · paused')).toBeVisible();
+  expect(status).toHaveBeenCalledWith('other');
+  await press('Cancel payment');
+  expect(screen.getByText('Other supplier')).toBeVisible();
+  expect(cancel).not.toHaveBeenCalled();
+  await press('Confirm cancellation');
+  expect(cancel.mock.calls).toEqual([[props.token, 'other']]);
+  await press('Done');
+  expect([...saved.values()]).toEqual([payment_id]);
+  await screen.unmount();
+  await render(<PaymentFlow {...props} />);
+  expect(await screen.findByText('Pending approval')).toBeVisible();
+  expect(status).toHaveBeenLastCalledWith(payment_id);
+  expect(api.confirmPayment).toHaveBeenCalledTimes(1);
+});
+
+test('a creation replay after a lost save reloads the saved terms, not an empty draft', async () => {
+  jest.mocked(api.saveDraft).mockRejectedValueOnce(new TypeError('lost response'));
+  jest.spyOn(api, 'draftReceipt').mockRejectedValueOnce(new TypeError('offline'));
+  const load = jest.spyOn(api, 'loadDraft').mockResolvedValue({
+    draft_id: draftId, payment_id, payment_code, bill, expense_details: 'Supplies',
+  });
+  await review();
+  await press('Check status');
+  await press('Retry same request');
+  expect(await screen.findByText('Saved draft')).toBeVisible();
+  expect(load).toHaveBeenCalledWith(draftId);
+  expect(jest.mocked(api.createDraft).mock.calls[1]).toEqual(jest.mocked(api.createDraft).mock.calls[0]);
+  expect(screen.getByText('Supplies')).toBeVisible();
+  expect(screen.queryByLabelText('Boleto code')).toBeNull();
+  expect(screen.queryByText('Discard draft')).toBeNull();
+  await press('Review');
+  expect(api.saveDraft).toHaveBeenCalledTimes(1);
+  expect(api.confirmPayment).not.toHaveBeenCalled();
+});
+
 test('a wrong code allows manual correction; Back invalidates that challenge instead of submitting again', async () => {
   jest.mocked(api.confirmPayment).mockRejectedValueOnce(new api.ApiError(400, 'INVALID_OTP', 'Incorrect code.'));
-  const invalidate = jest.spyOn(api, 'invalidateCode').mockResolvedValue(undefined);
+  const invalidate = jest.spyOn(api, 'invalidateCode').mockResolvedValue({
+    payment_id, status: 'DRAFT', schedule_paused: false,
+  });
   await review();
   await press('Continue to confirmation');
   await fireEvent.changeText(screen.getByLabelText('5-digit code'), '98765');

@@ -72,12 +72,13 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
     setStep({ kind: 'result', result: await api.paymentStatusById(paymentId) });
   }
 
-  async function start(requestId: string, recover: boolean) {
+  async function start(requestId: string, mode: 'new' | 'lookup' | 'retry') {
     if (!api.isRequestId(requestId)) throw new TypeError('Invalid request ID');
     setStep({ kind: 'start', requestId });
-    const draftId = recover ? await api.draftReceipt(requestId) : await api.createDraft(token, requestId);
+    const draftId = mode === 'lookup' ? await api.draftReceipt(requestId) : await api.createDraft(token, requestId);
     if (!active()) return;
-    if (recover) {
+    // A creation replay can refer to a draft already saved or closed on another client.
+    if (mode !== 'new') {
       try {
         const saved = await api.loadDraft(draftId);
         await store.deleteItemAsync(startKey);
@@ -99,20 +100,24 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
   async function open() {
     const paymentId = await store.getItemAsync(submitKey);
     if (!active()) return;
-    if (paymentId) return status(paymentId);
     if (row) {
-      if (row.status !== 'DRAFT' || !row.draft_id) return status(row.payment_id);
+      if (row.status !== 'DRAFT' || !row.draft_id || paymentId === row.payment_id) return status(row.payment_id);
+      if (paymentId) {
+        setStep({ kind: 'closed', message: 'Select Recover payment in Payments before submitting a different draft.' });
+        return;
+      }
       const saved = await api.loadDraft(row.draft_id);
       if (saved.payment_id !== row.payment_id) throw new TypeError('Mismatched draft');
       setStep({ kind: 'edit', draftId: row.draft_id, saved });
       return;
     }
+    if (paymentId) return status(paymentId);
     const previous = await store.getItemAsync(startKey);
     if (!active()) return;
-    if (previous !== null) return start(previous, true);
+    if (previous !== null) return start(previous, 'lookup');
     const requestId = randomUUID().toLowerCase();
     await store.setItemAsync(startKey, requestId);
-    if (active()) await start(requestId, false);
+    if (active()) await start(requestId, 'new');
   }
 
   async function save(fields: api.Fields, timing: api.Timing | null) {
@@ -120,7 +125,13 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
     const { draftId } = step;
     let saved = step.saved;
     if (!saved) {
-      const paymentId = await api.saveDraft(token, draftId, fields);
+      const paymentId = await api.saveDraft(token, draftId, fields).catch(async problem => {
+        if (active() && (!(problem instanceof api.ApiError) || problem.status >= 500)) {
+          const requestId = await store.getItemAsync(startKey);
+          if (requestId) setStep({ kind: 'start', requestId });
+        }
+        throw problem;
+      });
       saved = { draft_id: draftId, payment_id: paymentId, payment_code: fields.payment_code,
         expense_details: fields.expense_details, bill: fields };
       setStep({ ...step, saved });
@@ -187,11 +198,14 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
 
   function outcome(result: api.PaymentOutcome) {
     const id = result.payment_id;
+    const payee = row?.payment_id === id && row.payee_name;
     const check = ['PROCESSING', 'PAID'].includes(result.status);
+    const paused = result.schedule_paused && ['PENDING_APPROVAL', 'SCHEDULED', 'RETRY_SCHEDULED'].includes(result.status);
     if (canceling) {
       return (
         <View style={styles.group}>
           <Text style={styles.title}>Cancel this payment?</Text>
+          {!!payee && <Text style={styles.text}>{payee}</Text>}
           <Text style={styles.text}>Payment ID: {id}. You will need a new review to pay it later.</Text>
           {action('Keep payment', async () => setCanceling(false))}
           {action('Confirm cancellation', async () => {
@@ -205,8 +219,10 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
     return (
       <View style={styles.group}>
         <Text accessibilityRole="header" accessibilityLiveRegion="polite" style={styles.title}>{paymentStatus(result)}</Text>
+        {!!payee && <Text style={styles.text}>{payee}</Text>}
         <Text style={styles.text}>Payment ID: {id}</Text>
-        {result.status === 'PENDING_APPROVAL' && <Text style={styles.text}>Waiting for a separate approver on the web. No funds have been sent.</Text>}
+        {paused && <Text style={styles.text}>This schedule will not run. Cancel it and submit a new review to pay.</Text>}
+        {!paused && result.status === 'PENDING_APPROVAL' && <Text style={styles.text}>Waiting for a separate approver on the web. No funds have been sent.</Text>}
         {result.status === 'AUTHORIZED' && <Text style={styles.text}>Execution is paused. No funds were sent.</Text>}
         {result.status === 'DRAFT' && <Text style={styles.text}>No submission is recorded yet. Check status again before reviewing this draft.</Text>}
         {result.status === 'PROCESSING' && <Text style={styles.text}>Funds are on hold. Check status without sending another payment.</Text>}
@@ -219,7 +235,7 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
         {['PENDING_APPROVAL', 'AUTHORIZED', 'SCHEDULED', 'RETRY_SCHEDULED'].includes(result.status) &&
           action('Cancel payment', async () => setCanceling(true))}
         {action('Done', async () => {
-          await store.deleteItemAsync(submitKey);
+          if (await store.getItemAsync(submitKey) === id) await store.deleteItemAsync(submitKey);
           if (active()) onClose();
         })}
       </View>
@@ -242,8 +258,8 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, on
         {step.kind === 'start' && !busy && (
           <View style={styles.group}>
             <Text style={styles.text}>Draft status unknown. Check the original request or retry it with the same ID.</Text>
-            {action('Check status', () => start(step.requestId, true))}
-            {action('Retry same request', () => start(step.requestId, false))}
+            {action('Check status', () => start(step.requestId, 'lookup'))}
+            {action('Retry same request', () => start(step.requestId, 'retry'))}
           </View>
         )}
         {step.kind === 'edit' && <PaymentForm token={token} draftId={step.draftId} saved={step.saved}

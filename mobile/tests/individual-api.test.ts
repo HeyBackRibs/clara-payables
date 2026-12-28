@@ -129,7 +129,7 @@ test.each([
 });
 
 test('uses the reviewed quote and entered code once, then reads committed status after disconnect', async () => {
-  const result = { payment_id, status: 'PENDING_APPROVAL', rejection_code: null };
+  const result = { payment_id, status: 'PENDING_APPROVAL', schedule_paused: false, rejection_code: null };
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(quote)).mockResolvedValueOnce(json(issued))
     .mockRejectedValueOnce(new TypeError('offline')).mockResolvedValueOnce(json({ ...result, idempotency_key: 'private' }));
   await expect(quoteDraft('csrf', draft_id, payment_code, timing)).resolves.toEqual(quote);
@@ -146,11 +146,26 @@ test('uses the reviewed quote and entered code once, then reads committed status
   ]);
 });
 
+test.each(['SCHEDULED', 'RETRY_SCHEDULED'])('preserves a paused %s outcome on confirmation and recovery', async (status) => {
+  const result = { payment_id, status, schedule_paused: true };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(result)).mockResolvedValueOnce(json(result));
+  await expect(confirmPayment('csrf', challenge, '01234')).resolves.toEqual(result);
+  await expect(paymentStatusById(payment_id)).resolves.toEqual(result);
+});
+
+test.each([undefined, null, 1, 'false'])('rejects an invalid outcome schedule_paused: %j', async (schedule_paused) => {
+  const result = { payment_id, status: 'SCHEDULED', schedule_paused };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(result)).mockResolvedValueOnce(json(result));
+  await expect(confirmPayment('csrf', challenge, '01234')).rejects.toThrow(TypeError);
+  await expect(paymentStatusById(payment_id)).rejects.toThrow(TypeError);
+});
+
 test('rejects unrelated or invalid payment outcomes', async () => {
-  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ payment_id: 'other', status: 'DRAFT' }))
-    .mockResolvedValueOnce(json({ payment_id, status: 'PROCESSING' }))
-    .mockResolvedValueOnce(json({ payment_id, status: 'UNKNOWN' }))
-    .mockResolvedValueOnce(json({ payment_id: 'other', status: 'PAID' }));
+  const fetch = jest.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(json({ payment_id: 'other', status: 'DRAFT', schedule_paused: false }))
+    .mockResolvedValueOnce(json({ payment_id, status: 'PROCESSING', schedule_paused: false }))
+    .mockResolvedValueOnce(json({ payment_id, status: 'UNKNOWN', schedule_paused: false }))
+    .mockResolvedValueOnce(json({ payment_id: 'other', status: 'PAID', schedule_paused: false }));
   await expect(invalidateCode('csrf', challenge)).rejects.toThrow(TypeError);
   await expect(cancelPayment('csrf', payment_id)).rejects.toThrow(TypeError);
   await expect(reconcilePayment('csrf', payment_id)).rejects.toThrow(TypeError);

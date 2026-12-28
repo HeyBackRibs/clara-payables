@@ -173,6 +173,7 @@ def handle(conn, company, operation, payment_id, *, form=None):
                         "payment_id": p["payment_id"],
                         "status": p["display_status"],
                         "rejection_code": p["rejection_code"],
+                        "schedule_paused": p["schedule_paused"],
                     }
             if not authorization.permitted(p, user, role, mode):
                 raise DecisionError("FORBIDDEN", 403)
@@ -208,6 +209,15 @@ def handle(conn, company, operation, payment_id, *, form=None):
         else:
             audit["at"] = decision_time()
             result = _decide(conn, p, user, operation, form, audit["at"])
+        if mobile and isinstance(result, dict) and operation != "code":
+            paused = p["schedule_paused"]
+            if operation == "confirm" and p["scheduled"] and not p["submitted_at_sp"]:
+                # The submission trigger can pause a newly scheduled payment.
+                (paused,) = conn.execute(
+                    "SELECT schedule_paused FROM payments WHERE company_id=%s AND payment_id=%s",
+                    (company, payment_id),
+                ).fetchone()
+            result["schedule_paused"] = paused
     except DecisionError as exc:
         error = str(exc)
         result = (

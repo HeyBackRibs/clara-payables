@@ -112,7 +112,12 @@ export type Challenge = Terms & {
   schedule_paused: boolean;
   amount_centavos: string;
 };
-export type PaymentOutcome = { payment_id: string; status: string; rejection_code?: string | null };
+export type PaymentOutcome = {
+  payment_id: string;
+  status: string;
+  schedule_paused: boolean;
+  rejection_code?: string | null;
+};
 
 export const origin = Platform.OS === 'web' ? '' :
   Platform.OS === 'android' ? 'http://10.0.2.2:8003' : 'http://127.0.0.1:8003';
@@ -559,18 +564,18 @@ export async function issueCode(token: string, quote: Quote): Promise<Challenge>
 }
 
 function outcome(data: Record<string, unknown>, paymentId: string): PaymentOutcome {
-  valid(data.payment_id === paymentId);
+  valid(data.payment_id === paymentId && typeof data.schedule_paused === 'boolean');
   return {
-    payment_id: paymentId, status: paymentStatus(data.status),
+    payment_id: paymentId, status: paymentStatus(data.status), schedule_paused: data.schedule_paused,
     ...(data.rejection_code === undefined ? {} : { rejection_code: nullableText(data.rejection_code) }),
   };
 }
 
-export async function invalidateCode(token: string, challenge: Challenge): Promise<void> {
+export async function invalidateCode(token: string, challenge: Challenge): Promise<PaymentOutcome> {
   const data = await request(`/payments/${identifier(challenge.payment_id)}/invalidate`, undefined, token, {
     challenge_id: challenge.challenge_id,
   });
-  outcome(data, challenge.payment_id);
+  return outcome(data, challenge.payment_id);
 }
 
 export async function confirmPayment(token: string, challenge: Challenge, code: string): Promise<PaymentOutcome> {

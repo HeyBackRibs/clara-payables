@@ -13,6 +13,11 @@ const variable = '00190000330000000000000000000000900000000000000';
 const code = '00090000010000000000000000000018616670000010001';
 const bill = { payee_name: 'Papelaria', payee_document: '12.345.678/0001-90', due_date: '2026-12-21', amount_centavos: '10001' };
 const known = { payment_code: code, source: 'typed', bill };
+const demo = {
+  payment_code: code, source: 'typed', bill: null, encoded_amount_centavos: '10001',
+  demo: { payee_name: bill.payee_name, payee_document: bill.payee_document, due_date: bill.due_date,
+    settlement_date: '2026-12-18', expense_details: 'Supplies' },
+};
 const draftId = 'a'.repeat(32);
 const failed = jest.fn();
 const props = {
@@ -74,11 +79,7 @@ test('a pasted variable line requires details and converts BRL exactly, never ro
 });
 
 test('auto-fill leaves the chosen São Paulo date intact and locks the encoded amount', async () => {
-  const request = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({
-    payment_code: code, source: 'typed', bill: null, encoded_amount_centavos: '10001',
-    demo: { payee_name: bill.payee_name, payee_document: bill.payee_document, due_date: bill.due_date,
-      settlement_date: '2026-12-18', expense_details: 'Supplies' },
-  }));
+  const request = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(demo));
   await render(<PaymentForm {...props} />);
   await press('Schedule');
   await pick('Requested date (São Paulo)');
@@ -88,6 +89,34 @@ test('auto-fill leaves the chosen São Paulo date intact and locks the encoded a
   await press('Save & review');
   expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: 'Supplies' },
     { timing: 'schedule', settlement_date: '2026-12-24' });
+});
+
+test('a different typed boleto saves without the auto-filled expense', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(demo))
+    .mockResolvedValueOnce(json({ payment_code: variable, source: 'typed', bill: null, encoded_amount_centavos: null }));
+  await render(<PaymentForm {...props} />);
+  await press('Auto-fill');
+  expect(screen.getByLabelText('Expense details')).toHaveDisplayValue('Supplies');
+  await enter('Boleto code', variable);
+  await press('Check code');
+  await enter('Payee name', 'Loja');
+  await enter('CNPJ or CPF', '123.456.789-00');
+  await pick('Due date');
+  await enter('Amount (R$)', '12,34');
+  await press('Save draft');
+  expect(props.onSave).toHaveBeenCalledWith(expect.objectContaining({ payment_code: variable, expense_details: '' }), null);
+});
+
+test('formatting and rechecking the same boleto preserve edited expense details', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(demo)).mockResolvedValueOnce(json(demo));
+  await render(<PaymentForm {...props} />);
+  await press('Auto-fill');
+  await enter('Expense details', 'Office paper');
+  await enter('Boleto code', `${code.slice(0, 5)}.${code.slice(5, 10)} ${code.slice(10)}`);
+  expect(screen.getByLabelText('Expense details')).toHaveDisplayValue('Office paper');
+  await press('Auto-fill');
+  await press('Save draft');
+  expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: 'Office paper' }, null);
 });
 
 test('a failed replacement preserves checked details; an edited code cannot submit them', async () => {
