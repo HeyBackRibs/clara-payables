@@ -2,6 +2,7 @@ from datetime import date, datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from flask import abort
 from psycopg import Connection
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -42,6 +43,45 @@ _MATCHING = r"""
            ) > 0
            OR strpos(upper(translate(b.payee_document, ' ./-', '')), %(document)s) > 0)
 """
+
+
+def payment_filters(args, tab: str) -> dict:
+    # Payee names and documents stay out of access URLs.
+    q = args.get("q", "").strip()
+    status = args.get("status", "")
+    rail = args.get("rail", "")
+    if (
+        tab not in _TAB_STATUS
+        or len(q) > 150
+        or "\x00" in q
+        or (status and status not in STATUSES)
+        or rail not in ("", "boleto")
+    ):
+        abort(400, "Invalid payment search or filter.")
+
+    def parse_date(key: str) -> date | None:
+        value = args.get(key)
+        if not value:
+            return None
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            abort(400, "Use a valid due date.")
+        if value != parsed.isoformat():
+            abort(400, "Use YYYY-MM-DD for the due date.")
+        return parsed
+
+    start, end = parse_date("due_from"), parse_date("due_to")
+    if start and end and start > end:
+        abort(400, "The first due date must be on or before the last.")
+    return {
+        "tab": tab,
+        "q": q,
+        "status": status,
+        "rail": rail,
+        "due_from": start,
+        "due_to": end,
+    }
 
 
 def payments(
@@ -94,7 +134,7 @@ def payments(
                 """
                 SELECT p.payment_id, p.draft_id, p.requester_user_id, p.designated_approver_id, p.batch_id,
                        coalesce(inv.payee_name, b.payee_name) AS payee_name, b.payee_document,
-                       coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos,
+                       coalesce(d.source, b.source) AS source, p.rail, b.due_date, p.amount_centavos, p.entry_channel,
                        p.display_status AS status, p.schedule_paused, p.review_quote_id IS NOT NULL AS has_quote
                 """
                 + _MATCHING

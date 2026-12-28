@@ -26,9 +26,9 @@ def execution_denial(path, enabled, scheduling=False, *, paused=False):
     return None
 
 
-def require_boleto_request():
+def require_boleto_request(form=None):
     """An alternate rail cannot be smuggled alongside an authorized boleto."""
-    for fields in (request.args, request.form):
+    for fields in (request.args, request.form if form is None else form):
         if "pix_key" in fields or "pix" in fields.getlist("rail"):
             raise DecisionError("PIX_RAIL_DISABLED", 400)
         if "utility_bill" in fields.getlist("rail"):

@@ -174,6 +174,10 @@ def _view(conn, b, enabled, schedule_enabled):
                 "bill_id": q["bill_id"],
                 "payee_document": q["payee_document"],
                 "payee_name": q["payee_name"],
+                "due_date": q["due_date"].isoformat(),
+                "effective_due_date": q["charge_from"].isoformat()
+                if q["charge_from"]
+                else None,
                 "status": q["status"] or b["status"],
                 "rejection_code": q["failure"] or q["rejection_code"],
                 "amount_centavos": str(q["quote_centavos"])
@@ -731,7 +735,7 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         raise DecisionError("FORBIDDEN", 403)
     if op == "view":
         return None
-    require_boleto_request()
+    require_boleto_request(form)
     action = form.get("action") if op in ("code", "confirm") else op
     fields = (
         {"action"}
@@ -757,6 +761,10 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         or (op in ("code", "confirm") and action not in ("submit", "approve"))
     ):
         raise DecisionError("INVALID_FORM", 400)
+    if request.blueprint == "mobile" and (
+        role == "admin" or action == "submit" or (op == "invalidate" and not designated)
+    ):
+        raise DecisionError("FORBIDDEN", 403)
     if (action in ("submit", "cancel", "retry") and not owner) or (
         action in ("approve", "reject") and not designated
     ):
@@ -783,7 +791,7 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         _pending_decision(conn, b, user, op, form, audit["at"])
 
 
-def handle(conn, company, bid, op):
+def handle(conn, company, bid, op, *, form=None):
     enabled, schedule_enabled = lock_flags(conn, company)
     user = session["user_id"]
     if not conn.execute(
@@ -792,8 +800,9 @@ def handle(conn, company, bid, op):
         (company, user, session["email"], session["role"]),
     ).fetchone():
         session.clear()
-        abort(403)
-    form = request.form if op != "view" else {}
+        abort(401 if request.blueprint == "mobile" else 403)
+    if form is None:
+        form = request.form if op != "view" else {}
     audit = {}
     error = None
     try:

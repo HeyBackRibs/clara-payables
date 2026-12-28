@@ -5,7 +5,7 @@ import pytest
 from flask import request, request_started, session
 
 from payables import batches
-from payables.app import create_app
+from payables.app import _build_app, create_app
 from payables.calendar import SP
 from payables.db import connect
 from payables.seed import DEMO_USERS, seed
@@ -119,6 +119,16 @@ def run(db, database_url):
     """)
     db.commit()
     return Run(db, database_url)
+
+
+@pytest.fixture
+def mobile_client(run, database_url):
+    # One launcher, independent cookie jars, same challenge issuer.
+    app = _build_app(database_url, mobile=True)
+    app.config.update(TESTING=True, QUOTE_CLOCK=lambda: run.now)
+    run.app = app
+    run.client = run.login("operator", app.test_client())
+    return app.test_client()
 
 
 @pytest.fixture

@@ -141,28 +141,37 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
     run = Run(conn, dsn)
     run.policy("none")
     now = run.now
-    bill_ids = []
-    for code, amount, due in (
-        (_open_code(1), batch_amount, "2026-12-24"),
-        (_open_code(2), batch_amount, "2026-12-24"),
-        (_open_code(3), single_amount, "2026-12-25"),
-    ):
-        draft = run.post("/drafts").json["draft_id"]
-        run.post(f"/drafts/{draft}/lookup", payment_code=code)
-        saved = run.post(
-            f"/drafts/{draft}/save",
-            payment_code=code,
-            amount=f"{amount // 100},{amount % 100:02d}",
-            due_date=due,
-            payee_name="Gráfica Ipê",
-            payee_document="00000000000004",
-        )
-        assert saved.status_code == 200, saved.text
-        bill_ids.append(saved.json["bill_id"])
-
-    pid = saved.json["payment_id"]  # The last draft is reserved individually.
-    # Before 032 an on-time review recorded the typed bill's placeholder rates.
+    # Build typed drafts against the original schema, before draft channels existed.
+    pid = "single"
     with conn.transaction():
+        conn.execute(
+            """INSERT INTO bills (company_id,bill_id,type,source,payment_code,canonical_payment_code,
+                due_date,amount_centavos,fine_centavos,daily_interest_centavos,payee_name,
+                payee_document,late_terms_verified)
+            SELECT 'clara-demo',id,'boleto','typed',code,code,due,amount,0,0,'Gráfica Ipê',
+                '00000000000004',false FROM (VALUES
+                ('first',%s,DATE '2026-12-24',%s), ('second',%s,DATE '2026-12-24',%s),
+                ('single',%s,DATE '2026-12-25',%s)) AS old(id,code,due,amount)""",
+            (
+                _open_code(1),
+                batch_amount,
+                _open_code(2),
+                batch_amount,
+                _open_code(3),
+                single_amount,
+            ),
+        )
+        conn.execute("""
+            INSERT INTO payments (company_id,payment_id,bill_id,draft_id,requester_user_id,
+                idempotency_key,payload_hash,amount_centavos,rail,entry_channel,status)
+            SELECT company_id,bill_id,bill_id,bill_id,'demo-001',gen_random_uuid(),'terms',
+                amount_centavos,'boleto','web','DRAFT' FROM bills WHERE NOT late_terms_verified;
+            INSERT INTO payment_drafts (company_id,draft_id,requester_user_id,payment_id,
+                source,canonical_payment_code)
+            SELECT company_id,draft_id,requester_user_id,payment_id,source,canonical_payment_code
+            FROM payments JOIN bills USING (company_id,bill_id);
+        """)
+        # Before 032 an on-time review recorded the typed bill's placeholder rates.
         conn.execute("""
             UPDATE global_flags SET ap_payment_execution_enabled=true;
             UPDATE companies SET ap_payment_execution_enabled=true;
@@ -189,8 +198,7 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
         if verified_first is not None:
             conn.execute(
                 """UPDATE bills SET late_terms_verified=true, fine_centavos=0,
-                       daily_interest_centavos=0 WHERE bill_id=%s""",
-                (bill_ids[0],),
+                       daily_interest_centavos=0 WHERE bill_id='first'"""
             )
         conn.execute("""
             UPDATE payments p SET review_quote_id=q.quote_id FROM registry_quotes q
@@ -206,14 +214,20 @@ def test_upgrade_fences_on_time_reservations_with_unverified_zero_rates(
         first, second = _release_batch(conn, now)
         if verified_first is not None:
             (verified_pid,) = conn.execute(
-                "SELECT payment_id FROM payments WHERE batch_id='legacy' AND bill_id=%s",
-                (bill_ids[0],),
+                "SELECT payment_id FROM payments WHERE batch_id='legacy' AND bill_id='first'"
             ).fetchone()
             if (first.payment_id == verified_pid) != verified_first:
                 first, second = second, first
 
     with conn.transaction():
         db.migrate(conn)
+        assert (
+            conn.execute("""
+            SELECT d.entry_channel, p.entry_channel
+            FROM payment_drafts d JOIN payments p USING (company_id, payment_id)
+        """).fetchall()
+            == [("web", "web")] * 3
+        )
         held = balances.balance(conn, COMPANY)["active_holds_centavos"]
         assert held == 2 * batch_amount + single_amount
 

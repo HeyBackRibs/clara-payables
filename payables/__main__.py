@@ -14,6 +14,7 @@ from .balances import snapshot
 from .db import LegacyWorkspaceError, connect, migrate
 from .decisions import DecisionError
 from .history import import_history
+from .mobile_launcher import launch
 from .pilot import html_report, read_evidence, report
 from .publisher import publish
 from .recovery import RecoveryError, sweep
@@ -74,7 +75,21 @@ def main() -> None:
                 "--regressions-passed", action="store_true", required=True
             )
     commands.add_parser("serve").add_argument("--port", type=int, default=8000)
+    mobile = commands.add_parser(
+        "mobile-demo", help="Create a fresh local demo workspace", allow_abbrev=False
+    )
+    mobile.add_argument("--port", type=int, default=8003)
+    mobile.add_argument(
+        "--enable-execution", action="store_true", help="Allow simulated payments"
+    )
     args = parser.parse_args()
+
+    if args.command == "mobile-demo":
+        try:
+            launch(args.port, enable_execution=args.enable_execution)
+        except (psycopg.Error, ValueError, OSError):
+            parser.error("Check local PostgreSQL settings, CREATEDB access and port.")
+        return
 
     try:
         if args.command == "safety":

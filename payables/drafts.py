@@ -21,13 +21,15 @@ def _lock_company(conn: Connection, company: str) -> None:
     )
 
 
-def start(conn: Connection, company: str, user: str) -> str:
+def start(
+    conn: Connection, company: str, user: str, *, entry_channel: str = "web"
+) -> str:
     _lock_company(conn, company)
     draft_id = str(uuid4())
     conn.execute(
-        """INSERT INTO public.payment_drafts (company_id, draft_id, requester_user_id)
-           VALUES (%s, %s, %s)""",
-        (company, draft_id, user),
+        """INSERT INTO public.payment_drafts (company_id, draft_id, requester_user_id, entry_channel)
+           VALUES (%s, %s, %s, %s)""",
+        (company, draft_id, user, entry_channel),
     )
     return draft_id
 
@@ -168,7 +170,7 @@ def _owned(
     identity = (company, user, draft_id)
     draft = cur.execute(
         """SELECT source, canonical_payment_code AS payment_code, payment_id,
-                  expense_details, status
+                  expense_details, status, entry_channel
            FROM public.payment_drafts
            WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
            FOR UPDATE""",
@@ -179,7 +181,7 @@ def _owned(
         # Dashboard fixtures can be installed before or after this migration.
         draft = cur.execute(
             """SELECT b.source, b.canonical_payment_code AS payment_code, p.payment_id,
-                      '' AS expense_details, p.status
+                      '' AS expense_details, p.status, p.entry_channel
                FROM public.payments p JOIN public.bills b USING (company_id, bill_id)
                WHERE p.company_id = %s AND p.requester_user_id = %s AND p.draft_id = %s
                  AND p.status = 'DRAFT' AND p.batch_id IS NULL AND p.submitted_at_sp IS NULL
@@ -391,7 +393,7 @@ def save(
                 """INSERT INTO public.payments (company_id, payment_id, bill_id, draft_id,
                        requester_user_id, idempotency_key, payload_hash, amount_centavos,
                        rail, entry_channel, status, supersedes_payment_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', 'web', 'DRAFT', %s)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'boleto', %s, 'DRAFT', %s)
                    ON CONFLICT (company_id, bill_id) WHERE status = 'DRAFT' DO NOTHING""",
                 (
                     company,
@@ -402,6 +404,7 @@ def save(
                     str(uuid4()),
                     hashlib.sha256(payload.encode()).hexdigest(),
                     bill["amount_centavos"],
+                    draft["entry_channel"],
                     bill.get("supersedes_payment_id"),
                 ),
             )
