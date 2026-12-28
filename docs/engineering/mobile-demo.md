@@ -1,6 +1,6 @@
-# Local mobile demo: proposed engineering contract
+# Local mobile demo: engineering contract
 
-This is a design only. Neither the React Native (Expo, TypeScript) iOS/Android client nor the API below ships in this change. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves authentication, account and payment search, demo actions and the first batch handoff. The native client and other operations under [subsequent parity](#subsequent-parity) are design only. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -14,17 +14,19 @@ Register a Flask blueprint at `/api/demo/v1` only with `MOBILE_DEMO_ENABLED` (de
 
 All paths below are relative to that prefix. Return no-store JSON, not redirects or HTML. Use ISO dates, offset timestamps and decimal strings for integer centavos. Keep existing web forms and URLs. Separate their Flask parsing/rendering from shared commands where handlers currently read `request.form`; do not call web pages, duplicate payment logic or bypass boundary audits.
 
-- `GET /session` returns `{csrf_token, user}`; `user` is null or contains ID, email, role and company display name. For signed-out sessions also return the same synthetic role presets as [web sign-in](../../payables/templates/login.html) for in-memory form fill. `POST /login {email,password,role}` checks the existing active demo account and password hash, replaces the session and returns fresh bootstrap data. Never persist passwords on the phone.
+- `GET /session` returns `{csrf_token, user}`. Before login, `user` is null and `presets` maps each role to the same synthetic email and password as [web sign-in](../../payables/templates/login.html). `POST /login {email,password,role}` verifies the active account and returns a new token plus `user` with `user_id`, `email`, `role` and `company_name`. Send that token on subsequent writes. `POST /logout {}` returns `{user:null}`. Never persist passwords on the phone.
 - Reuse Flask’s signed HttpOnly, SameSite=Strict session cookie. Extend the existing CSRF check to require `X-CSRF-Token` on every API POST, including login and raw uploads. Reject client company overrides in headers, query or body. Recheck active company/user/email/role membership on every authenticated request, under the existing locks for writes. Derive actor and permissions server-side.
 - Use a private cookie jar per client and demo origin, separate from browser sessions. Verify [native cookie handling](https://reactnative.dev/docs/network#known-issues-with-fetch-and-cookie-based-authentication) on both platforms. `POST /logout` clears the session. On logout, expiry or role switch clear cookies, CSRF, challenges and cached views. Discard late responses, bootstrap again and require fresh login. Do not log payment instructions, credentials or codes.
+
+Send a JSON object with unique string fields, or `{}` for a parameterless POST. Use a separate cookie jar from web even on the same host. The two session types cannot authorize each other's routes. The API does not accept browser form tokens or caller-supplied identities.
 
 ## First handoff: web submission, mobile decision
 
 A web operator reviews one single-date batch via `/weekly/review` and submits under `one_approver` with their own OTP. A different designated approver signs in on mobile. Reload on foreground, manual refresh and after decisions; no push. Web reload reads the same committed state.
 
-| Proposed interface | Contract |
+| Interface | Contract |
 |---|---|
-| `GET /approvals` | Query active assignments for this approver only. Return `PENDING_APPROVAL` summaries with kind, ID, requester, count, total and effective date. Group members once by batch; never offer member-level approval. |
+| `GET /approvals` | Return `approvals` for the signed-in approver only. Each pending batch appears once: `kind:"batch"`, `batch_id`, `requester_email`, `item_count`, `total_centavos`, `effective_settlement_date`. Never offer member-level approval. |
 | `GET /batches/{id}` | Reuse `batches` permissions. Return status, requester, approver, rule, requested/effective dates, total, paid before reversals, flags, lock, invalidation and items. Include bill ID, supplier, document, printed and effective due dates, principal, fine, interest, total, status and rejection code from the reviewed snapshot and current outcomes. |
 | `POST /batches/{id}/code {action:"approve"}` | Return signer- and intent-bound `challenge_id`, `mock_code` and `expires_at_sp`. **Use mock code** fills five digits only; require explicit confirmation. |
 | `POST /batches/{id}/confirm {action:"approve",challenge_id,code}` | Verify the approver’s own challenge against current locked terms. Return refreshed detail, not a promise of settlement. |
@@ -32,12 +34,19 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 
 Use existing decision locks, receipts and reservation transactions. Only the winner holding committed claims invokes `dispatch.send`; a concurrent loser reloads status, never sends. Scheduled approval reserves nothing now. Reject self-approval, reassigned signers and attempts to edit locked fields. Preserve OTP failure evidence: expire after 120 seconds, lock after three failures for 15 minutes. Request a fresh challenge after expiry or invalidation.
 
+`POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile. The current API accepts `approve`, not `submit`, on batch challenges. Submission stays on web.
+
+### Other available routes
+
+- `GET /account`: posted, held and available centavos plus `entries`. `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
+- Operator only: `POST /demo/ingest` and `POST /demo/fund` each take one UUIDv4 `request_id`. On success, return `request_id`, `action`, `applied:true` and either `draft_count` or `amount_centavos`. Identical replays return `already_applied:true` instead of a new result. `GET /requests/{request_id}` returns the owning operator's `request_id`, `action` and `applied:true`, not the original random amount. Read the ledger for the credit.
+
 ## Subsequent parity
 
-- All roles: `GET /account` returns posted, held and available balances plus ledger entries (ID, payment, type, amount, time) from `balances`. `POST /payments/search {tab,q,status,rail,due_from,due_to}` uses `dashboard` filters and returns counts, rows, status and linked IDs. Keep search text out of URLs. Mobile admins have read-only account and payment access. Settings, safety actions, reassignment, reset and finance CSV remain web-only.
+The following routes are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 - Operators: `POST /drafts {request_id}` returns `draft_id`; `GET /drafts/{id}` resumes owned work. POST suffixes on `/drafts/{id}` use `capture` and `drafts`: `/lookup {payment_code}` or **Auto-fill** `{demo:"1",timing}`; `/upload` accepts raw bytes from Expo DocumentPicker with `X-File-Extension` (.pdf/.xml/.png/.jpg, maximum 10,000,000 bytes). Use the current metadata extractor, not OCR. A lookup may return an unknown bill; require missing details before saving. `/save` takes code, payee name/document, amount in integer centavos as a string, due date and expense details, returning `payment_id`. Adapt to existing exact input validation. `/discard` and `/cancel` respect draft state. `/quote {canonical_payment_code,timing,settlement_date?}` adapts `/mock-registry/boletos/quote` and returns quote ID, pricing breakdown and resolved dates.
 - Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
-- Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission. `POST /demo/ingest` (**Auto-ingest**) and `POST /demo/fund` (**Fund account**) take `request_id` and return draft count or simulated credit, or already-applied status.
+- Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission.
 - Add standalone items to `/approvals`. `GET /payments/{id}/approval` and POST `/payments/{id}/{operation}` reuse `approvals` and `authorization`. Both resources support the decision verbs above; individual `/code` also takes `quote_id`. Only requester operators submit (`action:"submit"`) or `/cancel` when permitted. Preserve `none` versus `one_approver`. Authorized participants can POST `/reconcile` for existing attempts. Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
 
 ## Denials, recovery and origin
@@ -48,7 +57,7 @@ Save only opaque pending IDs in Expo SecureStore, scoped to origin, workspace an
 
 For decisions, persist the batch or payment ID, not the OTP. After timeout or restart authenticate and reload that resource, even if it left the queue. Never replay confirmation automatically. Never expose or accept registry keys. Preserve `PROCESSING` and holds on uncertainty; reconcile with original keys. Show scheduled, paused and `RETRY_SCHEDULED` work separately from success. Display member failures and reversals alongside `SETTLED`, `PARTIALLY_SETTLED` or `FAILED` totals.
 
-A later implementation must widen the operational `sql/002_payments.sql` web-only constraint via migration and `publisher.py` validation together. Derive origin at draft or weekly run creation, persist it through `capture.py`, `drafts.py` and `batches.py`, and preserve it on retries and `scheduler.py` replacements. Web-created work stays `web` when approved on mobile; audit the actual signer separately. Never relabel existing records or write to imported history (`sql/003_history.sql`).
+[Migration 034](../../sql/034_mobile_entry.sql) accepts only `web` and `mobile` operational origins. Mobile ingestion starts mobile drafts and events. Saving retains that origin. A replacement payment inherits its predecessor's channel even if a new draft started elsewhere. Web submissions stay `web` when approved on mobile. Audit the actual signer separately. No changes to imported history.
 
 ## Proof before enabling the demo
 

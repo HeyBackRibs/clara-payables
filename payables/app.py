@@ -1,6 +1,6 @@
 import re
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from flask import (
@@ -14,30 +14,21 @@ from flask import (
     session,
 )
 from flask.typing import ResponseReturnValue
-from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import approvals, batches, demo, dispatch, reconciliation, safety, weekly
+from . import access, approvals, batches, demo, dispatch, reconciliation, safety, weekly
+from .access import COMPANY, csrf_token
 from .adapter import local_registry
 from .balances import balance, entries
 from .boletos import MAX_BYTES
 from .calendar import SP
 from .capture import capture, read_upload
-from .dashboard import STATUSES, payments, record_view
+from .dashboard import STATUSES, payment_filters, payments, record_view
 from .db import connect, lock_flags
 from .decisions import DecisionError
 from .reservation import Claim
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
-_COMPANY = "clara-demo"
-_ROLES = ("operator", "approver", "admin")
 _SECRET = secrets.token_bytes(32)
-_DUMMY_HASH = generate_password_hash(secrets.token_urlsafe())
-
-
-def _csrf_token() -> str:
-    if "csrf_token" not in session:
-        session["csrf_token"] = secrets.token_urlsafe()
-    return session["csrf_token"]
 
 
 def _brl(centavos: int) -> str:
@@ -54,61 +45,25 @@ def _document(value: str) -> str:
     return value
 
 
-def _payment_filters() -> dict:
-    # Payee names and documents stay out of browser history and server access URLs.
-    args = request.form
-    tab = request.args.get("tab", "overview")
-    q = args.get("q", "").strip()
-    status = args.get("status", "")
-    rail = args.get("rail", "")
-    if (
-        tab not in ("overview", "pending", "drafts")
-        or len(q) > 150
-        or "\x00" in q
-        or (status and status not in STATUSES)
-        or rail not in ("", "boleto")
-    ):
-        abort(400, "Invalid payment search or filter.")
-
-    def parse_date(key: str) -> date | None:
-        value = args.get(key)
-        if not value:
-            return None
-        try:
-            parsed = date.fromisoformat(value)
-        except ValueError:
-            abort(400, "Use a valid due date.")
-        if value != parsed.isoformat():
-            abort(400, "Use YYYY-MM-DD for the due date.")
-        return parsed
-
-    start, end = parse_date("due_from"), parse_date("due_to")
-    if start and end and start > end:
-        abort(400, "The first due date must be on or before the last.")
-    return {
-        "tab": tab,
-        "q": q,
-        "status": status,
-        "rail": rail,
-        "due_from": start,
-        "due_to": end,
-    }
-
-
 def create_app(dsn: str | None = None) -> Flask:
+    return _build_app(dsn, mobile=False)
+
+
+def _build_app(dsn: str | None, *, mobile: bool) -> Flask:
     app = Flask(__name__)
     app.add_template_filter(_brl, "brl")
     app.add_template_filter(_document, "document")
     app.config.update(
         DEBUG=False,
-        SECRET_KEY=_SECRET,
+        SECRET_KEY=secrets.token_bytes(32) if mobile else _SECRET,
+        SESSION_COOKIE_NAME="clara_mobile_demo" if mobile else "session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Strict",
         MAX_CONTENT_LENGTH=16_384,
         QUOTE_CLOCK=lambda: datetime.now(SP),
     )
 
-    registry = local_registry(dsn, _COMPANY, lambda: app.config["QUOTE_CLOCK"]())
+    registry = local_registry(dsn, COMPANY, lambda: app.config["QUOTE_CLOCK"]())
 
     @app.after_request
     def prevent_caching(response: Response) -> Response:
@@ -117,6 +72,7 @@ def create_app(dsn: str | None = None) -> Flask:
 
     @app.before_request
     def authorize() -> None:
+        api = request.blueprint == "mobile"
         upload = request.endpoint == "draft" and request.view_args["action"] == "upload"
         if upload:
             # Raw upload: bound the file itself, not a multipart envelope.
@@ -133,21 +89,23 @@ def create_app(dsn: str | None = None) -> Flask:
         if request.method == "POST":
             token = (
                 request.headers.get("X-CSRF-Token", "")
-                if upload
+                if upload or api
                 else request.form.get("csrf_token", "")
             )
-            if not token.isascii() or not secrets.compare_digest(token, _csrf_token()):
+            if not token.isascii() or not secrets.compare_digest(token, csrf_token()):
                 abort(403)
 
         if request.endpoint == "static" or "company_id" not in session:
             return
         if (
-            session["company_id"] != _COMPANY
-            or session.get("role") not in _ROLES
+            session["company_id"] != COMPANY
+            or session.get("role") not in access.ROLES
             or "user_id" not in session
             or "email" not in session
         ):
             session.clear()
+        elif request.endpoint is not None and session.get("mobile", False) != api:
+            abort(403)
 
     @app.route("/login", methods=["GET", "POST"])
     def login() -> ResponseReturnValue:
@@ -155,33 +113,15 @@ def create_app(dsn: str | None = None) -> Flask:
         role = request.form.get("role", "")
         error = None
         if request.method == "POST":
-            if "\x00" in email or "\x00" in role:
-                abort(400)
-            with connect(dsn) as conn:
-                row = conn.execute(
-                    """
-                    SELECT password_hash, user_id, email, role FROM public.users
-                    WHERE company_id = %s AND email = %s AND role = %s AND active
-                    """,
-                    (_COMPANY, email, role),
-                ).fetchone()
-            valid = check_password_hash(
-                row[0] if row else _DUMMY_HASH, request.form.get("password", "")
-            )
-            if valid and row and role in _ROLES:
-                _, user_id, account_email, account_role = row
-                session.clear()
-                session.update(
-                    company_id=_COMPANY,
-                    user_id=user_id,
-                    email=account_email,
-                    role=account_role,
-                )
+            if (
+                access.sign_in(dsn, email, role, request.form.get("password", ""))
+                is not None
+            ):
                 return redirect("/", code=303)
             error = "Invalid email, password or role."
         return render_template(
             "login.html",
-            csrf_token=_csrf_token(),
+            csrf_token=csrf_token(),
             error=error,
             email=email,
             role=role,
@@ -201,18 +141,7 @@ def create_app(dsn: str | None = None) -> Flask:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             if request.endpoint == "reconciliation_csv":
                 conn.execute("SET TRANSACTION READ ONLY")
-            member = conn.execute(
-                """
-                SELECT c.name, u.email, u.role,
-                       c.ap_scheduled_payments_enabled AND EXISTS (
-                           SELECT FROM public.global_flags WHERE ap_scheduled_payments_enabled
-                       )
-                FROM public.users u JOIN public.companies c USING (company_id)
-                WHERE u.company_id = %s AND u.user_id = %s AND u.role = %s
-                  AND u.email = %s AND u.active
-                """,
-                (_COMPANY, session["user_id"], session["role"], session["email"]),
-            ).fetchone()
+            member = access.member(conn)
             if not member:
                 session.clear()
                 return redirect("/login")
@@ -220,17 +149,19 @@ def create_app(dsn: str | None = None) -> Flask:
             if request.endpoint == "reconciliation_csv":
                 if role != "admin":
                     abort(403)
-                return reconciliation.download(conn, _COMPANY)
-            values = balance(conn, _COMPANY)
+                return reconciliation.download(conn, COMPANY)
+            values = balance(conn, COMPANY)
             if account:
-                values["entries"] = entries(conn, _COMPANY)
+                values["entries"] = entries(conn, COMPANY)
             else:
-                filters = _payment_filters()
+                filters = payment_filters(
+                    request.form, request.args.get("tab", "overview")
+                )
                 if role == "admin":
                     values["safety"] = safety.dashboard(
                         conn, app.config["QUOTE_CLOCK"]().astimezone(SP)
                     )
-                values.update(payments(conn, _COMPANY, **filters))
+                values.update(payments(conn, COMPANY, **filters))
                 tab = filters.pop("tab")
                 applied = {k: v for k, v in filters.items() if v}
                 values.update(
@@ -241,10 +172,10 @@ def create_app(dsn: str | None = None) -> Flask:
                     filter_count=len(applied) - ("q" in applied),
                 )
                 if request.method != "HEAD":
-                    record_view(conn, _COMPANY, role, tab, values["pending_count"])
+                    record_view(conn, COMPANY, role, tab, values["pending_count"])
             return render_template(
                 "workspace.html",
-                csrf_token=_csrf_token(),
+                csrf_token=csrf_token(),
                 company_name=name,
                 email=email,
                 role=role,
@@ -266,12 +197,12 @@ def create_app(dsn: str | None = None) -> Flask:
         writing = request.method == "POST"
         if not writing and "company_id" not in session:
             return redirect("/login")
-        if session.get("company_id") != _COMPANY or session.get("role") != "operator":
+        if session.get("company_id") != COMPANY or session.get("role") != "operator":
             abort(403)
         user = session["user_id"]
         with connect(dsn) as conn:
             if writing:
-                lock_flags(conn, _COMPANY)
+                lock_flags(conn, COMPANY)
             else:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             member = conn.execute(
@@ -283,7 +214,7 @@ def create_app(dsn: str | None = None) -> Flask:
                    WHERE u.company_id=%s AND u.user_id=%s AND u.email=%s
                      AND u.active AND u.role='operator'"""
                 + (" FOR SHARE OF u" if writing else ""),
-                (_COMPANY, user, session["email"]),
+                (COMPANY, user, session["email"]),
             ).fetchone()
             if not member:
                 session.clear()
@@ -291,17 +222,17 @@ def create_app(dsn: str | None = None) -> Flask:
             start = error = submitted_date = None
             if writing:
                 start, error, submitted_date = weekly.review(
-                    conn, _COMPANY, user, member[2]
+                    conn, COMPANY, user, member[2]
                 )
                 if error is None:
                     return redirect(f"/weekly?week_start={start}", code=303)
             try:
-                values = weekly.page(conn, _COMPANY, user, start, error, submitted_date)
+                values = weekly.page(conn, COMPANY, user, start, error, submitted_date)
             except DecisionError as exc:
                 return str(exc), exc.status
             return render_template(
                 "workspace.html",
-                csrf_token=_csrf_token(),
+                csrf_token=csrf_token(),
                 company_name=member[0],
                 execution_enabled=member[1],
                 schedule_enabled=member[2],
@@ -316,7 +247,7 @@ def create_app(dsn: str | None = None) -> Flask:
             """SELECT 1 FROM public.users
                WHERE company_id = %s AND user_id = %s AND email = %s
                  AND role = 'operator' AND active FOR SHARE""",
-            (_COMPANY, session["user_id"], session["email"]),
+            (COMPANY, session["user_id"], session["email"]),
         ).fetchone():
             session.clear()
             abort(403)
@@ -326,9 +257,9 @@ def create_app(dsn: str | None = None) -> Flask:
         if session.get("role") != "operator":
             abort(403)
         with connect(dsn) as conn:
-            lock_flags(conn, _COMPANY)
+            lock_flags(conn, COMPANY)
             require_operator(conn)
-            result = demo.apply(conn, _COMPANY, session["user_id"], action)
+            result = demo.apply(conn, COMPANY, session["user_id"], action)
         if result is None:
             flash("Already applied. No additional changes were made.")
         elif action == "ingest":
@@ -360,38 +291,38 @@ def create_app(dsn: str | None = None) -> Flask:
                     """SELECT 1 FROM public.payment_drafts
                        WHERE company_id = %s AND requester_user_id = %s AND draft_id = %s
                          AND status = 'DRAFT' AND payment_id IS NULL""",
-                    (_COMPANY, user, draft_id),
+                    (COMPANY, user, draft_id),
                 ).fetchone()
             # Skip extraction on denial; classify and audit it under the same locks as success.
             if can_upload:
                 upload = read_upload()
         with connect(dsn) as conn:
-            _, schedule_enabled = lock_flags(conn, _COMPANY)
+            _, schedule_enabled = lock_flags(conn, COMPANY)
             require_operator(conn)
             return capture(
-                conn, _COMPANY, user, draft_id, action, upload, schedule_enabled
+                conn, COMPANY, user, draft_id, action, upload, schedule_enabled
             )
 
     @app.get("/batches/<batch_id>", defaults={"operation": "view"})
     @app.post(
         "/batches/<batch_id>/<any(code,confirm,invalidate,cancel,reject,reassign,reset,reconcile,retry):operation>"
     )
-    def batch(batch_id: str, operation: str) -> ResponseReturnValue:
-        if session.get("company_id") != _COMPANY:
+    def batch(batch_id: str, operation: str, *, form=None) -> ResponseReturnValue:
+        if session.get("company_id") != COMPANY:
             abort(403)
         with connect(dsn) as conn:
-            decision = batches.handle(conn, _COMPANY, batch_id, operation)
+            decision = batches.handle(conn, COMPANY, batch_id, operation, form=form)
         if not isinstance(decision, list):
             return decision
         # Only the commit that acquired every hold returns send permissions.
         if operation == "reconcile":
             for pid, key in decision:
-                dispatch.reconcile(dsn, registry, _COMPANY, pid, key, batch_id=batch_id)
+                dispatch.reconcile(dsn, registry, COMPANY, pid, key, batch_id=batch_id)
         else:
             for claim in decision:
-                dispatch.send(dsn, registry, _COMPANY, claim, batch_id=batch_id)
+                dispatch.send(dsn, registry, COMPANY, claim, batch_id=batch_id)
         with connect(dsn) as conn:
-            return batches.handle(conn, _COMPANY, batch_id, "view")
+            return batches.handle(conn, COMPANY, batch_id, "view")
 
     @app.route(
         "/approval-settings",
@@ -404,7 +335,7 @@ def create_app(dsn: str | None = None) -> Flask:
     )
     def approval(payment_id: str | None, operation: str) -> ResponseReturnValue:
         company = session.get("company_id")
-        if company != _COMPANY:
+        if company != COMPANY:
             abort(403)
         with connect(dsn) as conn:
             decision = approvals.handle(conn, company, operation, payment_id)
@@ -420,4 +351,8 @@ def create_app(dsn: str | None = None) -> Flask:
         session.clear()
         return redirect("/login", code=303)
 
+    if mobile:
+        from .mobile import register
+
+        register(app, dsn, batch)
     return app

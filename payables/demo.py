@@ -6,13 +6,21 @@ from uuid import UUID
 
 from flask import abort, request
 from psycopg import Connection
+from werkzeug.datastructures import MultiDict
 
 from . import balances, boletos, calendar, drafts, weekly
 from .capture import _MESSAGES, _audit, start_draft
 from .decisions import decision_time
 
 
-def ingest(conn: Connection, company: str, user: str, now: datetime) -> int:
+def ingest(
+    conn: Connection,
+    company: str,
+    user: str,
+    now: datetime,
+    *,
+    entry_channel: str = "web",
+) -> int:
     settlement, _ = calendar.resolve(conn, now.date(), now)
     monday = weekly.week_start(now.date())
     # Leave room for late charges under the demo's R$200 daily limit.
@@ -29,7 +37,7 @@ def ingest(conn: Connection, company: str, user: str, now: datetime) -> int:
         code = boletos.canonical(fields["payment_code"])
         cents, _ = boletos.encoded_terms(code)
         fields["amount"] = f"{cents // 100},{cents % 100:02d}"
-        draft = start_draft(conn, company, user)
+        draft = start_draft(conn, company, user, entry_channel=entry_channel)
         _audit(conn, company, user, draft, "start", "unselected", None, None, at=now)
         if drafts.lookup(conn, company, user, draft, code, "typed")["bill"]:
             raise drafts.DraftError("BILL_UNAVAILABLE")
@@ -63,28 +71,51 @@ def fund(conn: Connection, company: str, now: datetime, entry_id: str) -> int:
     return amount
 
 
-def apply(conn: Connection, company: str, user: str, action: str) -> int | None:
-    """The caller holds the company lock through the action and its audit receipt."""
-    form = request.form
-    if (
-        request.args
-        or request.files
-        or set(form) != {"csrf_token", "request_id"}
-        or any(len(values) != 1 for _, values in form.lists())
-    ):
-        abort(400)
+def _audit_id(request_id: str, invalid_status: int) -> str:
     try:
-        key = UUID(form["request_id"])
+        key = UUID(request_id)
     except ValueError:
-        abort(400)
-    if key.version != 4 or str(key) != form["request_id"]:
-        abort(400)
-    receipt = f"demo:{key}"
-    previous = conn.execute(
+        abort(invalid_status)
+    if key.version != 4 or str(key) != request_id:
+        abort(invalid_status)
+    return f"demo:{key}"
+
+
+def _applied(conn: Connection, company: str, audit_id: str) -> tuple | None:
+    return conn.execute(
         """SELECT actor_user_id, action FROM public.boundary_audit_logs
-           WHERE company_id = %s AND audit_id = %s""",
-        (company, receipt),
+           WHERE company_id = %s AND audit_id = %s AND boundary = 'demo' AND accepted""",
+        (company, audit_id),
     ).fetchone()
+
+
+def receipt(conn: Connection, company: str, user: str, request_id: str) -> dict:
+    previous = _applied(conn, company, _audit_id(request_id, 404))
+    if not previous or previous[0] != user:
+        abort(404)
+    return {"request_id": request_id, "action": previous[1], "applied": True}
+
+
+def apply(
+    conn: Connection,
+    company: str,
+    user: str,
+    action: str,
+    *,
+    form: MultiDict[str, str] | None = None,
+    entry_channel: str = "web",
+) -> int | None:
+    """The caller holds the company lock through the action and its audit receipt."""
+    expected = {"request_id"}
+    if form is None:
+        if request.args or request.files:
+            abort(400)
+        form = request.form
+        expected.add("csrf_token")
+    if set(form) != expected or any(len(values) != 1 for _, values in form.lists()):
+        abort(400)
+    audit_id = _audit_id(form["request_id"], 400)
+    previous = _applied(conn, company, audit_id)
     if previous:
         if previous != (user, action):
             abort(409, "This request has already been used for a different action.")
@@ -93,9 +124,9 @@ def apply(conn: Connection, company: str, user: str, action: str) -> int | None:
     try:
         now = decision_time()
         if action == "ingest":
-            result = ingest(conn, company, user, now)
+            result = ingest(conn, company, user, now, entry_channel=entry_channel)
         elif action == "fund":
-            result = fund(conn, company, now, receipt)
+            result = fund(conn, company, now, audit_id)
         else:
             abort(404)
     except ValueError as exc:
@@ -105,7 +136,7 @@ def apply(conn: Connection, company: str, user: str, action: str) -> int | None:
                boundary, action, rail_classification, accepted, decided_at_sp)
            VALUES (%s, %s, %s, 'demo', %s, %s, true, %s)""",
         (
-            receipt,
+            audit_id,
             company,
             user,
             action,

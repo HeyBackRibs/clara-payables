@@ -74,6 +74,34 @@ fields before submitting the form to sign in.
 | approver | `approver@clara.test` |
 | admin | `admin@clara.test` |
 
+### Local mobile API demo
+
+For a separate web-to-phone rehearsal, use PostgreSQL 16 with local `CREATEDB`
+permission. Select the local server with `PGHOST`, `PGPORT` and `PGUSER` if
+needed. This command ignores `DATABASE_URL`, creates a new synthetic database,
+prints its name for recovery and serves **both** clients on loopback:
+
+```sh
+MOBILE_DEMO_ENABLED=1 uv run python -m payables mobile-demo --port 8003
+```
+
+Execution and scheduling start off. To rehearse a simulated payment, add
+`--enable-execution` at launch. It enables both execution switches only in
+the fresh database. It does not enable scheduling or send any money.
+
+Open [the companion's web workspace](http://127.0.0.1:8003/login) as Operator.
+Use **Auto-ingest**, review the current week and submit a batch with the mock
+code. Sign in separately as Approver through the [JSON API](docs/engineering/mobile-demo.md#first-handoff-web-submission-mobile-decision).
+Use the assigned batch ID to review, reject or explicitly confirm. Refresh
+both clients to see each outcome. The native UI is not included yet.
+
+Stop the server to remove mobile access. Restarting `mobile-demo` creates a
+different database; it never resumes or deletes the previous one. For an
+interrupted run, keep the same PostgreSQL settings, set `DATABASE_URL` to
+`dbname=` followed by the printed name, and use [recovery](#recover-after-an-interruption)
+and ordinary `serve` on that workspace. Do not import pilot data there.
+Ordinary `serve` never exposes the API, even with the environment flag set.
+
 ## Explore payments and the account
 
 Sign in to open **Accounts Payable → Payments**. The eye reveals the summary

@@ -1,0 +1,177 @@
+from pathlib import Path
+
+import pytest
+from flask.testing import FlaskClient
+from psycopg import Connection
+
+from payables.app import _build_app
+from payables.seed import seed
+from tests.mobile_helpers import API, login
+
+SEARCH = f"{API}/payments/search"
+
+
+@pytest.fixture
+def client(db: Connection, database_url: str) -> FlaskClient:
+    seed(db)
+    db.commit()
+    sample = Path(__file__).resolve().parents[1] / "fixtures/dashboard.sql"
+    db.execute(sample.read_text(encoding="utf-8"))
+    db.execute("""
+        INSERT INTO companies (company_id, name, document_cnpj, segment, size, user_count,
+            approval_rule, pays_by_file_other_bank, daily_limit_centavos, balance_centavos)
+        VALUES ('other', 'Other', '999', 'retail', 'small', 1, 'none', false, 1000, 1000);
+        INSERT INTO users (company_id, user_id, email, role, password_hash)
+        SELECT 'other', user_id, email, role, password_hash FROM users WHERE role = 'operator';
+        INSERT INTO bills (company_id, bill_id, type, source, payment_code,
+            canonical_payment_code, due_date, amount_centavos, fine_centavos,
+            daily_interest_centavos, payee_document)
+        VALUES ('other', 'dashboard-3', 'boleto', 'typed', repeat('7', 47),
+            repeat('7', 47), '2026-12-21', 100, 0, 0, '999');
+        INSERT INTO payments (company_id, payment_id, bill_id, requester_user_id,
+            idempotency_key, payload_hash, amount_centavos, rail, entry_channel, status)
+        VALUES ('other', 'foreign-payment', 'dashboard-3', 'demo-001', 'foreign-key',
+            'terms', 100, 'boleto', 'web', 'PROCESSING');
+        INSERT INTO ledger_entries VALUES
+            ('foreign-funding', 'other', NULL, 'FUNDING', 1000, 1000, '2026-12-21 08:00-03'),
+            ('foreign-hold', 'other', 'foreign-payment', 'HOLD', 100, 900, '2026-12-21 09:00-03'),
+            ('extra', 'clara-demo', NULL, 'FUNDING', 9007199254740993, 9007199254750783,
+             '2026-12-24 01:00+00');
+    """)
+    db.commit()
+    app = _build_app(database_url, mobile=True)
+    app.testing = True
+    return app.test_client()
+
+
+@pytest.mark.parametrize("role", ["operator", "approver", "admin"])
+def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> None:
+    headers = login(client, role)
+    account = client.get(f"{API}/account")
+    assert account.status_code == 200 and account.cache_control.no_store
+    assert account.json == {
+        "posted_balance_centavos": "9007199254760993",
+        "active_holds_centavos": "10210",
+        "available_balance_centavos": "9007199254750783",
+        "entries": [
+            {
+                "entry_id": "extra",
+                "payment_id": None,
+                "entry_type": "FUNDING",
+                "amount_centavos": "9007199254740993",
+                "created_at_sp": "2026-12-23T22:00:00-03:00",
+            },
+            {
+                "entry_id": "dashboard-hold",
+                "payment_id": "dashboard-3",
+                "entry_type": "HOLD",
+                "amount_centavos": "10210",
+                "created_at_sp": "2026-12-23T10:15:00-03:00",
+            },
+            {
+                "entry_id": "demo-funding",
+                "payment_id": None,
+                "entry_type": "FUNDING",
+                "amount_centavos": "20000",
+                "created_at_sp": "2026-12-21T08:00:00-03:00",
+            },
+        ],
+    }
+    overview = client.post(SEARCH, json={}, headers=headers)
+    assert overview.status_code == 200 and overview.cache_control.no_store
+    result = overview.get_json()
+    rows = result.pop("payments")
+    assert result == {
+        "counts": {"overview": 7, "pending": 2, "drafts": 2},
+        "sent_centavos": "19450",
+        "pending_centavos": "14475",
+        "pending_count": 2,
+    }
+    assert [row["payment_id"] for row in rows] == [
+        f"dashboard-{n}" for n in (3, 4, 6, 5, 7, 8, 9)
+    ]
+    assert rows[0] == {
+        "payment_id": "dashboard-3",
+        "draft_id": "draft-dashboard-3",
+        "requester_user_id": "demo-001",
+        "designated_approver_id": "demo-002",
+        "batch_id": None,
+        "payee_name": "São Bento Logística",
+        "payee_document": "00000000000004",
+        "source": "upload",
+        "rail": "boleto",
+        "entry_channel": "web",
+        "due_date": "2026-12-23",
+        "amount_centavos": "10210",
+        "status": "PROCESSING",
+        "schedule_paused": False,
+        "has_quote": False,
+    }
+    assert all(row.keys() == rows[0].keys() for row in rows)
+    assert "key-dashboard-" not in overview.text
+    approvals = client.get(f"{API}/approvals")
+    assert approvals.status_code == (200 if role == "approver" else 403)
+    assert approvals.is_json and approvals.cache_control.no_store
+
+
+def test_search_filters_rows_and_counts_but_not_totals(client: FlaskClient) -> None:
+    headers = login(client)
+    for filters, ids, counts in (
+        ({"tab": "pending"}, [6, 7], (7, 2, 2)),
+        ({"q": "  sao bento  "}, [3], (1, 0, 0)),
+        ({"status": "SCHEDULED"}, [4, 5], (2, 0, 0)),
+        ({"due_from": "2026-12-30", "rail": "boleto"}, [8, 9], (2, 0, 2)),
+        ({"due_to": "2026-12-24"}, [3, 4, 6], (3, 1, 0)),
+        ({"tab": "drafts", "q": "Açu"}, [], (1, 1, 0)),
+    ):
+        response = client.post(SEARCH, json=filters, headers=headers)
+        assert response.status_code == 200, filters
+        result = response.get_json()
+        assert [row["payment_id"] for row in result.pop("payments")] == [
+            f"dashboard-{n}" for n in ids
+        ], filters
+        assert result == {
+            "counts": dict(zip(("overview", "pending", "drafts"), counts, strict=True)),
+            "sent_centavos": "19450",
+            "pending_centavos": "14475",
+            "pending_count": 2,
+        }
+
+
+def test_search_rejects_invalid_filters_and_non_json_inputs(
+    client: FlaskClient,
+) -> None:
+    headers = login(client)
+    for body in (
+        {"tab": "all"},
+        {"status": "SETTLED"},
+        {"rail": "pix"},
+        {"rail": "utility"},
+        {"due_from": "20261224"},
+        {"due_to": "2026-02-30"},
+        {"due_from": "2026-12-24", "due_to": "2026-12-23"},
+        {"q": "x" * 151},
+        {"q": "a\x00b"},
+        {"q": 123},
+        {"idempotency_key": "private-key"},
+        {"entry_channel": "mobile"},
+        [],
+    ):
+        response = client.post(SEARCH, json=body, headers=headers)
+        assert response.status_code == 400 and response.cache_control.no_store, body
+        assert set(response.get_json()) == {"error", "message"}
+        assert "private-key" not in response.text
+    assert client.post(SEARCH, data={"q": "Açu"}, headers=headers).status_code == 400
+    assert client.post(f"{SEARCH}?q=payee", json={}, headers=headers).status_code == 400
+
+
+def test_foreign_membership_cannot_keep_session_active(
+    client: FlaskClient, db: Connection
+) -> None:
+    headers = login(client)
+    db.execute("""
+        UPDATE users SET active = false WHERE company_id = 'clara-demo' AND role = 'operator'
+    """)
+    db.commit()
+    assert client.post(SEARCH, json={}, headers=headers).status_code == 401
+    assert client.get(f"{API}/account").status_code == 401
