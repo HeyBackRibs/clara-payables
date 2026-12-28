@@ -25,22 +25,35 @@ def _run(*args, port):
     return app
 
 
+@pytest.fixture
+def postgres_dial(monkeypatch):
+    for key in ("DATABASE_URL", "PGHOSTADDR", "PGSERVICE"):
+        monkeypatch.delenv(key, raising=False)
+    with patch("psycopg.connect") as dial:
+        yield dial
+
+
 @pytest.mark.parametrize("flag", [None, "0", "true", "1 "])
-def test_mobile_demo_requires_exact_opt_in_before_connecting(monkeypatch, flag):
-    monkeypatch.setenv("PGHOST", "192.0.2.1")
+def test_mobile_demo_requires_exact_opt_in_before_connecting(
+    monkeypatch, flag, postgres_dial
+):
+    monkeypatch.setenv("PGHOST", "127.0.0.1")
     if flag is None:
         monkeypatch.delenv("MOBILE_DEMO_ENABLED", raising=False)
     else:
         monkeypatch.setenv("MOBILE_DEMO_ENABLED", flag)
     with pytest.raises(SystemExit, match="MOBILE_DEMO_ENABLED=1"):
         _run("mobile-demo", "--enable-execution", port=8003)
+    postgres_dial.assert_not_called()
 
 
-def test_mobile_demo_rejects_nonlocal_postgres(monkeypatch, capsys):
+def test_mobile_demo_rejects_nonlocal_postgres(monkeypatch, capsys, postgres_dial):
     monkeypatch.setenv("MOBILE_DEMO_ENABLED", "1")
     monkeypatch.setenv("PGHOST", "192.0.2.1")
     with pytest.raises(SystemExit) as exc:
         _run("mobile-demo", port=8003)
+    postgres_dial.assert_not_called()
+    postgres_dial.return_value.__enter__.return_value.execute.assert_not_called()
     assert exc.value.code == 2
     assert "local PostgreSQL" in capsys.readouterr().err
 

@@ -4,23 +4,17 @@ from functools import partial
 
 import pytest
 
-from payables.app import _build_app
 from payables.seed import DEMO_USERS
 from tests.batches.test_approval import _pending
 from tests.batches.test_atomicity import _compete
+from tests.batches.test_charge_payment import SATURDAY, _save
 from tests.batches.test_outcomes import _blocked, _completed, _member
 from tests.mobile_helpers import API, login
 
 
 @pytest.fixture
-def mobile(run, database_url):
-    app = _build_app(database_url, mobile=True)
-    app.config.update(TESTING=True, QUOTE_CLOCK=lambda: run.now)
-    # The launcher serves both clients in one app with separate cookies.
-    run.app = app
-    run.client = run.login("operator", app.test_client())
-    client = app.test_client()
-    return client, login(client, "approver")
+def mobile(mobile_client):
+    return mobile_client, login(mobile_client, "approver")
 
 
 def _code(mobile, path, now):
@@ -235,6 +229,69 @@ def test_only_a_definitive_refusal_releases_funds(run, mobile, db, sends, late):
         _completed(db, bid, "SETTLED", 2, 20000)
     else:
         _completed(db, bid, "PARTIALLY_SETTLED", 1, 9790)
+    assert sends == [10210, 9790]
+
+
+@pytest.mark.parametrize(
+    "day,fine,interest,total",
+    [(28, "0", "0", "10001"), (29, "200", "10", "10211")],
+)
+def test_mobile_batch_distinguishes_grace_from_interest_start(
+    run, mobile, sends, day, fine, interest, total
+):
+    run.now = run.now.replace(day=day)
+    draft = run.post("/drafts").json["draft_id"]
+    lookup = run.post(f"/drafts/{draft}/lookup", payment_code=SATURDAY)
+    assert lookup.status_code == 200
+    saved = _save(run, draft, SATURDAY, "100,01", "2026-12-26")
+    requested = run.now.date().isoformat()
+    bid = run.review([saved["bill_id"]], requested=requested)
+    assert run.confirm(bid, run.code(bid)).json["status"] == "PENDING_APPROVAL"
+    client, _ = mobile
+    detail = client.get(f"{API}/batches/{bid}").json
+    (item,) = detail["items"]
+    assert detail["effective_settlement_date"] == requested
+    assert item["due_date"] == "2026-12-26"
+    assert item["effective_due_date"] == "2026-12-28"
+    assert item["principal_centavos"] == "10001"
+    assert item["fine_centavos"] == fine
+    assert item["interest_centavos"] == interest
+    assert item["amount_centavos"] == detail["total_centavos"] == total
+    assert not sends
+
+
+@pytest.mark.parametrize(
+    "query,rail,error",
+    [
+        ("rail=pix", "pix", "PIX_RAIL_DISABLED"),
+        ("rail=utility_bill", "utility_bill", "UNSUPPORTED_UTILITY_BILL"),
+        ("extra=field", "boleto", "INVALID_FORM"),
+    ],
+)
+def test_mobile_batch_query_cannot_bypass_denial_evidence(
+    run, mobile, db, sends, query, rail, error
+):
+    bid = _pending(run)
+    client, headers = mobile
+    path = f"{API}/batches/{bid}"
+    form = _code(mobile, path, run.now)
+    rejected = client.post(f"{path}/confirm?{query}", headers=headers, json=form)
+    assert (rejected.status_code, rejected.json["error"]) == (400, error)
+    assert db.execute(
+        """SELECT actor_user_id, rail_classification, rejection_code
+           FROM boundary_audit_logs WHERE batch_id=%s AND action='batch_approve_confirm'
+           AND NOT accepted""",
+        (bid,),
+    ).fetchall() == [(DEMO_USERS["approver"][0], rail, error)]
+    assert client.get(f"{path}?{query}").status_code == 400
+    assert not db.execute(
+        "SELECT 1 FROM ledger_entries WHERE payment_id IS NOT NULL"
+    ).fetchone()
+    assert not sends
+    assert (
+        client.post(f"{path}/confirm", headers=headers, json=form).json["status"]
+        == "SETTLED"
+    )
     assert sends == [10210, 9790]
 
 

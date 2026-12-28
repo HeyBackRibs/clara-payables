@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from functools import partial
 from random import Random
 
 import pytest
@@ -7,8 +8,11 @@ from psycopg import Connection
 
 from payables import boletos, demo
 from payables.app import _build_app
+from payables.balances import balance
 from payables.seed import seed
+from tests.batches.test_atomicity import _compete
 from tests.mobile_helpers import API, login
+from tests.test_demo import COMPANY, CSRF, _sign_in
 
 REQUEST = {"request_id": "e12a507b-3c57-47e3-95aa-9acedb2ca3ca"}
 STATUS = f"{API}/requests/{REQUEST['request_id']}"
@@ -106,6 +110,44 @@ def test_funding_recovers_by_owner_without_another_credit(
     """).fetchall() == [("demo-001", "fund", True)]
     assert not db.execute("SELECT 1 FROM payments").fetchone()
     assert not db.execute("SELECT 1 FROM outbox_events").fetchone()
+
+
+@pytest.mark.parametrize("mobile_first", [True, False])
+def test_web_and_mobile_share_one_funding_receipt_under_contention(
+    client: FlaskClient,
+    db: Connection,
+    wait_for_blocked,
+    mobile_first: bool,
+) -> None:
+    web = client.application.test_client()
+    _sign_in(web)
+    form = partial(web.post, "/demo/fund", data=CSRF | REQUEST)
+    mobile = partial(client.post, FUND, json=REQUEST, headers=login(client))
+    before = balance(db, COMPANY)["available_balance_centavos"]
+
+    if mobile_first:
+        api, page = _compete(db, wait_for_blocked, mobile, form)
+        result = {"amount_centavos": "20000"}
+    else:
+        page, api = _compete(db, wait_for_blocked, form, mobile)
+        result = {"already_applied": True}
+
+    assert api.status_code == 200
+    assert api.json == REQUEST | {"action": "fund", "applied": True} | result
+    assert (page.status_code, page.location) == (303, "/account")
+    account = web.get("/account")
+    assert account.status_code == 200
+    assert ("Already applied" in account.text) == mobile_first
+    assert balance(db, COMPANY)["available_balance_centavos"] == before + 20_000
+    key = f"demo:{REQUEST['request_id']}"
+    assert db.execute("""
+        SELECT entry_id, entry_type, amount_centavos FROM ledger_entries
+        WHERE entry_id <> 'demo-funding'
+    """).fetchall() == [(key, "FUNDING", 20_000)]
+    assert db.execute("""
+        SELECT audit_id, actor_user_id, action, accepted FROM boundary_audit_logs
+        WHERE boundary = 'demo'
+    """).fetchall() == [(key, "demo-001", "fund", True)]
 
 
 @pytest.mark.parametrize("role", ["admin", "approver"])

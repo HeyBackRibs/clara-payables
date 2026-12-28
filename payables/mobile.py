@@ -95,7 +95,13 @@ def register(app, dsn, batch):
 
     @api.before_request
     def guard():
-        if request.args or (request.method in ("GET", "HEAD") and request.get_data()):
+        # Batch commands classify and audit rail overrides before rejecting all query fields.
+        batch_command = (
+            request.method == "POST" and request.endpoint == "mobile.payment_batch"
+        )
+        if request.args and not batch_command:
+            abort(400)
+        if request.method in ("GET", "HEAD") and request.get_data():
             abort(400)
         if (
             request.endpoint not in ("mobile.bootstrap", "mobile.login")
