@@ -2,10 +2,17 @@
 
 import re
 from datetime import date, timedelta
+from secrets import randbelow
 from zlib import crc32
 
 MAX_BYTES = 10_000_000
 _FORMATTING = str.maketrans("", "", " .-")
+_CYCLE_START = date(2025, 2, 22)
+_DEMO_VENDORS = (
+    ("Papelaria Ipê Azul Ltda", "99000001000101", "Printer paper"),
+    ("Café Serra de Lua Ltda", "99000004000137", "Office coffee"),
+    ("Gráfica Ponto Verde Ltda", "99000005000181", "Business cards"),
+)
 
 
 def _field_digit(field: str) -> int:
@@ -57,8 +64,29 @@ def encoded_terms(code: str) -> tuple[int | None, tuple[date, ...]]:
     factor = int(code[33:37])
     if not factor:
         return amount, ()
-    current = date(2025, 2, 22) + timedelta(days=factor - 1000)
+    current = _CYCLE_START + timedelta(days=factor - 1000)
     return amount, (current - timedelta(days=9000), current)
+
+
+def demo_boleto(settlement: date) -> dict[str, str]:
+    factor = 1000 + (settlement - _CYCLE_START).days
+    if not 1000 <= factor <= 9999:
+        raise ValueError("INVALID_DUE_DATE")
+    days = randbelow(min(7, 10000 - factor))
+    amount = 500 + randbelow(3500)
+    free = f"{randbelow(10**25):025d}"
+    fields = ("0009" + free[:5], free[5:15], free[15:])
+    prefix = "".join(f"{field}{_field_digit(field)}" for field in fields)
+    terms = f"{factor + days:04d}{amount:010d}"
+    check = _general_digit(prefix + "0" + terms)
+    name, document, expense = _DEMO_VENDORS[randbelow(len(_DEMO_VENDORS))]
+    return {
+        "payment_code": f"{prefix}{check}{terms}",
+        "payee_name": name,
+        "payee_document": document,
+        "due_date": (settlement + timedelta(days=days)).isoformat(),
+        "expense_details": f"{expense} · Receipt #{free[-6:]}",
+    }
 
 
 def _xml(data: bytes) -> bytes:

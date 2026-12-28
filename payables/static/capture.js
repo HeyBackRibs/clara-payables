@@ -20,6 +20,7 @@
   const cancel = find('cancel-draft');
   const close = find('close-editor');
   const check = find('check-code');
+  const demo = find('demo-fill');
   let draftId, saved, savedHere, busy;
 
   async function request(path, data) {
@@ -184,7 +185,7 @@
     saved = value;
     dialog.classList.toggle('saved', saved);
     find('editor-title').textContent = saved ? 'Payment draft' : 'New Payment';
-    save.hidden = check.hidden = identifier.readOnly = fields.expense_details.readOnly = saved;
+    demo.hidden = save.hidden = check.hidden = identifier.readOnly = fields.expense_details.readOnly = saved;
     cancel.textContent = saved ? 'Cancel draft' : 'Cancel';
   }
 
@@ -218,6 +219,19 @@
   check.addEventListener('click', () => run(async () => {
     resetBill();
     display(await request(path('lookup'), { payment_code: identifier.value, rail: fields.rail.value }));
+  }));
+
+  demo.addEventListener('click', () => run(async () => {
+    const result = await request(path('lookup'), { demo: '1', rail: fields.rail.value, timing: timing.value });
+    resetBill();
+    display(result);
+    const sample = result.demo;
+    fields.payee_name.value = sample.payee_name;
+    fields.payee_document.value = sample.payee_document;
+    fields.due_date.value = sample.due_date;
+    fields.expense_details.value = sample.expense_details;
+    if (date) date.value = timing.value === 'schedule' ? sample.settlement_date : date.min;
+    status.textContent = 'Demo boleto ready. Review the details or auto-fill again for a new example.';
   }));
 
   function upload(files) {

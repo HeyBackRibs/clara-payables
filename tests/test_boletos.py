@@ -4,7 +4,7 @@ from zlib import compress, crc32
 
 import pytest
 
-from payables.boletos import MAX_BYTES, canonical, encoded_terms, extract
+from payables.boletos import MAX_BYTES, canonical, demo_boleto, encoded_terms, extract
 
 pytestmark = pytest.mark.preflight
 
@@ -41,6 +41,48 @@ def test_canonical_preserves_leading_zeros() -> None:
 )
 def test_encoded_terms(code: str, amount: int | None, dates: tuple[date, ...]) -> None:
     assert encoded_terms(canonical(code)) == (amount, dates)
+
+
+@pytest.mark.parametrize(
+    ("draw", "settlement", "amount", "due"),
+    [
+        (0, date(2025, 2, 22), 500, date(2025, 2, 22)),
+        (1, date(2026, 12, 28), 3999, date(2027, 1, 3)),
+        (2, date(2049, 10, 13), 3998, date(2049, 10, 13)),
+    ],
+)
+def test_demo_terms(monkeypatch, draw, settlement, amount, due) -> None:
+    monkeypatch.setattr("payables.boletos.randbelow", lambda n: -draw % n)
+    demo = demo_boleto(settlement)
+    code = canonical(demo["payment_code"])
+    assert code.startswith("0009")
+    principal, dates = encoded_terms(code)
+    assert principal == amount
+    assert dates[-1] == due == date.fromisoformat(demo["due_date"])
+
+    document = demo["payee_document"]
+    assert len(document) == 14 and document.isascii() and document.isdigit()
+    for i in (12, 13):
+        weights = (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)[-i:]
+        total = sum(int(d) * w for d, w in zip(document[:i], weights, strict=True))
+        assert int(document[i]) == -total % 11 % 10
+
+
+def test_demo_distinguishes_receipts_with_identical_terms(monkeypatch) -> None:
+    receipts = iter((123456, 654321))
+    monkeypatch.setattr(
+        "payables.boletos.randbelow", lambda n: next(receipts) if n == 10**25 else 0
+    )
+    first = demo_boleto(date(2026, 12, 28))
+    second = demo_boleto(date(2026, 12, 28))
+    assert first["payment_code"] != second["payment_code"]
+    assert first["expense_details"] != second["expense_details"]
+
+
+@pytest.mark.parametrize("settlement", [date(2025, 2, 21), date(2049, 10, 14)])
+def test_demo_requires_current_cycle(settlement: date) -> None:
+    with pytest.raises(ValueError, match="^INVALID_DUE_DATE$"):
+        demo_boleto(settlement)
 
 
 @pytest.mark.parametrize("position", [9, 20, 31, 32])

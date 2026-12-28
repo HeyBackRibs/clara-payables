@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -115,10 +116,68 @@ def test_typed_draft_requires_an_independent_decision(site):
     expect(page.get_by_role("table")).to_contain_text("FUNDING")
 
 
-def test_sample_xml_approval_debits_the_updated_amount_once(site, db, registry_sends):
+@pytest.fixture
+def execution_enabled(site, db):
     db.execute("UPDATE global_flags SET ap_payment_execution_enabled = true")
     db.execute("UPDATE companies SET ap_payment_execution_enabled = true")
     db.commit()
+
+
+@pytest.mark.usefixtures("execution_enabled")
+def test_demo_fill_requires_both_confirmations_before_debit(site, registry_sends):
+    page = site.page
+
+    def confirm_with_mock_code():
+        dialog = page.get_by_role("dialog", name="Confirmation Code")
+        dialog.get_by_role("button", name="Use mock code").click()
+        expect(dialog.get_by_label("5-digit code")).to_have_value(
+            dialog.locator("#mock-code").inner_text()
+        )
+        assert registry_sends == []
+        dialog.get_by_role("button", name="Confirm", exact=True).click()
+
+    site.login("operator")
+    page.get_by_role("button", name="New Payment").click()
+    fill = page.get_by_role("button", name="Auto-fill demo")
+    review = page.get_by_role("button", name="Save & review")
+    fill.click()
+    expect(review).to_be_enabled()
+    with page.expect_response("**/drafts/*/lookup") as lookup:
+        fill.click()
+    expect(review).to_be_enabled()
+    code = re.sub(r"\D", "", page.get_by_label("Identifier").input_value())
+    assert code == lookup.value.json()["payment_code"]
+    cents = int(code[-10:])
+    assert 0 < cents < 4000
+    amount = f"{cents // 100},{cents % 100:02d}"
+    expect(page.get_by_label("Amount (R$)")).to_have_value(amount)
+    payee = page.get_by_label("Payee name").input_value()
+    assert payee and page.get_by_label("CNPJ or CPF", exact=True).input_value()
+    assert page.get_by_label("Due date", exact=True).input_value() >= "2026-12-24"
+    assert page.get_by_label("Expense details").input_value()
+    review.click()
+    expect(page.locator("#quote-date")).to_have_text("24/12/2026")
+    expect(page.locator("#draft-total")).to_have_text(f"R$ {amount}")
+    page.get_by_role("button", name="Back to details").click()
+    expect(fill).to_be_hidden()
+    page.get_by_role("button", name="Review", exact=True).click()
+    page.get_by_role("button", name="Continue to confirmation").click()
+    confirm_with_mock_code()
+    row = page.get_by_role("row").filter(has_text=payee)
+    expect(row).to_contain_text("Pending approval")
+
+    site.login("approver")
+    row.get_by_role("button", name=f"View payment for {payee}", exact=True).click()
+    details = page.get_by_role("dialog", name="Payment details")
+    expect(details).to_contain_text(f"R$ {amount}")
+    details.get_by_role("button", name="Approve and Pay").click()
+    confirm_with_mock_code()
+    expect(details).to_contain_text("The payment was debited")
+    assert registry_sends == ["POST"]
+
+
+@pytest.mark.usefixtures("execution_enabled")
+def test_sample_xml_approval_debits_the_updated_amount_once(site, registry_sends):
     page = site.page
     site.login("operator")
     page.get_by_role("link", name="Overview").click()

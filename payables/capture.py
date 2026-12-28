@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -8,7 +8,7 @@ from psycopg.types.json import Jsonb
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import boletos, calendar, drafts, registry
-from .decisions import require_boleto_request
+from .decisions import decision_time, require_boleto_request
 
 _MESSAGES = {
     "INVALID_FORM": "Submit a single value for each field.",
@@ -183,6 +183,24 @@ def _requested_date(today: date) -> tuple[date, bool]:
     return selected, True
 
 
+def _demo_boleto(conn: Connection, schedule_enabled: bool) -> dict[str, str]:
+    timing = request.form.get("timing", "now")
+    if (
+        request.form.keys() - {"csrf_token", "demo", "rail", "timing"}
+        or request.form["demo"] != "1"
+        or timing not in ("now", "schedule")
+    ):
+        raise drafts.DraftError("INVALID_FORM")
+    if timing == "schedule" and not schedule_enabled:
+        raise drafts.DraftError("SCHEDULING_DISABLED")
+    now = decision_time()
+    requested = now.date() + timedelta(days=1) if timing == "schedule" else now.date()
+    settlement, _ = calendar.resolve(conn, requested, now)
+    sample = boletos.demo_boleto(settlement)
+    sample["settlement_date"] = settlement.isoformat()
+    return sample
+
+
 def _quote_event(conn, company, draft_id, quote, at, *, batch_id=None):
     _event(
         conn,
@@ -220,6 +238,7 @@ def capture(
     result = {}
     error = None
     now = requested = effective = version = None
+    demo = None
     try:
         if action not in ("upload", "load") and any(
             len(values) != 1 for _, values in request.form.lists()
@@ -276,6 +295,9 @@ def capture(
                 method = request.form.get("rail", "boleto")
             try:
                 require_boleto_request()
+                if action == "lookup" and "demo" in request.form:
+                    demo = _demo_boleto(conn, schedule_enabled)
+                    raw = demo.pop("payment_code")
                 code = boletos.canonical(raw, method)
             except ValueError as exc:
                 rail = {
@@ -305,6 +327,10 @@ def capture(
             elif action in ("lookup", "upload"):
                 source = "upload" if action == "upload" else "typed"
                 result = drafts.lookup(conn, company, user, draft_id, code, source)
+                if demo is not None:
+                    if result["bill"]:
+                        raise drafts.DraftError("BILL_UNAVAILABLE")
+                    result["demo"] = demo
                 if not result["bill"]:
                     amount, _ = boletos.encoded_terms(code)
                     result["encoded_amount_centavos"] = str(amount) if amount else None
