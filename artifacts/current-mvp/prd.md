@@ -34,7 +34,7 @@
 These exclusions apply to the current mock. The [pilot proposal](#proposed-changes-for-validation) does not change its acceptance criteria.
 
 - Live production money movement, live CIP boleto registry integration, live Banco Central Pix rails, or real email/SMS OTP delivery.
-- Mobile application UI. Historical `entry_channel = mobile` stays read-only.
+- Mobile UI remains outside the web MVP and pilot plan. The [local demo companion](../mobile-demo/lean-spec.md) is a separate simulation. Historical `entry_channel = mobile` stays read-only.
 - Automated DDA inbox UI and email capture. Historical `source = dda` stays read-only.
 - Multi-layer approval workflows with 2 to 5 tiers (MVP UI supports `none` or `one_approver`; historical `two_approvers` stays read-only).
 - Pix payments (individual or batch), TED, Boleto API, supplier directory pages and 48-digit utility bill payments.
