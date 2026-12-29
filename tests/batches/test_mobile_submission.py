@@ -398,6 +398,47 @@ def test_owner_cancels_before_release(run, post, db, sends, scheduled):
     assert not sends
 
 
+def test_mobile_retry_can_reselect_a_removed_failure(
+    run, post, mobile_client, db, sends
+):
+    run.policy("none")
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    bills = ["bill-1", "bill-2"]
+    for bill in bills:
+        run.fault(bill, "PROVIDER_INTERNAL_ERROR")
+    assert post(f"{path}/confirm", json=_code(post, bid)).json["status"] == "FAILED"
+    before = balance(db, "clara-demo")
+    retry = post(f"{path}/retry", json={}).json
+    narrow = dict(_selection(), prior_batch_id=retry["batch_id"], bill_id=["bill-1"])
+    saved = post(REVIEW, json=narrow).json
+    page = mobile_client.get(f"{API}/weekly").json
+    assert page["selected"] == ["bill-1"]
+    assert page["review"]["batch_id"] == saved["batch_id"]
+    assert page["review"]["retry_eligible_ids"] == bills
+    assert page["review"]["total_centavos"] == "10210"
+
+    expanded = post(REVIEW, json=dict(_selection(), prior_batch_id=saved["batch_id"]))
+    page = mobile_client.get(f"{API}/weekly").json
+    assert page["selected"] == bills
+    review = page["review"]
+    assert review["batch_id"] == expanded.json["batch_id"]
+    assert review["retry_of_batch_id"] == bid
+    assert review["total_centavos"] == "20000"
+    assert not review["stale"]
+
+    # A separate draft claims the replacement, even though the weekly bill is eligible.
+    _individual(run, FIRST)
+    stale = mobile_client.get(f"{API}/weekly").json["review"]
+    assert stale["retry_eligible_ids"] == ["bill-2"]
+    assert stale["stale"] and stale["total_centavos"] is None
+    assert {q["bill_id"]: q for q in stale["quotes"]} == {
+        q["bill_id"]: q for q in review["quotes"]
+    }
+    assert balance(db, "clara-demo") == before
+    assert sends == [10210, 9790]
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_retry_only_definitive_unpaid_member_preserves_existing_web_origin(
     run, post, mobile_client, db, sends, timeout

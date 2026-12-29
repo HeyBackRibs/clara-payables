@@ -160,6 +160,7 @@ export type WeeklyData = {
     effective_settlement_date: string;
     total_centavos: string | null;
     retry_of_batch_id: string | null;
+    retry_eligible_ids?: string[];
     quotes: WeeklyQuote[];
   };
 };
@@ -538,6 +539,14 @@ function monday(value: unknown): string {
   return day;
 }
 
+function eligibleIds(value: unknown, bills: Map<string, WeeklyBill>) {
+  valid(Array.isArray(value));
+  const ids = value.map(identifier);
+  const unique = new Set(ids);
+  valid(unique.size === ids.length && ids.every(id => bills.get(id)?.reason === null));
+  return { ids, unique };
+}
+
 function weeklyReview(
   value: unknown, bills: Map<string, WeeklyBill>, selected: Set<string>, requested: string, today: string,
 ): WeeklyData['review'] {
@@ -584,7 +593,14 @@ function weeklyReview(
   // The server keeps individual prices but withholds totals outside PostgreSQL bigint.
   const total_centavos = complete && total <= BigInt('9223372036854775807') ? total.toString() : null;
   valid(row.total_centavos === total_centavos);
-  return { batch_id, stale, is_scheduled, requested_date, effective_settlement_date, total_centavos, retry_of_batch_id, quotes };
+  const review = { batch_id, stale, is_scheduled, requested_date, effective_settlement_date, total_centavos, retry_of_batch_id, quotes };
+  if (retry_of_batch_id === null) {
+    valid(row.retry_eligible_ids === undefined);
+    return review;
+  }
+  const retry = eligibleIds(row.retry_eligible_ids, bills);
+  if (!stale) for (const id of selected) valid(retry.unique.has(id));
+  return { ...review, retry_eligible_ids: retry.ids };
 }
 
 export async function getWeekly(week: string | undefined, signal: AbortSignal): Promise<WeeklyData> {
@@ -621,15 +637,12 @@ export async function getWeekly(week: string | undefined, signal: AbortSignal): 
   }
   const eligible = rows(data.eligible, false);
   const excluded = rows(data.excluded, true);
-  valid(Array.isArray(data.selected));
-  const selected = data.selected.map(identifier);
-  const ids = new Set(selected);
-  valid(ids.size === selected.length && selected.every(id => bills.get(id)?.reason === null));
+  const selected = eligibleIds(data.selected, bills);
   return {
     workspace_id: workspace(data.workspace_id), viewer_user_id: identifier(data.viewer_user_id),
     viewer_email: text(data.viewer_email), viewer_role, today, week_start, week_end, previous_week, next_week,
-    requested_date, execution_enabled, schedule_enabled, eligible, excluded, selected,
-    review: weeklyReview(data.review, bills, ids, requested_date, today),
+    requested_date, execution_enabled, schedule_enabled, eligible, excluded, selected: selected.ids,
+    review: weeklyReview(data.review, bills, selected.unique, requested_date, today),
   };
 }
 

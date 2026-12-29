@@ -46,7 +46,7 @@ function button(label: string, press: () => void, disabled = false, primary = fa
 
 function checkbox(label: string, checked: boolean | 'mixed', toggle: () => void) {
   return (
-    <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityState={{ checked }} onPress={toggle} style={styles.checkRow}>
+    <Pressable accessibilityRole="checkbox" accessibilityLabel={label} aria-checked={checked} onPress={toggle} style={styles.checkRow}>
       <View style={[styles.box, !!checked && styles.checked]}>
         {checked === 'mixed' ? <View style={styles.dash} /> : checked && <Check size={17} color={colors.white} />}
       </View>
@@ -83,7 +83,8 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
   const key = pendingKey('review', data.workspace_id, user.user_id);
   const [week, setWeek] = useState(week_start);
   const [date, setDate] = useState(data.requested_date);
-  const [selection, setSelection] = useState(() => new Set(data.selected));
+  const [failed] = useState(() => review?.retry_of_batch_id ? new Set(review.retry_eligible_ids) : null);
+  const [selection, setSelection] = useState(() => new Set(failed ? data.selected.filter(id => failed.has(id)) : data.selected));
   const [separate, setSeparate] = useState(false);
   const [edited, setEdited] = useState(false);
   const [status, setStatus] = useState<Status>('checking');
@@ -214,8 +215,7 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
   );
 
   const retry = !!review?.retry_of_batch_id && !separate;
-  const failed = retry ? new Set(data.selected) : null;
-  const scopeSize = failed?.size ?? eligible.length;
+  const scopeSize = retry && failed ? failed.size : eligible.length;
   const current = status === 'ready' && !edited && !review?.stale ? review : null;
   const quotes = new Map(current?.quotes.map(quote => [quote.bill_id, quote]));
   const preview = current?.is_scheduled ? !data.schedule_enabled || date <= data.today : date !== data.today;
@@ -253,7 +253,7 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
               <Text style={styles.note}>Retry only failed items from batch {review.retry_of_batch_id}, or start a separate run.</Text>
               {checkbox('Start a separate run', separate, () => {
                 setSeparate(!separate);
-                select(new Set(separate ? data.selected : []));
+                select(new Set(separate ? data.selected.filter(id => failed?.has(id)) : []));
               })}
             </>
           )}
@@ -283,13 +283,13 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
           <Text accessibilityRole="header" style={styles.heading}>Eligible boletos ({eligible.length})</Text>
           {scopeSize > 0 && checkbox(retry ? 'Select all failed items' : 'Select all eligible boletos',
             selection.size === scopeSize || (selection.size > 0 && 'mixed'),
-            () => select(selection.size === scopeSize ? new Set() : failed ?? new Set(eligible.map(bill => bill.bill_id))))}
+            () => select(selection.size === scopeSize ? new Set() : retry && failed ? failed : new Set(eligible.map(bill => bill.bill_id))))}
           <Text accessibilityLiveRegion="polite" style={styles.note}>{selection.size} selected</Text>
           {button(status === 'unknown' ? 'Retry same request' : 'Review', () => run('send'), !selection.size || !validDate, !current?.total_centavos)}
           {!eligible.length && <Text style={styles.note}>No eligible boletos are due this week.</Text>}
           {eligible.map(bill => {
             const id = bill.bill_id;
-            if (failed && !failed.has(id)) return (
+            if (retry && !failed?.has(id)) return (
               <View key={id}>
                 <Bill bill={bill} />
                 <Text style={styles.note}>Available in a separate run only.</Text>

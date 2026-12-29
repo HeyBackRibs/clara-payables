@@ -539,7 +539,7 @@ def _saved(conn, company, user, start, now, choices):
     return batch
 
 
-def page(conn, company, user, start, error, submitted_date):
+def page(conn, company, user, start, error, submitted_date, *, include_retry_ids=False):
     now = decision_time()
     today = now.date()
     if request.method != "POST":
@@ -563,6 +563,11 @@ def page(conn, company, user, start, error, submitted_date):
         selection = saved["quotes"] if saved else ()
         requested = saved["requested_date"] if saved else None
     eligible = [b for b in bills if not b["error"]]
+    if include_retry_ids and saved and saved["retry_of_batch_id"]:
+        available = _retry_bills(conn, company, saved["retry_of_batch_id"], eligible)
+        saved["retry_eligible_ids"] = sorted(available)
+        if not saved["quotes"].keys() <= available.keys():
+            saved.update(stale=True, total_centavos=None)
     return {
         "weekly": True,
         "today": today,

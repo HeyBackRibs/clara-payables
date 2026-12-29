@@ -153,7 +153,7 @@ test.each([
 
 test('retry only offers failed items; a separate run explicitly opts into the wider selection', async () => {
   const post = jest.spyOn(api, 'reviewWeekly').mockResolvedValue(receipt);
-  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, retry_of_batch_id: 'source' } }} />);
+  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, retry_of_batch_id: 'source', retry_eligible_ids: ['a'] } }} />);
   await check('Select all failed items');
   expect(screen.getByText('0 selected')).toBeVisible();
   await check('Select all failed items');
@@ -165,6 +165,19 @@ test('retry only offers failed items; a separate run explicitly opts into the wi
   expect(post).toHaveBeenCalledWith(props.token, { request_id: id, week_start: today, requested_date: today,
     bill_id: ['a', 'b'], prior_batch_id: review.batch_id, new_run: 'yes' });
   expect(props.onReviewed).toHaveBeenCalledWith(receipt, false);
+});
+
+test('reopening a narrowed retry leaves the omitted failure unchecked but available for a fresh review', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly').mockResolvedValue(receipt);
+  const retry = { ...review, retry_of_batch_id: 'source', retry_eligible_ids: ['a', 'b'] };
+  await render(<Weekly {...props} data={{ ...reviewed, review: retry }} />);
+  expect(await screen.findByRole('checkbox', { name: 'Solar · b' })).not.toBeChecked();
+  await check('Solar · b');
+  expect(screen.getByText('2 selected')).toBeVisible();
+  expect(screen.queryByText('View batch')).toBeNull();
+  await press('Review');
+  expect(post).toHaveBeenCalledWith(props.token, { request_id: id, week_start: today, requested_date: today,
+    bill_id: ['a', 'b'], prior_batch_id: review.batch_id });
 });
 
 test('a definitive stale review response clears the request and does not restore the superseded prices', async () => {
@@ -288,7 +301,7 @@ test('edited bills or date cannot reuse an ambiguous ID; restoring the same set 
 test('a remount looks up first and cannot replay a changed week, replacement guard or separate-run flag', async () => {
   const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValue(new Error('offline'));
   const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
-  const failed = { ...reviewed, review: { ...review, retry_of_batch_id: 'source' } };
+  const failed = { ...reviewed, review: { ...review, retry_of_batch_id: 'source', retry_eligible_ids: ['a'] } };
   await render(<Weekly {...props} data={failed} />);
   await press('Review');
   const original = saved.get(key);

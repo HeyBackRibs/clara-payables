@@ -170,7 +170,8 @@ export default function Workspace() {
         if (!picking.current) setEditor(null);
         setDecision(null);
         setFilters(allPayments);
-        setWeek({});
+        // A matched receipt can finish clearing while hidden. Reload its destination after revalidation.
+        setWeek(destination => destination.request_id ? destination : {});
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
         void cache.invalidateQueries({ queryKey: sessionKey });

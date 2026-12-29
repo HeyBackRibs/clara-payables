@@ -1,8 +1,10 @@
 import json
+from functools import partial
 from uuid import uuid4
 
 import pytest
 
+from tests.batches.test_atomicity import _compete
 from tests.batches.test_review_guards import (
     _assert_no_dispatch,
     _assert_pix_key_private,
@@ -203,24 +205,73 @@ def test_future_date_is_a_preview_without_scheduling(operator):
     assert not page["review"]["is_scheduled"]
 
 
+@pytest.mark.parametrize("action, path", [("fund", "demo/fund"), ("start", "drafts")])
 @pytest.mark.parametrize("review_first", [True, False])
-def test_request_id_cannot_cross_actions(operator, db, review_first):
+def test_request_id_cannot_cross_actions(
+    operator, db, wait_for_blocked, action, path, review_first
+):
     client, headers = operator
+    peer = client.application.test_client()
     body = _body()
     key = {"request_id": body["request_id"]}
-    fund = f"{API}/demo/fund"
+    review = partial(client.post, REVIEW, headers=headers, json=body)
+    other = partial(peer.post, f"{API}/{path}", headers=login(peer), json=key)
+    first, second = (review, other) if review_first else (other, review)
+    winner, loser = _compete(db, wait_for_blocked, first, second)
+    assert (winner.status_code, loser.status_code) == (200, 409)
+
+    receipt = key | {"action": "review" if review_first else action, "applied": True}
+    batches, drafts, quotes, events = [], [], [], {}
+    ledger = [("demo-funding", "FUNDING", 20_000)]
+    audit_id = f"demo:{body['request_id']}"
     if review_first:
-        receipt = _review(operator, body)
-        assert client.post(fund, headers=headers, json=key).status_code == 409
-        assert db.execute("SELECT count(*) FROM ledger_entries").fetchone() == (1,)
+        receipt.update(batch_id=winner.json["batch_id"], week_start=WEEK)
+        assert winner.json == receipt
+        batches = [(receipt["batch_id"], "DRAFT", body["request_id"])]
+        quotes = [("bill-1",), ("bill-2",)]
+        events = {"ap_batch_created": 1, "ap_registry_quote_fetched": 2}
+    elif action == "start":
+        receipt.update(draft_id=winner.json["draft_id"])
+        assert winner.json == {"draft_id": receipt["draft_id"]}
+        drafts = [(receipt["draft_id"], "DRAFT", "mobile")]
+        events = {"ap_payment_draft_started": 1}
     else:
-        assert client.post(fund, headers=headers, json=key).status_code == 200
-        receipt = key | {"action": "fund", "applied": True}
-        assert client.post(REVIEW, headers=headers, json=body).status_code == 409
-        assert not db.execute(
-            "SELECT 1 FROM payment_batches UNION ALL SELECT 1 FROM registry_quotes"
-        ).fetchone()
-    assert client.get(_receipt(body)).json == receipt
+        amount = winner.json["amount_centavos"]
+        assert winner.json == receipt | {"amount_centavos": amount}
+        ledger.append((audit_id, "FUNDING", int(amount)))
+
+    assert client.get(_receipt(body)).json == peer.get(_receipt(body)).json == receipt
+    assert db.execute(
+        "SELECT action FROM boundary_audit_logs WHERE audit_id = %s AND accepted",
+        (audit_id,),
+    ).fetchall() == ([] if review_first else [(action,)])
+    assert (
+        db.execute(
+            "SELECT batch_id, status, request_id::text FROM payment_batches"
+        ).fetchall()
+        == batches
+    )
+    assert (
+        db.execute(
+            "SELECT draft_id, status, entry_channel FROM payment_drafts"
+        ).fetchall()
+        == drafts
+    )
+    assert (
+        db.execute("SELECT bill_id FROM registry_quotes ORDER BY bill_id").fetchall()
+        == quotes
+    )
+    assert (
+        db.execute("""
+        SELECT entry_id, entry_type, amount_centavos FROM ledger_entries
+        ORDER BY entry_id <> 'demo-funding'
+    """).fetchall()
+        == ledger
+    )
+    assert (
+        dict(db.execute("SELECT event_name, count(*) FROM outbox_events GROUP BY 1"))
+        == events
+    )
 
 
 def test_invalid_week_selection_and_json_never_quote(operator, db):

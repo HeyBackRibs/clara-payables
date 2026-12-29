@@ -61,12 +61,30 @@ test('keeps priced siblings, excluded refusals, stale prices and future previews
     rejection_code: 'ALREADY_PAID_ELSEWHERE', message: excluded.reason,
   };
   const incomplete = { ...review, total_centavos: null, quotes: [quote, refused] };
-  const stale = { ...review, total_centavos: null, stale: true, retry_of_batch_id: 'previous' };
+  const stale = { ...review, total_centavos: null, stale: true, retry_of_batch_id: 'previous', retry_eligible_ids: [] };
   const preview = { ...review, is_scheduled: false };
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...page, review: incomplete }))
     .mockResolvedValueOnce(json({ ...page, eligible: [{ ...bill, amount_centavos: '9' }], review: stale }))
     .mockResolvedValueOnce(json({ ...page, schedule_enabled: false, review: preview }));
   for (const expected of [incomplete, stale, preview]) expect((await getWeekly(undefined, signal)).review).toEqual(expected);
+});
+
+test('keeps retryable failures outside a narrowed selection separate from unrelated eligible bills', async () => {
+  const sibling = { ...bill, bill_id: 'bill-c' };
+  const retry = { ...review, retry_of_batch_id: 'previous', retry_eligible_ids: [bill.bill_id, sibling.bill_id] };
+  const narrowed = { ...page, eligible: [bill, sibling, { ...bill, bill_id: 'bill-d' }], review: retry };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(narrowed));
+  await expect(getWeekly(undefined, signal)).resolves.toEqual(narrowed);
+});
+
+test.each([
+  {}, { retry_eligible_ids: null }, { retry_eligible_ids: [] },
+  { retry_eligible_ids: [bill.bill_id, bill.bill_id] }, { retry_eligible_ids: [bill.bill_id, excluded.bill_id] },
+  { retry_eligible_ids: [bill.bill_id, 'missing'] },
+])('rejects invalid eligibility on a current retry: %j', async change => {
+  const retry = { ...review, retry_of_batch_id: 'previous', ...change };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...page, review: retry }));
+  await expect(getWeekly(undefined, signal)).rejects.toThrow(TypeError);
 });
 
 test('preserves individual quotes when their exact total exceeds the signed bigint limit', async () => {
@@ -85,6 +103,7 @@ test.each([
   { eligible: [bill, bill] }, { excluded: [bill] }, { selected: [excluded.bill_id] }, { selected: [] },
   { eligible: [{ ...bill, amount_centavos: 9007199254740992 }] }, { eligible: [{ ...bill, due_date: page.next_week }] },
   { review: { ...review, total_centavos: '9007199254740992' } }, { review: { ...review, stale: true } },
+  { review: { ...review, retry_eligible_ids: [bill.bill_id] } },
   { review: { ...review, quotes: [quote, quote] } }, { review: { ...review, quotes: [{ ...quote, fine_centavos: '0' }] } },
   { review: { ...review, quotes: [{ ...quote, rejection_code: 'REGISTRY_TIMEOUT' }] } },
   { review: { ...review, effective_settlement_date: page.today } }, { review: { ...review, batch_id: '../other' } },

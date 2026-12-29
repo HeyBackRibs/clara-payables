@@ -79,6 +79,28 @@ function denied(problem: unknown) {
   return problem instanceof api.ApiError && [401, 403].includes(problem.status);
 }
 
+function decisionSummary(detail: api.ApprovalDetail, cancel: boolean) {
+  const retries = cancel && detail.status === 'PROCESSING';
+  let count = detail.items.length;
+  let total = detail.total_centavos;
+  if (retries) {
+    count = 0;
+    let cents = BigInt(0);
+    for (const item of detail.items) {
+      if (item.status !== 'RETRY_SCHEDULED') continue;
+      count++;
+      cents += BigInt(item.amount_centavos);
+    }
+    total = cents.toString();
+  }
+  return <>
+    <Text style={styles.body}>{detail.kind === 'batch'
+      ? `${retries ? 'Pending noon retries' : 'Entire batch'} · ${count} boleto${count === 1 ? '' : 's'}`
+      : detail.items[0].payee_name}</Text>
+    <Text style={styles.title}>{brl(total)}</Text>
+  </>;
+}
+
 export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied, onClose, onRetry }: Props) {
   const operator = user.role === 'operator';
   const key = decisionKey(user, workspaceId);
@@ -89,6 +111,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
   const [step, setStep] = useState<Step>({ kind: 'review' });
   const [busy, setBusy] = useState(true);
   const [unresolved, setUnresolved] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(false);
   const active = () => mounted.current && AppState.currentState === 'active';
@@ -124,7 +147,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
 
   async function acknowledge() {
     await forgetMatching();
-    if (operator) await forgetMatching(cancelKey);
+    if (operator && !unresolved) await forgetMatching(cancelKey);
   }
 
   async function reload(abandoned?: string) {
@@ -148,10 +171,11 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       const cancelable = operator && (['PENDING_APPROVAL', 'SCHEDULED'].includes(fresh.status) ||
         fresh.items.some(item => item.status === 'RETRY_SCHEDULED'));
       const undecided = fresh.status === (operator ? 'DRAFT' : 'PENDING_APPROVAL');
-      const uncertain = (cancelable && await store.getItemAsync(cancelKey) === reference) ||
-        (undecided && matches(await store.getItemAsync(key), key));
+      const cancelPending = cancelable && await store.getItemAsync(cancelKey) === reference;
+      const saved = (undecided || cancelPending) && matches(await store.getItemAsync(key), key);
       if (active()) {
-        setUnresolved(uncertain);
+        setUnresolved(cancelPending || (undecided && saved));
+        setSubmitted(cancelPending && saved);
         setDetail(fresh);
       }
     } catch (problem) {
@@ -270,7 +294,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     );
   }
 
-  const done = detail && !unresolved && detail.status !== (operator ? 'DRAFT' : 'PENDING_APPROVAL');
+  const done = detail && (!unresolved || submitted) && detail.status !== (operator ? 'DRAFT' : 'PENDING_APPROVAL');
   const manual = operator && detail?.approval_rule === 'one_approver';
   return (
     <SafeAreaView style={styles.screen}>
@@ -294,7 +318,8 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
         </View>
       ) : step.kind === 'review' ? (
         <ApprovalReview detail={detail} busy={busy}
-          error={error ?? (unresolved ? 'Decision not confirmed. Check status before deciding again. Closing keeps this request in recovery.' : null)}
+          error={error ?? (submitted ? 'Decision not confirmed. Done acknowledges submission only. Check cancellation in Payments.'
+            : unresolved ? 'Decision not confirmed. Check status before deciding again. Closing keeps this request in recovery.' : null)}
           onApprove={() => run(issue)}
           onAbandon={operator && unresolved && detail.status === 'DRAFT' ? () => run(abandon) : undefined}
           onCancel={() => { setError(null); setStep({ kind: 'cancel' }); }}
@@ -305,8 +330,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
           <Text accessibilityRole="header" style={styles.title}>{step.kind === 'cancel' ? 'Cancel request' :
             step.kind === 'reject' ? 'Reject request' : operator ? 'Confirm submission' : 'Confirm approval'}</Text>
           <Text style={styles.body}>{detail.kind === 'batch' ? 'Batch' : 'Payment'} ID: {detail.id}</Text>
-          <Text style={styles.body}>{detail.kind === 'batch' ? `Entire batch · ${detail.items.length} boleto${detail.items.length === 1 ? '' : 's'}` : detail.items[0].payee_name}</Text>
-          <Text style={styles.title}>{brl(detail.total_centavos)}</Text>
+          {decisionSummary(detail, step.kind === 'cancel')}
           <Text style={styles.body}>Effective date: {detail.effective_settlement_date.split('-').reverse().join('/')}</Text>
           {error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
           {step.kind === 'confirm' ? <>

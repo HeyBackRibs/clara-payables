@@ -151,6 +151,8 @@ def _weekly_data(page):
                 for q in saved["quotes"].values()
             ],
         }
+        if saved["retry_of_batch_id"]:
+            review["retry_eligible_ids"] = saved["retry_eligible_ids"]
     dates = (
         "today",
         "week_start",
@@ -401,7 +403,15 @@ def register(app, dsn, batch, draft, approval):
     def weekly_page():
         with _workspace(dsn, role="operator") as (conn, member):
             try:
-                page = weekly.page(conn, COMPANY, session["user_id"], None, None, None)
+                page = weekly.page(
+                    conn,
+                    COMPANY,
+                    session["user_id"],
+                    None,
+                    None,
+                    None,
+                    include_retry_ids=True,
+                )
             except DecisionError as exc:
                 return _weekly_error(exc)
             enabled = conn.execute(
