@@ -11,7 +11,7 @@ and 2027 calendar are simulated.
 - [90-day plan](artifacts/clara-session/exec-one-pager.md) · [Print-ready HTML](artifacts/clara-session/Clara-Payables-Plan.html). Open the downloaded HTML locally and select **Print / PDF** for the single A4 page.
 - [Pilot analysis](artifacts/clara-payables-pilot-analysis.md) · [Offline charts and tables](artifacts/clara-payables-pilot-analysis.html). This appendix summarizes aggregate findings, assumptions and the proposed experiments. It contains no source records or verbatim customer notes.
 - [Product requirements](artifacts/current-mvp/prd.md) · [Measurement](artifacts/current-mvp/instrumentation-spec.md) · [Economics](artifacts/current-mvp/pnl-model.md) · [Rollout](artifacts/current-mvp/launch-plan.md).
-- [Reviewed AI session history](docs/ai-sessions/index.html). Download the directory to browse the conversation offline.
+- [Reviewed AI session history](docs/ai-sessions/index.html) · [Mobile development highlights](#ai-session-history). Download the directory to browse the conversation offline.
 - [Where the AI got it wrong: PR #34](#where-the-ai-got-it-wrong-pr-34). Follow the original bug, the missed case and the fix.
 
 The plan describes a proposed production rollout. It does not enable real payments or billing in the local demo. The presentation and appendix work offline without the private CSVs.
@@ -52,6 +52,10 @@ uv run pytest -q \
 ```
 
 ## Start the demo
+
+For mobile, [open an installed iOS or Android app](#open-clara-demo-on-ios-or-android)
+or [install it for the first time](#first-time-mobile-setup). The web-only
+server below does not provide the mobile API.
 
 Use `uv`, Python 3.12 and a running local PostgreSQL 16 server. From the project
 root, create a new database dedicated to the demo, then initialize and serve it:
@@ -107,6 +111,56 @@ Ordinary `serve` never exposes the API, even with the environment flag set.
 
 ### Run the native demo
 
+#### Open Clara Demo on iOS or Android
+
+Already installed? No rebuild is needed. Reuse the running **mobile API**
+(loopback port 8003) and **Metro** (port 8081). If either is stopped, start
+only that service from the repository root in its own terminal:
+
+- **API:** follow [Local mobile API demo](#local-mobile-api-demo). Each new
+  `mobile-demo` run creates a fresh workspace, so keep the current server
+  running to keep working with the same data.
+- **Metro:** `npm start --prefix mobile`.
+
+**iOS:** In Xcode 27.3, choose **Xcode → Open Developer Tool → [Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)**
+or open it from Terminal:
+
+```sh
+/usr/bin/open "$(xcode-select -p)/../Applications/DeviceHub.app"
+```
+
+Select the iPhone with Clara Demo installed (for example, **iPhone 17e**).
+Boot it if needed, then tap **Clara Demo** or run:
+
+```sh
+xcrun simctl launch booted dev.clarapayables.demo
+```
+
+If several simulators are running, replace `booted` with the target UDID
+from `xcrun simctl list devices booted`.
+
+**Android:** Use the [Android SDK PATH setup](#first-time-mobile-setup)
+in each terminal. If the existing emulator is stopped, start it in a
+separate terminal:
+
+```sh
+emulator -avd Clara_API_36 -timezone America/Sao_Paulo
+```
+
+After boot, run `adb devices` and substitute the emulator's serial for
+`emulator-5554` below. Forward Metro, then tap **Clara Demo** in the app
+drawer or run the second command:
+
+```sh
+adb -s emulator-5554 reverse tcp:8081 tcp:8081
+adb -s emulator-5554 shell am start -W -n dev.clarapayables.demo/.MainActivity
+```
+
+[Sign in and explore](#use-the-native-demo). If the app is missing on that
+device, follow the first-time setup below.
+
+#### First-time mobile setup
+
 Start [the local mobile API](#local-mobile-api-demo) on port 8003, without
 `--enable-execution` to keep simulated payment execution off. Funding is
 independent of that flag. Keep the server bound to loopback. Use Node 24 LTS,
@@ -130,8 +184,8 @@ android sdk install platform-tools emulator platforms/android-37.0 build-tools/3
 avdmanager create avd -n Clara_API_36 -k 'system-images;android-36;default;arm64-v8a' -d pixel_8
 ```
 
-Start `emulator -avd Clara_API_36 -timezone America/Sao_Paulo` in a separate
-terminal. For either platform, run Metro from the repository:
+For Android, [start the emulator](#open-clara-demo-on-ios-or-android) in a
+separate terminal. For either platform, run Metro from the repository:
 
 ```sh
 cd mobile
@@ -139,11 +193,14 @@ npm ci
 npm start
 ```
 
-In another terminal, run `cd mobile` and `npm run ios` or `npm run android`.
+In another terminal, run `cd mobile` and `npm run ios` or `npm run android`
+to build and install the app. Next time, [open the installed app](#open-clara-demo-on-ios-or-android).
 The Expo development build uses `127.0.0.1` on iOS and the host alias
 `10.0.2.2` on Android. Do not point the app at customer data or expose a
 public tunnel. Native projects are generated locally; rebuild after changing
 native dependencies or the network configuration.
+
+#### Use the native demo
 
 Select **Operator**, **Approver** or **Admin** and press **Sign in**. Tap the
 eye to reveal amounts. Returning from the background hides them again.
@@ -243,9 +300,11 @@ adb -s emulator-5554 install -r mobile/build/ClaraDemo.apk
 adb -s emulator-5554 reverse tcp:8081 tcp:8081
 ```
 
-Keep Metro running on port 8081 (`npm start --prefix mobile`). Replace the
-example serial with one from `adb devices`; use `xcrun simctl list devices booted`
-to find the iOS UDID. Rebuilding replaces only the selected demo outputs.
+Replace the example serial with one from `adb devices`. If several iOS
+simulators are running, replace `booted` with the target UDID from
+`xcrun simctl list devices booted`. Rebuilding replaces only the selected
+demo outputs. Keep Metro running on port 8081 (`npm start --prefix mobile`)
+and [open the installed app](#open-clara-demo-on-ios-or-android).
 
 **Qualification:** install [Maestro](https://docs.maestro.dev/) (tested with
 2.14.0) on `PATH` and use the same `uv sync --locked --python 3.12`,
@@ -955,13 +1014,17 @@ Open the [offline session index](docs/ai-sessions/index.html) locally in a
 browser. It contains the public build dialogue and tool names in São Paulo
 time, not tool arguments, results, hidden context or raw session files.
 
+The reviewed conversation covers the web demo and all nine mobile PRs.
+Jump to the [React Native proposal](docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html#entry-411),
+[final qualification results](docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html#entry-494)
+or [Xcode 27.3 Device Hub correction](docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html#entry-499).
+For current commands, see [Open Clara Demo on iOS or Android](#open-clara-demo-on-ios-or-android).
+
 `./scripts/omp-export-sessions.sh` publishes only the primary conversations
 listed in `scripts/public-sessions.txt`. Each line starts with a reviewed
 filename without `.jsonl`. An optional `@messageID` ends the snapshot at
-that message. Subsequent space-separated message IDs are exclusions. The
-reviewed snapshot ends at the reconciled pilot analysis. It includes the
-pricing correction, aggregate findings and the commercial decision. Messages
-containing source records or direct pilot references are excluded. Earlier
+that message. Subsequent space-separated message IDs are exclusions. Messages
+containing source records or direct pilot identifiers are excluded. Earlier
 figures in the dialogue reflect work in progress; use the plan and appendix
 above for the final assumptions. Do not list worker sessions.
 A missing local source keeps its archived page
