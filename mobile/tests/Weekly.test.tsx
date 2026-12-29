@@ -204,6 +204,25 @@ test('a retry past cutoff keeps the original ID until its stale review is recove
   expect(screen.getByRole('button', { name: 'Review' })).toBeEnabled();
 });
 
+test('an unrecorded stale retry can be released explicitly after a fresh missing-receipt check', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValueOnce(new Error('never arrived'))
+    .mockRejectedValue(new api.ApiError(409, 'STALE_REVIEW'));
+  const checkReceipt = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  await render(<Weekly {...props} data={reviewed} />);
+  await press('Review');
+  await press('Retry same request');
+  await screen.findByText(/Review status unknown/);
+  expect(saved.has(key)).toBe(true);
+  await press('Check and forget if missing');
+  expect(checkReceipt.mock.calls).toEqual([[id], [id], [id]]);
+  expect(saved.has(key)).toBe(false);
+  expect(props.onWeek).toHaveBeenCalledWith(today);
+  await screen.unmount();
+  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, batch_id: 'replacement' } }} />);
+  expect(await screen.findByRole('button', { name: 'Review' })).toBeEnabled();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
 test('a failed durable write blocks dispatch and requires a successful storage read', async () => {
   const post = jest.spyOn(api, 'reviewWeekly');
   jest.mocked(SecureStore.setItemAsync).mockRejectedValueOnce(new Error('storage offline'));

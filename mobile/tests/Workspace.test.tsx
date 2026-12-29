@@ -8,6 +8,7 @@ import { AppState } from 'react-native';
 
 import Workspace from '../app/index';
 import * as api from '../src/api';
+import { pendingKey } from '../src/pending';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
 jest.mock('expo-crypto', () => ({
@@ -769,8 +770,7 @@ const run: api.WeeklyData = {
 const batchDraft = { ...pending, ...operatorView, status: 'DRAFT', items: [{ ...pending.items[0], status: 'DRAFT' }] };
 const savedSubmission = JSON.stringify({ id: target.id, challenge_id: otp.challenge_id });
 
-async function openRun(data = run) {
-  const saved = mockPendingStore();
+async function openRun(data = run, saved = mockPendingStore()) {
   const changeState = watchAppState();
   jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
@@ -841,6 +841,59 @@ test('an interrupted submission recovers the operator result without replaying o
   await press('Done');
   expect(await screen.findByText('No eligible boletos are due this week.')).toBeVisible();
   expect(saved.size).toBe(0);
+});
+
+test('a pre-update submission without a challenge ID can be abandoned only after verified expiry', async () => {
+  const saved = mockPendingStore();
+  const key = pendingKey('batch', run.workspace_id, signedIn.user.user_id);
+  saved.set(key, 'batch:run-1');
+  await openRun({ ...run, review: null, selected: [], eligible: [] }, saved);
+  const invalidate = jest.spyOn(api, 'invalidateApproval').mockResolvedValue(undefined);
+  const read = jest.mocked(api.getApproval).mockResolvedValue({ ...batchDraft, submission_code_active: true });
+  await press('Recover submission');
+  await screen.findByText(/Decision not confirmed/);
+  expect(read).toHaveBeenCalledWith(target);
+  expect(screen.queryByRole('button', { name: 'Submit batch' })).toBeNull();
+
+  read.mockClear();
+  await press('Abandon submission');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/still active/);
+  expect(read).toHaveBeenCalledWith(target);
+  expect(saved.get(key)).toBe('batch:run-1');
+  expect(screen.getByRole('button', { name: 'Abandon submission' })).toBeEnabled();
+
+  read.mockClear().mockResolvedValue({ ...batchDraft, submission_code_active: false });
+  await press('Abandon submission');
+  await screen.findByText('No eligible boletos are due this week.');
+  expect(read).toHaveBeenCalledWith(target);
+  expect(saved.size).toBe(0);
+  expect(screen.queryByText('Recover submission')).toBeNull();
+  expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+  expect(invalidate).not.toHaveBeenCalled();
+  expect(api.confirmApproval).not.toHaveBeenCalled();
+});
+
+test('when confirmation wins, forbidden invalidation locks the workspace but preserves the accepted result', async () => {
+  const { saved } = await interruptSubmission();
+  const invalidate = jest.spyOn(api, 'invalidateApproval').mockRejectedValueOnce(new api.ApiError(403, 'FORBIDDEN'));
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: null, selected: [], eligible: [] });
+  await press('Abandon submission');
+  expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
+  expect(invalidate).toHaveBeenCalledWith(signedIn.csrf_token, target, otp.challenge_id);
+  expect(screen.queryByRole('tab', { name: 'Weekly' })).toBeNull();
+  expect([...saved.values()]).toEqual([savedSubmission]);
+
+  await press('Try again');
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Weekly' }));
+  await press('Recover submission');
+  expect(await screen.findByText(/Waiting for the designated approver/)).toBeVisible();
+  expect(api.getApproval).toHaveBeenLastCalledWith(target);
+  expect([...saved.values()]).toEqual([savedSubmission]);
+  await press('Done');
+  await screen.findByText('No eligible boletos are due this week.');
+  expect(saved.size).toBe(0);
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
 });
 
 test('abandoning a lost submission releases another batch only after invalidation and a fresh draft read', async () => {

@@ -206,6 +206,7 @@ export type ApprovalItem = {
   rejection_code: string | null;
 };
 export type ApprovalDetail = ApprovalRef & {
+  submission_code_active?: boolean;
   viewer_user_id: string;
   viewer_role: Role;
   viewer_email: string;
@@ -982,7 +983,13 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
 
 export async function getApproval(target: ApprovalRef, signal?: AbortSignal): Promise<ApprovalDetail> {
   const path = approvalPath(target) + (target.kind === 'payment' ? '/approval' : '');
-  return approvalDetail(await request(path, signal), target);
+  const data = await request(path, signal);
+  const detail = approvalDetail(data, target);
+  if (detail.status === 'DRAFT') {
+    valid(typeof data.submission_code_active === 'boolean');
+    detail.submission_code_active = data.submission_code_active;
+  }
+  return detail;
 }
 
 export async function requestApprovalCode(token: string, detail: ApprovalDetail): Promise<ApprovalCode> {

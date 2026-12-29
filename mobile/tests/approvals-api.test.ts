@@ -26,7 +26,8 @@ const run = {
   total_centavos: '9007199254741000', paid_centavos: null, items: [item, second],
 };
 const owner = { viewer_role: 'operator', viewer_user_id: 'owner-1', viewer_email: common.requester_email };
-const draft = { ...run, ...owner, status: 'DRAFT', items: run.items.map(row => ({ ...row, status: 'DRAFT' })) };
+const draft = { ...run, ...owner, status: 'DRAFT', submission_code_active: false,
+  items: run.items.map(row => ({ ...row, status: 'DRAFT' })) };
 const single = {
   ...common, ...terms, payment_id: payment.id, rail: 'boleto', quote_id: 'quote-1', settlement_date: '2026-12-24',
 };
@@ -109,6 +110,7 @@ test.each([
   { week_start: '2026-12-22' }, { can_retry: true }, { can_retry: 'false' },
   { viewer_role: 'operator' }, { viewer_user_id: '' }, { viewer_email: common.requester_email },
   { ...draft, viewer_email: common.approver_email }, { status: 'DRAFT', items: draft.items },
+  { ...draft, submission_code_active: 'false' }, { ...draft, submission_code_active: undefined },
   { ...draft, items: [draft.items[0], second] }, { ...draft, total_centavos: null },
   { ...draft, items: [{ ...draft.items[0], rejection_code: 'REGISTRY_TIMEOUT' }, draft.items[1]] },
   { ...owner, approval_rule: 'none', approver_email: null },

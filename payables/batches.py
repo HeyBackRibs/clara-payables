@@ -155,14 +155,16 @@ def valid_binding(conn, b, *, before_send=False):
     return count == b["item_count"] and matching
 
 
-def _view(conn, b, enabled, schedule_enabled):
+def _view(conn, b, enabled, schedule_enabled, now):
     members = _members(conn, b)
-    requester, approver, locked = conn.execute(
-        """SELECT u.email,a.email,o.locked_until_sp
+    requester, approver, locked, submission_code_active = conn.execute(
+        """SELECT u.email,a.email,o.locked_until_sp,
+            o.challenge_id IS NOT NULL AND o.user_id=u.user_id
+            AND o.action='submit' AND o.expires_at_sp>%s
         FROM users u LEFT JOIN users a ON a.company_id=u.company_id AND a.user_id=%s
         LEFT JOIN payment_otp o ON o.company_id=u.company_id AND o.batch_id=%s
         WHERE u.company_id=%s AND u.user_id=%s""",
-        (b["approver"], b["batch_id"], b["company_id"], b["requester_user_id"]),
+        (now, b["approver"], b["batch_id"], b["company_id"], b["requester_user_id"]),
     ).fetchone()
     items = []
     paid = 0
@@ -193,7 +195,10 @@ def _view(conn, b, enabled, schedule_enabled):
                 },
             }
         )
-    return {
+    owner = (
+        session["role"] == "operator" and session["user_id"] == b["requester_user_id"]
+    )
+    view = {
         "batch_id": b["batch_id"],
         "status": b["status"],
         "approval_rule": b["rule"],
@@ -203,9 +208,7 @@ def _view(conn, b, enabled, schedule_enabled):
         "is_scheduled": b["is_scheduled"],
         "schedule_enabled": schedule_enabled,
         "schedule_paused": any(bool(q["schedule_paused"]) for q in members),
-        "can_retry": session["role"] == "operator"
-        and session["user_id"] == b["requester_user_id"]
-        and bool(weekly.retry_candidates(conn, b)),
+        "can_retry": owner and bool(weekly.retry_candidates(conn, b)),
         "locked": bool(locked and locked > decision_time()),
         "invalidated": bool(b["authorization_invalidated_at_sp"]),
         "total_centavos": str(b["total_centavos"]) if b["total_centavos"] else None,
@@ -216,6 +219,14 @@ def _view(conn, b, enabled, schedule_enabled):
             for k in ("week_start", "requested_date", "effective_settlement_date")
         },
     }
+    if (
+        owner
+        and b["status"] == "DRAFT"
+        and request.blueprint == "mobile"
+        and request.method == "GET"
+    ):
+        view["submission_code_active"] = submission_code_active
+    return view
 
 
 def check_calendar(conn, b, now, audit):
@@ -875,4 +886,4 @@ def handle(conn, company, bid, op, *, form=None):
         return result
     if op not in ("view", "code"):
         b = lock_batch(conn, company, bid)
-    return {**_view(conn, b, enabled, schedule_enabled), **(result or {})}
+    return {**_view(conn, b, enabled, schedule_enabled, audit["at"]), **(result or {})}

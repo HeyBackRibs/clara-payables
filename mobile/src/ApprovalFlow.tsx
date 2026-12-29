@@ -26,6 +26,9 @@ function decisionKey(user: api.User, workspaceId: string) {
 }
 
 function submission(saved: string) {
+  // Earlier drafts persisted the batch ID alone, never the code or its challenge ID.
+  const previous = /^batch:([\w-][\w.:-]*)$/.exec(saved);
+  if (previous) return { id: previous[1], challenge_id: null };
   const value: unknown = JSON.parse(saved);
   if (!value || typeof value !== 'object' || !('id' in value) || !('challenge_id' in value) ||
       typeof value.id !== 'string' || typeof value.challenge_id !== 'string' ||
@@ -133,10 +136,14 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       if (fresh.viewer_role !== user.role || fresh.viewer_user_id !== user.user_id ||
           fresh.viewer_email !== user.email || expected !== user.email) throw new api.ApiError(403);
       if (abandoned && fresh.status === 'DRAFT' && active()) {
-        if (await store.getItemAsync(key) !== abandoned) throw new TypeError('Submission changed');
-        await store.deleteItemAsync(key);
-        if (active()) onClose();
-        return;
+        if (!submission(abandoned).challenge_id && fresh.submission_code_active !== false) {
+          setError('A submission code is still active. Wait for it to expire, then abandon again.');
+        } else {
+          if (await store.getItemAsync(key) !== abandoned) throw new TypeError('Submission changed');
+          await store.deleteItemAsync(key);
+          if (active()) onClose();
+          return;
+        }
       }
       const cancelable = operator && (['PENDING_APPROVAL', 'SCHEDULED'].includes(fresh.status) ||
         fresh.items.some(item => item.status === 'RETRY_SCHEDULED'));
@@ -168,7 +175,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     const original = submission(saved);
     if (original.id !== target.id) throw new TypeError('Submission changed');
     // This locks the same batch as confirm. Never forget a code that could still win.
-    await api.invalidateApproval(token, target, original.challenge_id);
+    if (original.challenge_id) await api.invalidateApproval(token, target, original.challenge_id);
     if (active()) await reload(saved);
   }
 

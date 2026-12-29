@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import timedelta
 from functools import partial
 from uuid import uuid4
 
@@ -59,6 +60,23 @@ def _code(post, bid):
         "challenge_id": data["challenge_id"],
         "code": data["mock_code"],
     }
+
+
+def test_draft_read_reports_only_submission_code_activity(run, post, mobile_client):
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    draft = mobile_client.get(path).json
+    assert draft["status"] == "DRAFT"
+    assert draft["submission_code_active"] is False
+    otp_fields = {"challenge_id", "mock_code", "code", "code_digest", "expires_at_sp"}
+    assert otp_fields.isdisjoint(draft)
+
+    _code(post, bid)
+    active = mobile_client.get(path).json
+    assert active["submission_code_active"] is True
+    assert active == {**draft, "submission_code_active": True}
+    run.now += timedelta(seconds=120)
+    assert mobile_client.get(path).json == draft
 
 
 @pytest.mark.preflight
@@ -190,7 +208,12 @@ def test_abandon_races_mobile_submission(
         abandoned, submitted = _compete(db, wait_for_blocked, abandon, confirm)
         assert abandoned.json["status"] == "DRAFT"
         _blocked(db, submitted, "STALE_OTP")
-        assert mobile_client.get(path).json["status"] == "DRAFT"
+        repeated = abandon()
+        assert repeated.status_code == 200
+        assert repeated.json == abandoned.json
+        draft = mobile_client.get(path).json
+        assert draft["status"] == "DRAFT"
+        assert draft["submission_code_active"] is False
         _blocked(db, confirm(), "STALE_OTP")
         assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
         _assert_no_dispatch(db)
