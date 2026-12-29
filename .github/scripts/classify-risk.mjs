@@ -39,12 +39,18 @@ const approvedR2 = [
   'payables/templates/pilot.html',
 ];
 
+// Only the offline archive's index, timestamped OMP pages and selection list are prose.
+// The exporter and its redaction rules remain under scripts/ governance.
+const sessionPage = /^docs\/ai-sessions\/\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.html$/;
+
 // The first match decides. Never infer safety from file contents: anything unlisted is R3.
 const rules = [
   ['governance', 'R3', path => /(^|\/)\./.test(path)],
   // Includes variants that tools load, such as AGENTS.override.md and CLAUDE.local.md.
   ['agent-instructions', 'R3', path => /(^|\/)(agents|claude|gemini|skill)([._-][^/]*)?\.md$|(^|\/)codeowners$/i.test(path)],
   ['documentation', 'R0', path => /(^|\/)README\.md$|^(docs|artifacts)\/.+\.md$/.test(path)],
+  ['documentation', 'R0', path => path === 'scripts/public-sessions.txt' ||
+    path === 'docs/ai-sessions/index.html' || sessionPage.test(path)],
   ['governance', 'R3', path => /^scripts\/|^(pyproject\.toml|uv\.lock)$/.test(path)],
   ['database', 'R3', path => /^(sql|fixtures|data)\/|\.sql$/.test(path)],
   ['styling', 'R1', path => /\.css$/.test(path)],
@@ -65,7 +71,7 @@ export function classify(changes, { labels = [], audit = false, unresolved = fal
     const { path, lines, binary } = change;
     const [rule, tier] = binary ? ['binary', 'R3'] : rules.find(([, , matches]) => matches(path));
     total += lines;
-    if (!outsideScope.test(path)) {
+    if (rule !== 'documentation' && !outsideScope.test(path)) {
       implementation += lines;
       count++;
     }
