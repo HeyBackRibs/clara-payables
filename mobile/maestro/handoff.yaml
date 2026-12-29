@@ -56,7 +56,11 @@ appId: dev.clarapayables.demo
       - assertVisible: "^Rejected$"
       - assertVisible: "Rejected without a debit."
       - scrollUntilVisible:
+          element: "Papelaria Demo: Rejected"
+      - scrollUntilVisible:
           element: "Reason: Duplicate"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Rejected"
 - runFlow:
     when:
       true: ${CASE != 'reject'}
@@ -107,6 +111,10 @@ appId: dev.clarapayables.demo
       - assertVisible: "Batch result"
       - assertVisible: "^Settled$"
       - assertVisible: 'Paid before reversals: R\$ 200,00'
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Paid"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
 - runFlow:
     when:
       true: ${CASE == 'refusal'}
@@ -115,7 +123,11 @@ appId: dev.clarapayables.demo
       - assertVisible: "Partially settled"
       - assertVisible: 'Paid before reversals: R\$ 97,90'
       - scrollUntilVisible:
+          element: "Papelaria Demo: Failed"
+      - scrollUntilVisible:
           element: "Reason: Invalid payee data"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
 - runFlow:
     when:
       true: ${CASE == 'timeout'}
@@ -124,6 +136,13 @@ appId: dev.clarapayables.demo
       - assertVisible: "Batch result"
       - assertVisible: "^Processing$"
       - assertVisible: 'Paid before reversals: R\$ 97,90'
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Processing"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
+      - scrollUntilVisible:
+          element: "Batch result"
+          direction: UP
       - assertVisible: "Check status"
 - runFlow:
     when:

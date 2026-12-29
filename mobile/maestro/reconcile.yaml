@@ -6,6 +6,10 @@ appId: dev.clarapayables.demo
 - tapOn: "Check status"
 - assertVisible: "^Settled$"
 - assertVisible: 'Paid before reversals: R\$ 200,00'
+- scrollUntilVisible:
+    element: "Papelaria Demo: Paid"
+- scrollUntilVisible:
+    element: "Embalagens Demo: Paid"
 - tapOn: "Done"
 - assertVisible: "No pending tasks."
 - assertNotVisible: "Recover decision"

@@ -1,6 +1,7 @@
 """Opt-in simulator qualification. Run explicitly with MAESTRO_DEVICE and Metro."""
 
 import os
+import socket
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -105,21 +106,31 @@ def test_web_to_phone(mobile_server, site, db, registry_sends, case):
     path = f"{API}/batches/{bid}"
     _funds(db, 20000)
     assert not registry_sends
-    lost = [f"{path}/confirm", path] if case == "lost" else []
+    dropped = []
+    restarted = False
 
     @app.after_request
     def interrupt(response):
-        if response.status_code == 200:
-            if case == "expired" and request.path == f"{path}/code":
-                site.now += timedelta(seconds=121)
-            # Break the replies only after the real transactions have returned.
-            if lost and request.path == lost[0]:
-                lost.pop(0)
-                return app.response_class(status=503)
+        nonlocal restarted
+        if response.status_code != 200:
+            return response
+        if case == "expired" and request.path == f"{path}/code":
+            site.now += timedelta(seconds=121)
+        if case == "lost" and not restarted:
+            if dropped and request.path == f"{API}/session":
+                restarted = True
+            elif request.path == f"{path}/confirm" or (
+                dropped and request.path == path
+            ):
+                # Close before HTTP headers. The OS may retry a GET on a broken connection.
+                request.environ["werkzeug.socket"].shutdown(socket.SHUT_RDWR)
+                dropped.append(request.method)
         return response
 
     _maestro("handoff", CASE=case)
-    assert not lost
+    if case == "lost":
+        assert restarted and dropped[:2] == ["POST", "GET"]
+        assert dropped.count("POST") == 1
     assert db.execute("SELECT entry_channel FROM payments").fetchall() == [("web",)] * 2
     site.page.goto("/?tab=overview")
     member = site.page.get_by_role("button", name="View batch for Papelaria Demo")
@@ -142,9 +153,9 @@ def test_web_to_phone(mobile_server, site, db, registry_sends, case):
         ).to_be_visible()
         assert receipts == [("submit", "demo-001")]
         assert not registry_sends
-        assert not db.execute(
-            "SELECT FROM ledger_entries WHERE payment_id IS NOT NULL"
-        ).fetchone()
+        assert db.execute(
+            "SELECT count(*) FROM ledger_entries WHERE payment_id IS NOT NULL"
+        ).fetchone() == (0,)
         assert (
             db.execute("SELECT status,rejection_code FROM payments").fetchall()
             == [("REJECTED", "DUPLICATE") if rejected else ("PENDING_APPROVAL", None)]
