@@ -45,12 +45,17 @@ def test_mobile_cancel_competes_with_noon_retry(
     post = partial(mobile_client.post, headers=login(mobile_client))
     bid, unknown, submit, approve = _schedule_three(run, db, post)
     path = f"{API}/batches/{bid}"
+    scheduled = mobile_client.get(path).json
+    assert scheduled["status"] == "SCHEDULED"
     run.fault("bill-2", INTERNAL)
     run.fault(unknown, "REGISTRY_TIMEOUT")
     run.now = run.now.replace(day=24, hour=8)
     worker = partial(run_due, clock=lambda: run.now)
     worker()
+    stale = post(f"{path}/cancel", json={"cancel_scope": scheduled["cancel_scope"]})
+    assert (stale.status_code, stale.json["error"]) == (409, "CANCEL_SCOPE_CHANGED")
     morning = mobile_client.get(path).json
+    assert morning["cancel_scope"] != scheduled["cancel_scope"]
     assert morning["is_scheduled"] and morning["status"] == "PROCESSING"
     assert {i["bill_id"]: i["status"] for i in morning["items"]} == {
         "bill-1": "PAID",
@@ -62,7 +67,9 @@ def test_mobile_cancel_competes_with_noon_retry(
     assert sorted(sends) == [1999, 9790, 10210]
     db.execute("DELETE FROM mock_payment_outcomes WHERE bill_id='bill-2'")
     run.now = run.now.replace(hour=12)
-    cancel = partial(post, f"{path}/cancel", json={})
+    cancel = partial(
+        post, f"{path}/cancel", json={"cancel_scope": morning["cancel_scope"]}
+    )
     first, second = (cancel, worker) if cancel_first else (worker, cancel)
     results = _compete(db, wait_for_blocked, first, second)
     response = results[0 if cancel_first else 1]
@@ -79,6 +86,7 @@ def test_mobile_cancel_competes_with_noon_retry(
     if cancel_first:
         assert response.json == detail
     assert detail["status"] == "PROCESSING"
+    assert "cancel_scope" not in detail
     assert detail["paid_centavos"] == ("10210" if cancel_first else "20000")
     assert {i["bill_id"]: i["status"] for i in detail["items"]} == {
         "bill-1": "PAID",
@@ -123,11 +131,12 @@ def test_mobile_cancel_competes_with_noon_retry(
     assert db.execute(
         """SELECT accepted, rejection_code FROM boundary_audit_logs
            WHERE batch_id=%s AND action='batch_cancel' AND actor_user_id=%s
-           ORDER BY accepted DESC""",
+           ORDER BY accepted DESC, rejection_code DESC""",
         (bid, DEMO_USERS["operator"][0]),
     ).fetchall() == [
         (True, None) if cancel_first else (False, "NOT_CANCELABLE"),
         (False, "NOT_CANCELABLE"),
+        (False, "CANCEL_SCOPE_CHANGED"),
     ]
     claims = [
         (i["bill_id"], False, "ACCEPTED", "CLAIM_ACQUIRED") for i in morning["items"]

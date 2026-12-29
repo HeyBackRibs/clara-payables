@@ -255,8 +255,9 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     const review = await api.retryBatch(token, target.id);
     if (review.week_start !== detail.week_start) throw new TypeError('Unexpected retry week');
     if (!active()) return;
+    // The destination waits for this in-flight acknowledgment, even across backgrounding.
+    onRetry(review);
     if (!unresolved) await acknowledge();
-    if (active()) onRetry(review);
   }
 
   async function check() {
@@ -345,7 +346,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
             <Text style={styles.body}>{detail.status === 'PROCESSING'
               ? 'Cancel all pending noon retries? Other payments will not change.'
               : 'Cancel the entire batch? A new review will be required to pay these boletos.'}</Text>
-            {button('Confirm cancellation', () => decide(() => api.cancelBatch(token, target.id)))}
+            {button('Confirm cancellation', () => decide(() => api.cancelBatch(token, detail)))}
           </> : <>
             <Text style={styles.body}>Choose a reason. Rejection ends this request without a debit.</Text>
             {reasons.map(([reason, label]) => (

@@ -68,7 +68,8 @@ def test_only_mobile_owner_can_submit(run, mobile_client, db, sends, other_opera
         ).fetchall()
         == [("mobile", "mobile")] * 2
     )
-    _denied(*args, "cancel", {}, "batch_cancel")
+    scope = mobile_client.get(path).json["cancel_scope"]
+    _denied(*args, "cancel", {"cancel_scope": scope}, "batch_cancel")
     _denied(*args, "retry", {}, "batch_retry")
     assert sends == []
 

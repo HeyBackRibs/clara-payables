@@ -33,6 +33,7 @@ _ERRORS = {
     **approvals._ERRORS,
     "BATCH_NOT_FOUND": "Batch not found.",
     "NO_RETRYABLE_ITEMS": "No confirmed unpaid items are available to retry.",
+    "CANCEL_SCOPE_CHANGED": "The batch changed. Review the remaining payments before canceling.",
     "RETRY_SELECTION_CHANGED": "Your selection is no longer available. Open Weekly Payment Run and select the items to review.",
     "REVIEW_IN_PROGRESS": "You already have a review for this week. Open Weekly Payment Run to finish it.",
     "REVIEW_REQUIRED": "Review every boleto again before submitting this batch.",
@@ -155,6 +156,23 @@ def valid_binding(conn, b, *, before_send=False):
     return count == b["item_count"] and matching
 
 
+def _cancel_scope(conn, batch, members=None):
+    status = batch["status"]
+    if status in ("PENDING_APPROVAL", "SCHEDULED"):
+        return weekly._digest([batch["batch_id"], status, batch["reviewed_terms_hash"]])
+    if status == "PROCESSING" and batch["is_scheduled"]:
+        if members is None:
+            members = _members(conn, batch)
+        retries = [
+            (row["bill_id"], row["quote_centavos"])
+            for row in members
+            if row["status"] == "RETRY_SCHEDULED"
+        ]
+        if retries:
+            return weekly._digest([batch["batch_id"], status, retries])
+    return None
+
+
 def _view(conn, b, enabled, schedule_enabled, now):
     members = _members(conn, b)
     requester, approver, locked, submission_code_active = conn.execute(
@@ -219,13 +237,11 @@ def _view(conn, b, enabled, schedule_enabled, now):
             for k in ("week_start", "requested_date", "effective_settlement_date")
         },
     }
-    if (
-        owner
-        and b["status"] == "DRAFT"
-        and request.blueprint == "mobile"
-        and request.method == "GET"
-    ):
-        view["submission_code_active"] = submission_code_active
+    if owner and request.blueprint == "mobile" and request.method == "GET":
+        if b["status"] == "DRAFT":
+            view["submission_code_active"] = submission_code_active
+        elif scope := _cancel_scope(conn, b, members):
+            view["cancel_scope"] = scope
     return view
 
 
@@ -751,13 +767,13 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         return None
     require_boleto_request(form)
     action = form.get("action") if op in ("code", "confirm") else op
-    fields = (
-        {"action"}
-        if op == "code"
-        else set()
-        if op == "retry"
-        else approvals._FIELDS[op]
-    )
+    mobile_cancel = request.blueprint == "mobile" and op == "cancel"
+    if mobile_cancel:
+        fields = {"cancel_scope"}
+    elif op == "code":
+        fields = {"action"}
+    else:
+        fields = set() if op == "retry" else approvals._FIELDS[op]
     if form.keys() & {
         "amount_centavos",
         "total_centavos",
@@ -785,6 +801,13 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         raise DecisionError("FORBIDDEN", 403)
     if op in ("reassign", "reset") and role != "admin":
         raise DecisionError("FORBIDDEN", 403)
+    if mobile_cancel:
+        # Morning release can turn a whole-batch cancellation into a subset of retries.
+        scope = _cancel_scope(conn, b)
+        if not scope:
+            raise DecisionError("NOT_CANCELABLE")
+        if form["cancel_scope"] != scope:
+            raise DecisionError("CANCEL_SCOPE_CHANGED")
     if op == "retry":
         return weekly.retry(conn, b, audit)
     if op in ("code", "confirm"):

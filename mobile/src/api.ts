@@ -206,8 +206,9 @@ export type ApprovalItem = {
   status: string;
   rejection_code: string | null;
 };
-export type ApprovalDetail = ApprovalRef & {
-  submission_code_active?: boolean;
+ export type ApprovalDetail = ApprovalRef & {
+   submission_code_active?: boolean;
+   cancel_scope?: string;
   viewer_user_id: string;
   viewer_role: Role;
   viewer_email: string;
@@ -994,6 +995,17 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   return { ...common, week_start, can_retry, quote_id: null, status, total_centavos, paid_centavos, items };
 }
 
+function canCancelBatch(detail: ApprovalDetail) {
+  return detail.kind === 'batch' && detail.viewer_role === 'operator' && detail.viewer_email === detail.requester_email &&
+    (detail.status === 'PENDING_APPROVAL' || detail.status === 'SCHEDULED' ||
+      (detail.status === 'PROCESSING' && detail.is_scheduled && detail.items.some(item => item.status === 'RETRY_SCHEDULED')));
+}
+
+function cancelScope(value: unknown): string {
+  valid(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+  return value;
+}
+
 export async function getApproval(target: ApprovalRef, signal?: AbortSignal): Promise<ApprovalDetail> {
   const path = approvalPath(target) + (target.kind === 'payment' ? '/approval' : '');
   const data = await request(path, signal);
@@ -1002,6 +1014,7 @@ export async function getApproval(target: ApprovalRef, signal?: AbortSignal): Pr
     valid(typeof data.submission_code_active === 'boolean');
     detail.submission_code_active = data.submission_code_active;
   }
+  if (canCancelBatch(detail)) detail.cancel_scope = cancelScope(data.cancel_scope);
   return detail;
 }
 
@@ -1052,10 +1065,23 @@ export async function reconcileApproval(token: string, target: ApprovalRef): Pro
   await approvalCommand(token, target, 'reconcile');
 }
 
-export async function cancelBatch(token: string, id: string): Promise<void> {
-  const data = await request(`/batches/${identifier(id)}/cancel`, undefined, token);
-  const detail = approvalDetail(data, { kind: 'batch', id });
-  valid(detail.viewer_role === 'operator' && detail.items.some(item => item.status === 'CANCELED'));
+export async function cancelBatch(token: string, detail: ApprovalDetail): Promise<void> {
+  valid(canCancelBatch(detail));
+  const data = await request(`${approvalPath(detail)}/cancel`, undefined, token, {
+    cancel_scope: cancelScope(detail.cancel_scope),
+  });
+  const result = approvalDetail(data, detail);
+  const retries = detail.status === 'PROCESSING';
+  valid(result.viewer_role === 'operator' && result.viewer_user_id === detail.viewer_user_id &&
+    result.viewer_email === detail.viewer_email && result.items.length === detail.items.length &&
+    (retries ? ['PROCESSING', 'PARTIALLY_SETTLED', 'FAILED'].includes(result.status) : result.status === 'CANCELED'));
+  const reviewed = new Map(detail.items.map(item => [item.id, item]));
+  for (const item of result.items) {
+    const before = reviewed.get(item.id);
+    valid(before && before.amount_centavos === item.amount_centavos);
+    const canceled = !retries || before.status === 'RETRY_SCHEDULED' || before.status === 'CANCELED';
+    valid((item.status === 'CANCELED') === canceled);
+  }
 }
 
 export async function retryBatch(token: string, id: string): Promise<{ week_start: string; batch_id: string }> {

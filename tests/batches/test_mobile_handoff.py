@@ -326,7 +326,7 @@ def test_only_assigned_signer_can_decide_boleto_batch(run, mobile, db, sends):
     for operation, body in (
         ("code", {"action": "submit"}),
         ("confirm", {**form, "action": "submit"}),
-        ("cancel", {}),
+        ("cancel", {"cancel_scope": "0" * 64}),
         ("retry", {}),
     ):
         denied = client.post(f"{path}/{operation}", headers=headers, json=body)

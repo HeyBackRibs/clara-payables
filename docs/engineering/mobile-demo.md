@@ -39,7 +39,8 @@ Use existing decision locks, receipts and reservation transactions. Only the win
 ### Weekly runs on mobile
 
 - **Operator:** `GET /weekly?week_start=…` returns the week containing the chosen date (default: today in São Paulo), eligible bills, exclusions, flags, the current selection and saved review. `POST /weekly/review {request_id,week_start,bill_id,requested_date,prior_batch_id?,new_run?}` takes a Monday and a list of unique internal bill IDs. The receipt includes `action:"review"`, `applied:true`, `request_id`, `batch_id` and `week_start`. Reload the same week and check its batch ID. A stale or incomplete review cannot authorize a payment.
-- **Requester only:** use `/batches/{id}/code` and `/confirm` with `action:"submit"` instead of `approve`. Abandon a draft code with `/invalidate`. Use `/cancel {}` for pending requests, schedules or remaining noon retries and `/retry {}` to open a fresh draft for eligible definitive failures. Review again before submitting. Narrow a retry by selecting fewer failed items, or send `new_run:"yes"` to start a separate run.
+- **Requester only:** use `/batches/{id}/code` and `/confirm` with `action:"submit"` instead of `approve`. Abandon a draft code with `/invalidate`. Use `/retry {}` to open a fresh draft for eligible definitive failures. Review again before submitting. Narrow a retry by selecting fewer failed items, or send `new_run:"yes"` to start a separate run.
+- **Cancellation:** the requester's `GET /batches/{id}` returns `cancel_scope` only for a cancelable batch. Echo it in `/cancel {cancel_scope}`. Under the batch lock, require the same state and reviewed terms or the same remaining noon retry IDs and amounts. If the scope changed, refresh and confirm again. The reference does not grant permission.
 - New members created at submission take the submitting client’s origin. Existing drafts keep their original channel. Approval never changes the entry channel.
 
 ### Individual approval and recovery

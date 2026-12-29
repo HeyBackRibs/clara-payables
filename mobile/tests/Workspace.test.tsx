@@ -772,6 +772,7 @@ const previousRun = {
   eligible: [{ ...run.eligible[0], due_date: '2026-12-14' }],
 };
 const batchDraft = { ...pending, ...operatorView, status: 'DRAFT', items: [{ ...pending.items[0], status: 'DRAFT' }] };
+const requesterPending = { ...pending, ...operatorView, cancel_scope: 'a'.repeat(64) };
 const savedSubmission = JSON.stringify({ id: target.id, challenge_id: otp.challenge_id });
 
 async function openRun(data: api.WeeklyData | typeof api.getWeekly = run, saved = mockPendingStore()) {
@@ -924,7 +925,7 @@ test('an interrupted submission recovers the operator result without replaying o
   const { saved, changeState } = await interruptSubmission();
   await changeState('background');
   jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: null, selected: [], eligible: [] });
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockResolvedValue(requesterPending);
   await changeState('active');
   await press('Recover submission');
   expect(await screen.findByText(/Waiting for the designated approver/)).toBeVisible();
@@ -945,7 +946,7 @@ test('a newly reviewed batch with lost confirmation and status resumes directly 
   await fireEvent.press(await screen.findByRole('checkbox', { name: 'Select all eligible boletos' }));
   await press('Review');
   await loseConfirmation();
-  jest.mocked(api.getApproval).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(requesterPending);
   await press('Confirm');
   await screen.findByText('Status unknown');
   await changeState('background');
@@ -994,7 +995,7 @@ test('a pre-update submission without a challenge ID can be abandoned only after
 test('when confirmation wins, forbidden invalidation locks the workspace but preserves the accepted result', async () => {
   const { saved } = await interruptSubmission();
   const invalidate = jest.spyOn(api, 'invalidateApproval').mockRejectedValueOnce(new api.ApiError(403, 'FORBIDDEN'));
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockResolvedValue(requesterPending);
   jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: null, selected: [], eligible: [] });
   await press('Abandon submission');
   expect(await screen.findByText('Your session changed. Check access again.')).toBeVisible();
@@ -1040,7 +1041,7 @@ test('abandoning a lost submission releases another batch only after invalidatio
 
   const other = { ...target, id: 'run-2' };
   jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: { ...run.review!, batch_id: other.id } });
-  read.mockResolvedValueOnce({ ...batchDraft, ...other }).mockResolvedValue({ ...pending, ...operatorView, ...other });
+  read.mockResolvedValueOnce({ ...batchDraft, ...other }).mockResolvedValue({ ...requesterPending, ...other });
   jest.mocked(api.requestApprovalCode).mockResolvedValue({ ...otp, challenge_id: 'challenge-2' });
   await press('Refresh');
   await press('View batch');
@@ -1062,7 +1063,7 @@ test('a lost status read after invalidation preserves recovery until the operato
   await press('Close');
   await press('Recover submission');
   await screen.findByText(/Decision not confirmed/);
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockResolvedValue(requesterPending);
   await press('Abandon submission');
   await screen.findByText(/Waiting for the designated approver/);
   expect([...saved.values()]).toEqual([savedSubmission]);
@@ -1072,11 +1073,38 @@ test('a lost status read after invalidation preserves recovery until the operato
   expect(saved.size).toBe(0);
 });
 
+test('Done releases the saved submission of a superseded unsubmitted review for the next draft', async () => {
+  const saved = mockPendingStore();
+  const key = pendingKey('batch', run.workspace_id, signedIn.user.user_id);
+  saved.set(key, savedSubmission);
+  const next = { ...target, id: 'run-2' };
+  await openRun({ ...run, review: { ...run.review!, batch_id: next.id } }, saved);
+  jest.mocked(api.getApproval)
+    .mockResolvedValueOnce({ ...batchDraft, status: 'CANCELED', items: [{ ...batchDraft.items[0], status: 'CANCELED' }] })
+    .mockResolvedValueOnce({ ...batchDraft, ...next })
+    .mockResolvedValue({ ...requesterPending, ...next });
+  await press('Recover submission');
+  expect((await screen.findAllByText('Canceled'))[0]).toBeVisible();
+  expect(api.getApproval).toHaveBeenCalledWith(target);
+  expect(saved.get(key)).toBe(savedSubmission);
+  await press('Done');
+  await press('View batch');
+  expect(saved.has(key)).toBe(false);
+  expect(await screen.findByText('Batch ID: run-2')).toBeVisible();
+  jest.mocked(api.requestApprovalCode).mockResolvedValue({ ...otp, challenge_id: 'challenge-2' });
+  await press('Submit batch');
+  await press('Use mock code');
+  await press('Confirm');
+  await screen.findByText(/Waiting for the designated approver/);
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+  expect(api.confirmApproval).toHaveBeenCalledWith(signedIn.csrf_token, next, 'challenge-2', otp.mock_code, 'submit');
+});
+
 test('Done acknowledges a recovered submission but keeps an uncertain cancellation of the same batch', async () => {
   const { saved } = await interruptSubmission();
   const other = { ...target, id: 'run-2' };
   jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: { ...run.review!, batch_id: other.id } });
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockResolvedValue(requesterPending);
   const cancel = jest.spyOn(api, 'cancelBatch').mockRejectedValue(new Error('response lost'));
   await press('Close');
   await press('Recover submission');
@@ -1093,7 +1121,7 @@ test('Done acknowledges a recovered submission but keeps an uncertain cancellati
   expect(api.confirmApproval).toHaveBeenCalledTimes(1);
 
   jest.mocked(api.getApproval).mockResolvedValueOnce({ ...batchDraft, ...other })
-    .mockResolvedValue({ ...pending, ...operatorView, ...other });
+    .mockResolvedValue({ ...requesterPending, ...other });
   jest.mocked(api.requestApprovalCode).mockResolvedValue({ ...otp, challenge_id: 'challenge-2' });
   await press('View batch');
   await press('Submit batch');
@@ -1102,7 +1130,7 @@ test('Done acknowledges a recovered submission but keeps an uncertain cancellati
   await screen.findByText(/Waiting for the designated approver/);
   expect(api.confirmApproval).toHaveBeenCalledTimes(2);
   expect(api.confirmApproval).toHaveBeenLastCalledWith(signedIn.csrf_token, other, 'challenge-2', otp.mock_code, 'submit');
-  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, target.id]]);
+  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, requesterPending]]);
   expect(saved.get(cancelKey)).toBe('batch:run-1');
 });
 
@@ -1111,7 +1139,7 @@ test('a lost cancellation stays separate from a lost submission until the cancel
   await press('Close');
   await screen.findByText('Recover submission');
   const other = { ...batchDraft, id: 'earlier', is_scheduled: true, schedule_enabled: true, status: 'SCHEDULED',
-    items: [{ ...batchDraft.items[0], status: 'SCHEDULED' }] };
+    cancel_scope: 'b'.repeat(64), items: [{ ...batchDraft.items[0], status: 'SCHEDULED' }] };
   jest.spyOn(api, 'searchPayments').mockResolvedValue({ ...searchData, payments: [{
     ...draft, batch_id: other.id, draft_id: 'member', requester_user_id: signedIn.user.user_id,
     payee_document: '123', designated_approver_id: signer.user.user_id, is_scheduled: true, has_quote: true,
@@ -1134,12 +1162,12 @@ test('a lost cancellation stays separate from a lost submission until the cancel
   expect(await screen.findByText(/Decision not confirmed/)).toBeVisible();
   expect(screen.getByText(/Scheduled for 08:00/)).toBeVisible();
   expect([...saved.values()]).toEqual([savedSubmission, 'batch:earlier']);
-  jest.mocked(api.getApproval).mockResolvedValueOnce({ ...other, status: 'CANCELED',
+  jest.mocked(api.getApproval).mockResolvedValueOnce({ ...other, cancel_scope: undefined, status: 'CANCELED',
     items: [{ ...other.items[0], status: 'CANCELED' }] }).mockResolvedValue(batchDraft);
   await press('Check status');
   expect((await screen.findAllByText('Canceled'))[0]).toBeVisible();
   expect([...saved.values()]).toEqual([savedSubmission, 'batch:earlier']);
-  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, other.id]]);
+  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, other]]);
   await press('Done');
   await screen.findByTestId('payment-search');
   expect([...saved.values()]).toEqual([savedSubmission]);
@@ -1152,7 +1180,7 @@ test('a lost cancellation stays separate from a lost submission until the cancel
 
 test('a requester must confirm cancellation separately and cannot cancel by closing the dialog', async () => {
   await openRun();
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  jest.mocked(api.getApproval).mockResolvedValue(requesterPending);
   const cancel = jest.spyOn(api, 'cancelBatch').mockResolvedValue(undefined);
   await press('View batch');
   await press('Cancel batch');
@@ -1163,22 +1191,23 @@ test('a requester must confirm cancellation separately and cannot cancel by clos
     items: [{ ...pending.items[0], status: 'CANCELED' }] });
   await press('Confirm cancellation');
   expect(await screen.findByText('Batch result')).toBeVisible();
-  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, target.id]]);
+  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, requesterPending]]);
   expect(api.confirmApproval).not.toHaveBeenCalled();
 });
 
 test('cancel retries confirms only the pending noon amount, excluding paid and unresolved boletos', async () => {
   await openRun();
   const item = pending.items[0];
-  jest.mocked(api.getApproval).mockResolvedValue({
+  const processing = {
     ...pending, ...operatorView, status: 'PROCESSING', is_scheduled: true, schedule_enabled: true,
-    total_centavos: '30210', paid_centavos: '10210',
+    cancel_scope: 'c'.repeat(64), total_centavos: '30210', paid_centavos: '10210',
     items: [
       { ...item, status: 'PAID' },
       { ...item, id: 'bill-2', status: 'PROCESSING' },
       { ...item, id: 'bill-3', status: 'RETRY_SCHEDULED', principal_centavos: '9581', amount_centavos: '9790' },
     ],
-  });
+  };
+  jest.mocked(api.getApproval).mockResolvedValue(processing);
   const cancel = jest.spyOn(api, 'cancelBatch').mockResolvedValue(undefined);
   await press('View batch');
   await press('Cancel retries');
@@ -1188,22 +1217,67 @@ test('cancel retries confirms only the pending noon amount, excluding paid and u
   expect(screen.queryByText('R$ 302,10')).toBeNull();
   expect(cancel).not.toHaveBeenCalled();
   await press('Confirm cancellation');
-  await waitFor(() => expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, target.id]]));
+  await waitFor(() => expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, processing]]));
   expect(api.confirmApproval).not.toHaveBeenCalled();
+});
+
+const failedRun = { ...pending, ...operatorView, week_start: previousRun.week_start, status: 'FAILED', can_retry: true,
+  items: [{ ...pending.items[0], status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA' }] };
+const replacement = { ...previousRun, review: {
+  ...run.review!, batch_id: 'new-batch', retry_of_batch_id: target.id, retry_eligible_ids: ['bill-1'],
+} };
+
+test('a retry from Payments survives backgrounding during acknowledgment of the previous week’s failed batch', async () => {
+  const saved = mockPendingStore();
+  const key = pendingKey('batch', run.workspace_id, signedIn.user.user_id);
+  saved.set(key, savedSubmission);
+  const gate = Promise.withResolvers<void>();
+  const changeState = watchAppState();
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
+  jest.spyOn(api, 'getDashboard').mockResolvedValue(overview);
+  jest.spyOn(api, 'searchPayments').mockResolvedValue({ ...searchData, payments: [{
+    ...draft, batch_id: target.id, draft_id: 'member', requester_user_id: signedIn.user.user_id,
+    payee_document: '123', designated_approver_id: signer.user.user_id, is_scheduled: false, has_quote: true,
+    source: 'typed', entry_channel: 'web', status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA',
+    effective_settlement_date: failedRun.effective_settlement_date,
+  }] });
+  const week_start = previousRun.week_start;
+  const read = jest.spyOn(api, 'getWeekly').mockImplementation(async week => week === week_start ? replacement : run);
+  jest.spyOn(api, 'getApproval').mockResolvedValueOnce(failedRun)
+    .mockResolvedValue({ ...batchDraft, week_start, id: 'new-batch' });
+  const retry = jest.spyOn(api, 'retryBatch').mockResolvedValue({ batch_id: 'new-batch', week_start });
+  await open();
+  await fireEvent.press(await screen.findByRole('tab', { name: 'Payments' }));
+  await fireEvent.press(await screen.findByRole('button', { name: /^Previous recipient,/ }));
+  await press('View batch');
+  jest.mocked(SecureStore.deleteItemAsync).mockImplementationOnce(async storageKey => {
+    await gate.promise;
+    saved.delete(storageKey);
+  });
+  await press('Review failed items');
+  await waitFor(() => expect(SecureStore.deleteItemAsync).toHaveBeenCalledWith(key));
+  expect(saved.get(key)).toBe(savedSubmission);
+  await changeState('background');
+  await act(async () => gate.resolve());
+  expect(saved.has(key)).toBe(false);
+  await changeState('active');
+  expect(await screen.findByText(/Retry only failed items from batch run-1/)).toBeVisible();
+  expect(read).toHaveBeenLastCalledWith(week_start, expect.anything());
+  expect(screen.getByText('Due 14/12/2026 – 20/12/2026')).toBeVisible();
+  await press('View batch');
+  expect(await screen.findByText('Batch ID: new-batch')).toBeVisible();
+  expect(api.getApproval).toHaveBeenLastCalledWith({ kind: 'batch', id: 'new-batch' });
+  expect(retry.mock.calls).toEqual([[signedIn.csrf_token, target.id]]);
 });
 
 test('resuming during a retry reloads the previous week’s replacement review without replaying the retry', async () => {
   const week_start = previousRun.week_start;
   const { changeState } = await openRun(async week => week === week_start ? previousRun : { ...run, review: null, selected: [] });
   await press('Previous week');
-  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView, week_start, status: 'FAILED', can_retry: true,
-    items: [{ ...pending.items[0], status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA' }] });
+  jest.mocked(api.getApproval).mockResolvedValue(failedRun);
   const retry = jest.spyOn(api, 'retryBatch').mockResolvedValue({ batch_id: 'new-batch', week_start });
   await press('View batch');
   const delayed = Promise.withResolvers<api.WeeklyData>();
-  const replacement = { ...previousRun, review: {
-    ...run.review!, batch_id: 'new-batch', retry_of_batch_id: target.id, retry_eligible_ids: ['bill-1'],
-  } };
   const read = jest.mocked(api.getWeekly).mockClear().mockReturnValueOnce(delayed.promise)
     .mockImplementation(async week => week === week_start ? replacement : run);
   await press('Review failed items');

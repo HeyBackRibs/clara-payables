@@ -26,6 +26,12 @@ const run = {
   total_centavos: '9007199254741000', paid_centavos: null, items: [item, second],
 };
 const owner = { viewer_role: 'operator', viewer_user_id: 'owner-1', viewer_email: common.requester_email };
+const cancel_scope = 'a1'.repeat(32);
+const pending = { ...run, ...owner, cancel_scope };
+const scheduled = { ...pending, status: 'SCHEDULED', items: run.items.map(row => ({ ...row, status: 'SCHEDULED' })) };
+const processing = { ...pending, status: 'PROCESSING',
+  items: [{ ...item, status: 'FAILED' }, { ...second, status: 'RETRY_SCHEDULED' }] };
+const canceled = { ...run, ...owner, status: 'CANCELED', items: run.items.map(row => ({ ...row, status: 'CANCELED' })) };
 const draft = { ...run, ...owner, status: 'DRAFT', submission_code_active: false,
   items: run.items.map(row => ({ ...row, status: 'DRAFT' })) };
 const single = {
@@ -263,7 +269,7 @@ test.each([
 });
 
 test.each([
-  { ...run, ...owner }, { ...draft, execution_enabled: false }, { ...draft, schedule_enabled: false },
+  pending, { ...draft, execution_enabled: false }, { ...draft, schedule_enabled: false },
   { ...draft, schedule_paused: true }, { ...draft, invalidated: true }, { ...draft, locked: true },
 ])('does not request a code on unavailable owner reviews: $status', async review => {
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(review));
@@ -271,30 +277,79 @@ test.each([
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-test('owner cancellation and failed-item retry send no client selections or payment instructions', async () => {
+test.each([pending, scheduled, processing])('requires a lowercase digest on owner $status reviews', async review => {
+  const fetch = jest.spyOn(globalThis, 'fetch');
+  for (const invalid of [undefined, null, 123, 'f'.repeat(63), 'g'.repeat(64), cancel_scope.toUpperCase()]) {
+    fetch.mockResolvedValueOnce(json({ ...review, cancel_scope: invalid }));
+    await expect(getApproval(batch)).rejects.toThrow(TypeError);
+  }
+});
+
+test.each([run, draft, { ...processing, is_scheduled: false },
+  { ...processing, items: processing.items.map(row => ({ ...row, status: 'FAILED' })) },
+])('does not accept cancellation on a $viewer_role $status review without eligible work', async review => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...review, cancel_scope }));
+  const detail = await getApproval(batch);
+  expect(detail.cancel_scope).toBeUndefined();
+  await expect(cancelBatch('token', { ...detail, cancel_scope })).rejects.toThrow(TypeError);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test.each([pending, scheduled])('sends only the reviewed scope to cancel the entire $status batch', async review => {
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(review)).mockResolvedValueOnce(json(canceled));
+  const detail = await getApproval(batch);
+  await expect(cancelBatch('csrf', { ...detail, cancel_scope: undefined })).rejects.toThrow(TypeError);
+  await expect(cancelBatch('csrf', { ...detail, id: '../other' })).rejects.toThrow(TypeError);
+  await cancelBatch('csrf', detail);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenLastCalledWith(`${base}/batches/${batch.id}/cancel`, expect.objectContaining({
+    method: 'POST', credentials: 'include', body: JSON.stringify({ cancel_scope }),
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf' },
+  }));
+});
+
+test.each([
+  { batch_id: 'another' }, { viewer_user_id: 'other' }, { status: 'PROCESSING' },
+  { items: [canceled.items[0], second] },
+  { items: [canceled.items[0], { ...canceled.items[1], bill_id: 'different' }] },
+])('rejects mismatched whole-batch cancellation results: %j', async change => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(pending)).mockResolvedValueOnce(json({ ...canceled, ...change }));
+  await expect(cancelBatch('csrf', await getApproval(batch))).rejects.toThrow(TypeError);
+});
+
+test('accepts canceled retries alongside an earlier cancellation regardless of member order', async () => {
+  const review = { ...processing, items: [canceled.items[0], processing.items[1]] };
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(review))
+    .mockResolvedValueOnce(json({ ...canceled, status: 'FAILED', items: [...canceled.items].reverse() }));
+  await cancelBatch('csrf', await getApproval(batch));
+});
+
+test.each([
+  [canceled.items[0], processing.items[1]], canceled.items,
+])('rejects cancellation of the wrong or additional retry members: %j', async (first, last) => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(processing))
+    .mockResolvedValueOnce(json({ ...canceled, status: 'FAILED', items: [first, last] }));
+  await expect(cancelBatch('csrf', await getApproval(batch))).rejects.toThrow(TypeError);
+});
+
+test('failed-item retry sends no client selections or payment instructions', async () => {
   const failed = {
     ...run, ...owner, status: 'PARTIALLY_SETTLED', paid_centavos: item.amount_centavos, can_retry: true,
     items: [{ ...item, status: 'PAID' }, { ...second, status: 'FAILED', rejection_code: 'INVALID_PAYEE_DATA' }],
   };
   const retry = { week_start: run.week_start, batch_id: 'retry-2' };
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(failed))
-    .mockResolvedValueOnce(json({ ...retry, status: 'DRAFT', internal: true }))
-    .mockResolvedValueOnce(json({ ...run, ...owner, batch_id: retry.batch_id, status: 'CANCELED',
-      items: run.items.map(row => ({ ...row, status: 'CANCELED' })) }));
+    .mockResolvedValueOnce(json({ ...retry, status: 'DRAFT', internal: true }));
   await expect(getApproval(batch)).resolves.toMatchObject({ can_retry: true });
   await expect(retryBatch('csrf', batch.id)).resolves.toEqual(retry);
-  await cancelBatch('csrf', retry.batch_id);
-  const emptyPost = expect.objectContaining({ method: 'POST', body: '{}', credentials: 'include' });
   expect(fetch.mock.calls.slice(1)).toEqual([
-    [`${base}/batches/${batch.id}/retry`, emptyPost], [`${base}/batches/${retry.batch_id}/cancel`, emptyPost],
+    [`${base}/batches/${batch.id}/retry`, expect.objectContaining({ method: 'POST', body: '{}', credentials: 'include' })],
   ]);
 });
 
-test('rejects unrelated cancellation and retry responses', async () => {
-  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ ...run, ...owner }))
-    .mockResolvedValueOnce(json(draft)).mockResolvedValueOnce(json({ ...draft, batch_id: '../other' }))
-    .mockResolvedValueOnce(json({ ...run, batch_id: 'other' }));
-  await expect(cancelBatch('token', batch.id)).rejects.toThrow(TypeError);
+test('rejects unrelated retry responses', async () => {
+  jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(draft))
+    .mockResolvedValueOnce(json({ ...draft, batch_id: '../other' })).mockResolvedValueOnce(json({ ...run, batch_id: 'other' }));
   for (let i = 0; i < 3; i++) await expect(retryBatch('token', batch.id)).rejects.toThrow(TypeError);
 });
 
@@ -304,7 +359,6 @@ test('blocks invalid paths and challenges before sending', async () => {
   await expect(confirmApproval('token', payment, '', '12345')).rejects.toThrow(TypeError);
   await expect(confirmApproval('token', payment, otp.challenge_id, '1234')).rejects.toThrow(TypeError);
   await expect(confirmApproval('token', payment, otp.challenge_id, '12345', 'submit')).rejects.toThrow(TypeError);
-  await expect(cancelBatch('token', '../other')).rejects.toThrow(TypeError);
   await expect(retryBatch('token', '../other')).rejects.toThrow(TypeError);
   expect(fetch).not.toHaveBeenCalled();
 });

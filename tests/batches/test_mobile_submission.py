@@ -31,8 +31,10 @@ def _selection():
     }
 
 
-def _review(post):
+def _review(post, *, prior=None):
     body = _selection()
+    if prior:
+        body["prior_batch_id"] = prior
     response = post(REVIEW, json=body)
     assert response.status_code == 200, response.text
     bid = response.json["batch_id"]
@@ -324,6 +326,10 @@ def test_change_after_mobile_submission_code_blocks_confirmation(
     form = _code(post, bid)
     db.execute(change)
     db.commit()
+    _assert_submission_refused(post, db, sends, bid, form, error)
+
+
+def _assert_submission_refused(post, db, sends, bid, form, error):
     _blocked(db, post(f"{API}/batches/{bid}/confirm", json=form), error)
     assert db.execute(
         """SELECT actor_user_id, accepted, rejection_code FROM boundary_audit_logs
@@ -333,6 +339,42 @@ def test_change_after_mobile_submission_code_blocks_confirmation(
     assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
     _assert_no_dispatch(db)
     assert not sends
+
+
+def test_same_total_rate_change_requires_new_mobile_review(
+    run, post, mobile_client, db, sends
+):
+    run.policy("none")
+    db.execute("""
+        UPDATE bills SET late_terms_verified=true, fine_ppm=20000, daily_interest_ppm=300
+        WHERE bill_id='bill-1'
+    """)
+    db.commit()
+    bid = _review(post)
+    form = _code(post, bid)
+    db.execute("UPDATE bills SET daily_interest_ppm=301 WHERE bill_id='bill-1'")
+    db.commit()
+    _assert_submission_refused(post, db, sends, bid, form, "AMOUNT_CHANGED")
+    assert db.execute(
+        """SELECT DISTINCT daily_interest_ppm, quote_centavos FROM registry_quotes
+           WHERE batch_id=%s AND bill_id='bill-1' ORDER BY daily_interest_ppm""",
+        (bid,),
+    ).fetchall() == [(300, 10210), (301, 10210)]
+
+    fresh = _review(post, prior=bid)
+    old = mobile_client.get(f"{API}/batches/{bid}").json
+    assert old["status"] == "CANCELED"
+    assert [item["status"] for item in old["items"]] == ["CANCELED"] * 2
+    confirm = f"{API}/batches/{fresh}/confirm"
+    submit = _code(post, fresh)
+    result = post(confirm, json=submit).json
+    assert (result["status"], result["paid_centavos"]) == ("SETTLED", "20000")
+    assert post(confirm, json=submit).json == result
+    assert db.execute(
+        "SELECT batch_id, action, challenge_id::text FROM authorization_receipts"
+    ).fetchall() == [(fresh, "submit", submit["challenge_id"])]
+    _completed(db, fresh, "SETTLED", 2, 20000)
+    assert sends == [10210, 9790]
 
 
 @pytest.mark.parametrize("op", ["code", "confirm"])
@@ -378,7 +420,7 @@ def test_future_mobile_submission_requires_scheduling(run, post, db, sends, op):
 
 
 @pytest.mark.parametrize("scheduled", [False, True])
-def test_owner_cancels_before_release(run, post, db, sends, scheduled):
+def test_owner_cancels_before_release(run, post, mobile_client, db, sends, scheduled):
     if scheduled:
         run.now = run.now.replace(day=23)
         db.execute("""
@@ -391,7 +433,15 @@ def test_owner_cancels_before_release(run, post, db, sends, scheduled):
     result = post(f"{path}/confirm", json=_code(post, bid)).json
     assert result["status"] == ("SCHEDULED" if scheduled else "PENDING_APPROVAL")
     assert result["is_scheduled"] is scheduled
-    assert post(f"{path}/cancel", json={}).json["status"] == "CANCELED"
+    assert "cancel_scope" not in result
+    detail = mobile_client.get(path).json
+    missing = post(f"{path}/cancel", json={})
+    assert (missing.status_code, missing.json["error"]) == (400, "INVALID_FORM")
+    mismatch = post(f"{path}/cancel", json={"cancel_scope": "0" * 64})
+    _blocked(db, mismatch, "CANCEL_SCOPE_CHANGED")
+    assert mobile_client.get(path).json == detail
+    canceled = post(f"{path}/cancel", json={"cancel_scope": detail["cancel_scope"]})
+    assert canceled.json["status"] == "CANCELED"
     assert run.client.get(f"/batches/{bid}").json["status"] == "CANCELED"
     assert db.execute("SELECT status FROM payments").fetchall() == [("CANCELED",)] * 2
     _unreserved(db)
