@@ -57,11 +57,15 @@ h3 {font-size:10.15pt; color:var(--ink); font-weight:740; letter-spacing:-.025em
 .start p+p {margin-top:3.8pt;}
 table {margin-top:7pt;border-collapse:collapse;table-layout:fixed;width:100%;font-size:9.18pt;line-height:1.3;}
 table col:nth-child(1) {width:22.5%;}
-table col:nth-child(2) {width:43%;}
-table col:nth-child(3) {width:34.5%;}
-th {text-align:left;font-size:7.65pt;letter-spacing:.065em;color:#38546f;background:var(--fog);padding:4.6pt 6.5pt; }
+table col:nth-child(2) {width:29%;}
+table col:nth-child(3) {width:31%;}
+table col:nth-child(4) {width:17.5%;}
+th {text-align:left;font-size:7.65pt;letter-spacing:.065em;color:#38546f;background:var(--fog);padding:3.4pt 5pt;}
 tbody tr {border-bottom:.65pt solid var(--fine);}
-td {vertical-align:top;padding:5.3pt 6.5pt 5.4pt;}
+td {vertical-align:top;padding:4pt 5pt;}
+th:last-child,td:last-child {text-align:center;}
+th:last-child span {font-size:8pt;letter-spacing:0;text-transform:none;font-weight:540;}
+td:last-child {vertical-align:middle;font-variant-numeric:tabular-nums;letter-spacing:-.025em;}
 td p, td {text-wrap:pretty;}
 td b {font-weight:700;color:var(--green);}
 td:first-child {color:var(--muted);font-size:8.55pt;}
@@ -143,23 +147,26 @@ footer b {color:var(--green);font-weight:720;}
 <p><strong>Day 14 stretch: 3 → 10 → 40 firms.</strong> The busiest three need ~19 days at past rates. Require ≥20 eligible first dispatches per stage, all resolved, ≥95% settled, no duplicate payouts or ledger drift. Seven firms get P0 only.</p>
 </section>
 <table aria-label="Experiments in weeks three through five">
-<colgroup><col><col><col></colgroup>
-<thead><tr><th>Weeks 3–5, after P0</th><th>What changes</th><th>Evidence to expand</th></tr></thead>
+<colgroup><col><col><col><col></colgroup>
+<thead><tr><th>Weeks 3–5, after P0</th><th>What changes</th><th>Evidence to expand</th><th>Share of wallet<br><span>Baseline → Day 90</span></th></tr></thead>
 <tbody>
 <tr>
 <td><strong class="core">Core · 10 firms</strong>File users, no approver<br><span>R$2.29M elsewhere</span></td>
-<td>Submit one schedule. Across Core firms, 92 of 93 weeks with multiple external bills spanned several payment dates.</td>
+<td>Submit one schedule. 92 of 93 multi-bill firm-weeks had ≥2 external payment dates.</td>
 <td><b>≥50%</b> of active firms settle multi-date runs in ≥2 due weeks. <b>&lt;20%</b> require CNAB.</td>
+<td>10.27% → <b>45.06%</b></td>
 </tr>
 <tr>
 <td><strong>Liquidity · 19 firms</strong>No files, 0–1 approver<br><span>R$1.07M elsewhere</span></td>
 <td>Check funds at approval and one day before payment (D−1). Offer Pix QR top-ups.</td>
 <td>Pix covers <b>≥35%</b> of gaps by cutoff (inclusive). Confirm settlement.</td>
+<td>48.23% → <b>61.83%</b></td>
 </tr>
 <tr>
 <td><strong>Governance · 4 firms</strong>Dual approval<br><span>R$471k elsewhere</span></td>
 <td>Test configurable limits and two approvers independent of the initiator.</td>
 <td>Median <b>≤8 business hours</b>. On-time approvals must outnumber misses (appendix §18). No bypasses.</td>
+<td>0.85% → <b>10.51%</b></td>
 </tr>
 </tbody></table>
 <p class="finish"><strong>From Week 6.</strong> Expand passing features if repeat payments shift to Clara at positive unit contribution. If Governance passes, offer opt-in <strong>Pro Preview</strong> with GA terms upfront. Track repeat use and intent to move balances, not sales.</p>
