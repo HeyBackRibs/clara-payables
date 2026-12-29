@@ -8,6 +8,7 @@ import { lookupBoleto, uploadBoleto, type Fields, type Lookup, type SavedDraft, 
 import { BarcodeScanner } from './BarcodeScanner';
 import { barcodeLine } from './boleto';
 import { DueDate } from './DueDate';
+import { checkbox } from './Screen';
 import { brl, colors, space } from './theme';
 
 type Props = {
@@ -182,10 +183,10 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
     );
   }
 
-  function action(label: string, onPress: () => void, primary = false, disabled = false, selected?: boolean) {
+  function action(label: string, onPress: () => void, primary = false, disabled = false) {
     return (
-      <Pressable accessibilityRole="button" accessibilityState={{ selected }} disabled={busy || disabled} onPress={onPress}
-        style={({ pressed }) => [styles.button, primary && styles.primary, selected && styles.selected,
+      <Pressable accessibilityRole="button" disabled={busy || disabled} onPress={onPress}
+        style={({ pressed }) => [styles.button, primary && styles.primary,
           (pressed || busy || disabled) && styles.dim]}>
         <Text style={[styles.action, primary && styles.white]}>{label}</Text>
       </Pressable>
@@ -220,7 +221,7 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
             </View>
           ) : (
             <>
-              <Text style={styles.note}>Check the details before saving. Saving locks them even if you cancel the draft.</Text>
+              <Text style={styles.note}>Saving or reviewing locks these details, even if you cancel the draft.</Text>
               {input('Payee name', name, setName, { maxLength: 160 })}
               {input('CNPJ or CPF', document, setDocument, { autoCapitalize: 'characters' })}
               {!fixed && input('Amount (R$)', amount, setAmount, { keyboardType: 'decimal-pad', placeholder: '0,00' })}
@@ -232,15 +233,15 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
           <Text style={styles.heading}>Principal · {principal ? brl(principal) : '—'}</Text>
         </>
       )}
-      {scheduleEnabled && (
-        <View style={styles.row}>
-          {action('Pay now', () => edit(setSchedule, false), false, false, !scheduled)}
-          {action('Schedule', () => edit(setSchedule, true), false, false, scheduled)}
-        </View>
-      )}
+      {scheduleEnabled && checkbox('Schedule for later', scheduled, () => edit(setSchedule, !scheduled), busy)}
       {scheduled && !busy && <DueDate label="Requested date (São Paulo)" value={requested} onChange={day => edit(setRequested, day)} />}
       {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{error}</Text>}
-      {checked && action(saved ? 'Review' : 'Save & review', () => save(true), true)}
+      {checked && (
+        <>
+          <Text style={styles.note}>You’ll review the total and settlement date before confirming.</Text>
+          {action(scheduled ? 'Review schedule' : 'Pay now', () => save(true), true)}
+        </>
+      )}
       <View style={styles.row}>
         {!saved && checked && action('Save draft', () => save(false))}
         {action(saved ? 'Cancel draft' : 'Discard draft', onCancel)}
@@ -261,7 +262,6 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: colors.border, borderRadius: 8, fontSize: 16 },
   button: { minHeight: 44, flexGrow: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.sm, borderRadius: 10 },
   action: { color: colors.accent, fontSize: 15, fontWeight: '600', textAlign: 'center' },
-  selected: { backgroundColor: colors.blueWash },
   primary: { backgroundColor: colors.accent },
   white: { color: colors.white },
   dim: { opacity: 0.55 },

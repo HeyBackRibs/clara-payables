@@ -62,23 +62,36 @@ async function press(name: string) {
 async function review() {
   await render(<PaymentFlow {...props} />);
   await press('Auto-fill');
-  await press('Save & review');
+  await press('Pay now');
 }
 
-test('saving reviews the checked boleto; only an explicit confirmation submits it for approval', async () => {
+test('one tap on Pay now after Auto-fill reviews the total; only explicit confirmation submits for approval', async () => {
+  const lateQuote = {
+    ...quote, requested_date: '2026-12-28', settlement_date: '2026-12-28', days_late: 4,
+    fine_centavos: '40', interest_centavos: '3', interest_days: 4, quote_centavos: '2042',
+  };
+  const lateChallenge = {
+    ...challenge, ...lateQuote, amount_centavos: lateQuote.quote_centavos, expires_at_sp: '2026-12-28T09:02:00-03:00',
+  };
+  jest.mocked(api.quoteDraft).mockResolvedValueOnce(lateQuote);
+  jest.mocked(api.issueCode).mockResolvedValueOnce(lateChallenge);
   await review();
+  expect(await screen.findByText('Review payment')).toBeVisible();
+  expect(screen.getByText('Pay now · Total requested')).toBeVisible();
+  expect(screen.getByText('R$ 20,42')).toBeVisible();
   expect(api.saveDraft).toHaveBeenCalledWith(props.token, draftId, { ...bill, payment_code, expense_details: 'Supplies' });
   expect(api.quoteDraft).toHaveBeenCalledWith(props.token, draftId, payment_code, { timing: 'now' });
   expect(api.issueCode).not.toHaveBeenCalled();
+  expect(api.confirmPayment).not.toHaveBeenCalled();
   await press('Continue to confirmation');
-  expect(api.issueCode).toHaveBeenCalledWith(props.token, quote);
+  expect(api.issueCode).toHaveBeenCalledWith(props.token, lateQuote);
   await press('Use mock code');
   await fireEvent(screen.getByLabelText('5-digit code'), 'submitEditing');
   expect(api.confirmPayment).not.toHaveBeenCalled();
   await press('Confirm');
   expect(await screen.findByText('Pending approval')).toBeVisible();
   expect(api.confirmPayment).toHaveBeenCalledTimes(1);
-  expect(api.confirmPayment).toHaveBeenCalledWith(props.token, challenge, '01234');
+  expect(api.confirmPayment).toHaveBeenCalledWith(props.token, lateChallenge, '01234');
   await press('Done');
   expect(props.onClose).toHaveBeenCalledTimes(1);
   expect(saved.size).toBe(0);
@@ -165,7 +178,8 @@ test('a creation replay after a lost save reloads the saved terms, not an empty 
   expect(screen.getByText('Supplies')).toBeVisible();
   expect(screen.queryByLabelText('Boleto code')).toBeNull();
   expect(screen.queryByText('Discard draft')).toBeNull();
-  await press('Review');
+  await press('Pay now');
+  expect(await screen.findByText('Review payment')).toBeVisible();
   expect(api.saveDraft).toHaveBeenCalledTimes(1);
   expect(api.confirmPayment).not.toHaveBeenCalled();
 });
