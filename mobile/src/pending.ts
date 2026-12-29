@@ -14,6 +14,10 @@ function keyPart(value: string) {
   return value.replace(/[^a-zA-Z0-9-]/g, char => `_${char.charCodeAt(0).toString(16)}_`);
 }
 
-export function pendingKey(action: 'fund' | 'start' | 'submit' | 'decision', workspaceId: string, userId: string) {
-  return `${action}.${keyPart(origin)}.${workspaceId}.${keyPart(userId)}`;
+export function pendingKey(
+  action: 'fund' | 'ingest' | 'start' | 'submit' | 'decision' | 'review' | 'batch' | 'cancel',
+  workspaceId: string, userId: string, target?: string,
+) {
+  const scope = `${action}.${keyPart(origin)}.${workspaceId}.${keyPart(userId)}`;
+  return target ? `${scope}.${keyPart(target)}` : scope;
 }

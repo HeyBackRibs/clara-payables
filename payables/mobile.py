@@ -3,22 +3,23 @@
 import json
 from contextlib import contextmanager
 from http import HTTPStatus
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from flask import Blueprint, abort, g, request, session
 from psycopg.rows import dict_row
 from werkzeug.datastructures import MultiDict
 from werkzeug.exceptions import HTTPException
 
-from . import access, balances, dashboard, demo
+from . import access, balances, dashboard, demo, weekly
 from .access import COMPANY, csrf_token
 from .db import connect, lock_flags
+from .decisions import DecisionError
 from .seed import DEMO_PASSWORD, DEMO_USERS
 
 _PREFIX = "/api/demo/v1"
 
 
-def _fields() -> MultiDict[str, str]:
+def _fields(*, weekly_review=False) -> MultiDict[str, str]:
     # Keep duplicate fields visible until validation, as on the form endpoints.
     if not request.is_json:
         abort(400, "Send a JSON object.")
@@ -31,15 +32,19 @@ def _fields() -> MultiDict[str, str]:
         if "csrf_token" in data:
             abort(400)
         for key, values in data.lists():
-            if (
-                len(values) != 1
-                or not isinstance(values[0], str)
-                or "\x00" in values[0]
-            ):
+            if len(values) != 1:
                 abort(400)
+            if weekly_review and key == "bill_id":
+                if not isinstance(values[0], list):
+                    abort(400)
+                values = values[0]
+                data.setlist(key, values)
             # Escaped unpaired surrogates are not encodable database text.
             key.encode()
-            values[0].encode()
+            for value in values:
+                if not isinstance(value, str) or "\x00" in value:
+                    abort(400)
+                value.encode()
     except (ValueError, RecursionError):
         abort(400, "Invalid JSON fields.")
     return data
@@ -104,9 +109,75 @@ def _with_viewer(result):
     return result
 
 
+def _weekly_error(exc):
+    code = str(exc)
+    message = weekly._ERRORS.get(code) or weekly._MESSAGES[code]
+    return {"error": code, "message": message}, exc.status
+
+
+def _weekly_data(page):
+    def bill(row):
+        return {
+            "bill_id": row["bill_id"],
+            "payee_name": row["payee_name"],
+            "payee_document": row["payee_document"],
+            "due_date": row["due_date"].isoformat(),
+            "amount_centavos": str(row["amount_centavos"]),
+            "reason": row["reason"],
+        }
+
+    def cents(value):
+        return str(value) if value is not None else None
+
+    review = None
+    if saved := page["review"]:
+        review = {
+            "batch_id": saved["batch_id"],
+            "stale": saved["stale"],
+            "is_scheduled": saved["is_scheduled"],
+            "requested_date": saved["requested_date"].isoformat(),
+            "effective_settlement_date": saved["effective_settlement_date"].isoformat(),
+            "total_centavos": cents(saved["total_centavos"]),
+            "retry_of_batch_id": saved["retry_of_batch_id"],
+            "quotes": [
+                {
+                    "bill_id": q["bill_id"],
+                    "quote_centavos": cents(q["quote_centavos"]),
+                    "fine_centavos": cents(q["fine_centavos"]),
+                    "interest_centavos": cents(q["interest_centavos"]),
+                    "rejection_code": q["rejection_code"],
+                    "message": q["message"],
+                }
+                for q in saved["quotes"].values()
+            ],
+        }
+        if saved["retry_of_batch_id"]:
+            review["retry_eligible_ids"] = saved["retry_eligible_ids"]
+    dates = (
+        "today",
+        "week_start",
+        "week_end",
+        "previous_week",
+        "next_week",
+        "requested_date",
+    )
+    return {
+        **{key: page[key].isoformat() if page[key] else None for key in dates},
+        "eligible": [bill(row) for row in page["eligible"]],
+        "excluded": [bill(row) for row in page["excluded"]],
+        "selected": sorted(page["selected"]),
+        "review": review,
+    }
+
+
 def register(app, dsn, batch, draft, approval):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
-    workspace_id = uuid4().hex
+    # Receipts belong to the provisioned database, not the Flask process.
+    with connect(dsn) as conn:
+        name, oid = conn.execute(
+            "SELECT datname, oid FROM pg_database WHERE datname = current_database()"
+        ).fetchone()
+    workspace_id = uuid5(NAMESPACE_URL, f"payables:mobile:{name}:{oid}").hex
 
     @app.errorhandler(HTTPException)
     def http_error(exc):
@@ -117,7 +188,7 @@ def register(app, dsn, batch, draft, approval):
         if (
             exc.code in (401, 403)
             and request.endpoint in ("mobile.payment_batch", "mobile.payment_command")
-            and request.view_args["operation"] in ("confirm", "reject")
+            and request.view_args["operation"] in ("confirm", "reject", "cancel")
             and not g.get("decision_started")
         ):
             # A denial on the post-dispatch read is not evidence of non-payment.
@@ -132,8 +203,13 @@ def register(app, dsn, batch, draft, approval):
             "mobile.start_draft",
             "mobile.draft_command",
             "mobile.payment_command",
+            "mobile.weekly_review",
         }
-        if request.args and not command:
+        weekly_query = (
+            request.method in ("GET", "HEAD")
+            and request.endpoint == "mobile.weekly_page"
+        )
+        if request.args and not command and not weekly_query:
             abort(400)
         if request.method in ("GET", "HEAD") and request.get_data():
             abort(400)
@@ -323,14 +399,55 @@ def register(app, dsn, batch, draft, approval):
             "approvals": rows,
         }
 
+    @api.get("/weekly")
+    def weekly_page():
+        with _workspace(dsn, role="operator") as (conn, member):
+            try:
+                page = weekly.page(
+                    conn,
+                    COMPANY,
+                    session["user_id"],
+                    None,
+                    None,
+                    None,
+                    include_retry_ids=True,
+                )
+            except DecisionError as exc:
+                return _weekly_error(exc)
+            enabled = conn.execute(
+                """SELECT ap_payment_execution_enabled AND EXISTS (
+                       SELECT FROM global_flags WHERE ap_payment_execution_enabled
+                   ) FROM companies WHERE company_id=%s""",
+                (COMPANY,),
+            ).fetchone()[0]
+        return _with_viewer(
+            {
+                "workspace_id": workspace_id,
+                "execution_enabled": enabled,
+                "schedule_enabled": member[3],
+                **_weekly_data(page),
+            }
+        )
+
+    @api.post("/weekly/review")
+    def weekly_review():
+        form = _fields(weekly_review=True)
+        with _workspace(dsn, role="operator", writing=True) as (conn, member):
+            user = session["user_id"]
+            _, error, _ = weekly.review(conn, COMPANY, user, member[3], form=form)
+            if error:
+                return _weekly_error(error)
+            return demo.receipt(conn, COMPANY, user, form["request_id"])
+
     @api.get("/batches/<batch_id>", defaults={"operation": "view"})
     @api.post(
-        "/batches/<batch_id>/<any(code,confirm,invalidate,reject,reconcile):operation>"
+        "/batches/<batch_id>/<any(code,confirm,invalidate,reject,reconcile,cancel,retry):operation>"
     )
     def payment_batch(batch_id, operation):
         form = _fields() if request.method == "POST" else None
         g.decision_started = True
-        return _with_viewer(batch(batch_id, operation, form=form))
+        result = batch(batch_id, operation, form=form)
+        return result if operation == "retry" else _with_viewer(result)
 
     @api.post("/demo/<any(ingest,fund):action>")
     def demo_action(action):

@@ -1,4 +1,5 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
+import CalendarDays from 'lucide-react-native/icons/calendar-days';
 import ClipboardCheck from 'lucide-react-native/icons/clipboard-check';
 import House from 'lucide-react-native/icons/house';
 import ReceiptText from 'lucide-react-native/icons/receipt-text';
@@ -12,17 +13,20 @@ import {
   ApiError, getAccount, getDashboard, getSession, searchPayments, signIn, signOut,
   type ApprovalRef, type Credentials, type PaymentFilters, type Session, type User,
 } from '../src/api';
-import { ApprovalFlow, loadTasks } from '../src/ApprovalFlow';
+import { ApprovalFlow, loadTasks, loadWeekly } from '../src/ApprovalFlow';
 import { Home } from '../src/Home';
 import { PaymentFlow, type PaymentTarget } from '../src/PaymentFlow';
 import { Payments } from '../src/Payments';
 import { SignIn } from '../src/SignIn';
 import { Tasks } from '../src/Tasks';
+import { Weekly } from '../src/Weekly';
 import { colors, space } from '../src/theme';
 
 const sessionKey = ['session'] as const;
 const privateKey = ['workspace'] as const;
-const tabs = [['Home', House], ['Account', Wallet], ['Payments', ReceiptText], ['Tasks', ClipboardCheck]] as const;
+const tabs = [
+  ['Home', House], ['Account', Wallet], ['Payments', ReceiptText], ['Weekly', CalendarDays], ['Tasks', ClipboardCheck],
+] as const;
 type Tab = typeof tabs[number][0];
 const allPayments: PaymentFilters = { tab: 'overview' };
 
@@ -67,6 +71,7 @@ export default function Workspace() {
   const [accessBlocked, setAccessBlocked] = useState(false);
   const [tab, setTab] = useState<Tab>('Home');
   const [filters, setFilters] = useState(allPayments);
+  const [week, setWeek] = useState<{ week_start?: string; batch_id?: string; request_id?: string; recovered?: boolean }>({});
   const [editor, setEditor] = useState<(PaymentTarget & { token: string }) | null>(null);
   const [decision, setDecision] = useState<{ target: ApprovalRef; workspaceId: string; token: string } | null>(null);
   const picking = useRef(false);
@@ -90,6 +95,7 @@ export default function Workspace() {
       setAccessBlocked(false);
       setTab('Home');
       setFilters(allPayments);
+      setWeek({});
     } else if (user && !mismatch && !expected?.user_id) setExpected(user);
   }, [verified, user, mismatch, expected]);
 
@@ -113,6 +119,7 @@ export default function Workspace() {
     picking.current = false;
     setTab('Home');
     setFilters(allPayments);
+    setWeek({});
     cache.removeQueries({ queryKey: privateKey });
   }
 
@@ -124,8 +131,16 @@ export default function Workspace() {
     return cache.invalidateQueries({ queryKey: account });
   }
 
+  function refreshDrafts() {
+    cache.removeQueries({ queryKey: [...actorKey, 'Payments'], type: 'inactive' });
+    void cache.resetQueries({ queryKey: [...actorKey, 'Home'] });
+    // A late import must not replace an open selection. Review revalidates it under lock.
+    cache.removeQueries({ queryKey: [...actorKey, 'Weekly'], type: 'inactive' });
+    return cache.invalidateQueries({ queryKey: [...actorKey, 'Payments'] });
+  }
+
   const view = useQuery({
-    queryKey: [...actorKey, tab, tab === 'Payments' ? filters : null],
+    queryKey: [...actorKey, tab, tab === 'Payments' ? filters : tab === 'Weekly' ? week : null],
     queryFn: user ? async ({ signal }) => {
       // Revalidation can rotate the token before React observes the session update.
       const latest = cache.getQueryData<Session>(sessionKey);
@@ -136,6 +151,7 @@ export default function Workspace() {
           case 'Account': return { tab, data: await getAccount(signal) } as const;
           case 'Payments': return { tab, data: await searchPayments(latest.csrf_token, filters, signal) } as const;
           case 'Tasks': return { tab, ...await loadTasks(user, signal) } as const;
+          case 'Weekly': return { tab, ...await loadWeekly(user, week.week_start, signal) } as const;
         }
       } catch (error) {
         if (error instanceof ApiError && [401, 403].includes(error.status)) blockAccess(latest.csrf_token);
@@ -143,7 +159,8 @@ export default function Workspace() {
       }
     } : skipToken,
     enabled: !!user && !!expected?.user_id && !editor && !decision && !mismatch && active && !leaving &&
-      !accessBlocked && verified && (tab !== 'Tasks' || user.role === 'approver'),
+      !accessBlocked && verified && (tab !== 'Tasks' || user.role === 'approver') &&
+      (tab !== 'Weekly' || user.role === 'operator'),
   });
 
   useEffect(() => {
@@ -154,6 +171,7 @@ export default function Workspace() {
         if (!picking.current) setEditor(null);
         setDecision(null);
         setFilters(allPayments);
+        // Keep the week and review destination, not its private data. Reload after revalidation.
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
         void cache.invalidateQueries({ queryKey: sessionKey });
@@ -254,10 +272,18 @@ export default function Workspace() {
     return <Notice message="Your session changed. Check access again." retry={retryAccount} logout={logout} />;
   }
   if (!expected?.user_id) return <Notice message="Loading account…" />;
-  if (decision && current.user.role === 'approver' && decision.token === current.csrf_token) {
-    return <ApprovalFlow {...decision} user={current.user} onAccessDenied={blockAccess}
+  function showReview({ week_start, batch_id, request_id }: { week_start: string; batch_id: string; request_id?: string }, recovered = false) {
+    cache.removeQueries({ queryKey: privateKey });
+    setWeek({ week_start, batch_id, request_id, recovered });
+    setTab('Weekly');
+    setDecision(null);
+  }
+  if (decision && decision.token === current.csrf_token && (current.user.role === 'approver' ||
+      (current.user.role === 'operator' && decision.target.kind === 'batch'))) {
+    return <ApprovalFlow {...decision} user={current.user} onAccessDenied={blockAccess} onRetry={showReview}
       onClose={() => {
         cache.removeQueries({ queryKey: privateKey });
+        setWeek({ week_start: week.week_start });
         setDecision(null);
       }} />;
   }
@@ -271,7 +297,24 @@ export default function Workspace() {
   } else if (tab === 'Payments') {
     screen = <Payments {...props} data={view.data?.tab === 'Payments' ? view.data.data : undefined}
       filters={filters} onFilters={setFilters} onOpen={target => setEditor({ ...target, token: current.csrf_token })}
-      onApproval={openApproval} />;
+      onApproval={openApproval} token={current.csrf_token} onIngested={refreshDrafts} onAccessDenied={blockAccess} />;
+  } else if (view.data?.tab === 'Weekly' && current.user.role === 'operator') {
+    const { data, recovery } = view.data;
+    const chooseWeek = (day: string) => {
+      if (week.week_start === day && !week.batch_id) refresh();
+      else setWeek({ week_start: day });
+    };
+    screen = week.batch_id && week.batch_id !== data.review?.batch_id
+      ? <Notice message="That review is no longer current. Reload the week or check Payments."
+          retry={() => setWeek({ week_start: data.week_start, request_id: week.request_id })} logout={logout} />
+      : <Weekly key={`${data.workspace_id}:${data.week_start}:${data.review?.batch_id ?? ''}`}
+          {...props} data={data} token={current.csrf_token} recovery={recovery} onWeek={chooseWeek}
+          deliveredId={week.request_id} recovered={week.recovered} onRefresh={() => chooseWeek(data.week_start)}
+          onReviewed={showReview} onOpen={target => {
+            // Submission can remove the draft. Its outcome now belongs to batch recovery.
+            setWeek({ week_start: data.week_start });
+            openApproval(target, data.workspace_id);
+          }} onAccessDenied={blockAccess} />;
   } else if (view.data?.tab === 'Tasks' && current.user.role === 'approver') {
     const { data, recovery } = view.data;
     screen = <Tasks {...props} data={data} recovery={recovery} onOpen={target => openApproval(target, data.workspace_id)} />;
@@ -290,6 +333,7 @@ export default function Workspace() {
       <View style={styles.tabs} accessibilityRole="tablist">
         {tabs.map(([name, Icon]) => {
           if (name === 'Tasks' && user?.role !== 'approver') return null;
+          if (name === 'Weekly' && user?.role !== 'operator') return null;
           const selected = name === tab;
           const color = selected ? colors.accent : colors.muted;
           return (

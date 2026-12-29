@@ -1,0 +1,57 @@
+appId: dev.clarapayables.demo
+---
+# Fresh one-approver demo with --enable-execution. Leave every boleto unpaid.
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- tapOn:
+    id: "nav-Payments"
+- tapOn: "Auto-ingest"
+- assertVisible: "Drafts added. Nothing submitted."
+- tapOn: "Done"
+- assertVisible: 'Drafts: ([5-9]|10)'
+- tapOn:
+    id: "nav-Weekly"
+- tapOn: "Select all eligible boletos"
+- assertVisible: '([5-9]|1[0-2]) selected'
+- tapOn: "^Review$"
+- assertVisible: 'Total R\$ .*'
+- tapOn: "View batch"
+- assertVisible: "Batch review"
+- tapOn: "Submit batch"
+- assertVisible: "Confirm submission"
+- tapOn: "Use mock code"
+- scrollUntilVisible:
+    element: "^Confirm$"
+    centerElement: true
+- tapOn: "^Confirm$"
+- assertVisible: "Waiting for the designated approver. No funds are reserved."
+- assertNotVisible: "Approve batch"
+- tapOn: "Done"
+- assertVisible: "No eligible boletos are due this week."
+- tapOn: "Sign out"
+- tapOn: "Approver"
+- tapOn:
+    id: "submit-sign-in"
+- tapOn:
+    id: "nav-Tasks"
+- assertNotVisible:
+    id: 'task-payment-.*'
+- tapOn:
+    id: 'task-batch-.*'
+- assertVisible: "Approve batch"
+- tapOn: "Reject"
+- tapOn: "Duplicate"
+- tapOn: "Confirm rejection"
+- assertVisible: "Batch result"
+- assertVisible: "^Rejected$"
+- tapOn: "Done"
+- assertVisible: "No pending tasks."
+- tapOn: "Sign out"
+- assertVisible: "Operator"

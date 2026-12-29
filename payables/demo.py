@@ -81,22 +81,28 @@ def _audit_id(request_id: str, invalid_status: int) -> str:
     return f"demo:{key}"
 
 
-def _applied(conn: Connection, company: str, audit_id: str) -> tuple | None:
+def _applied(conn: Connection, company: str, request_id: str) -> tuple | None:
     return conn.execute(
-        """SELECT actor_user_id, action, draft_id FROM public.boundary_audit_logs
+        """SELECT actor_user_id, action, draft_id, NULL FROM public.boundary_audit_logs
            WHERE company_id = %s AND audit_id = %s AND accepted
-             AND (boundary = 'demo' OR (boundary = 'capture' AND action = 'start'))""",
-        (company, audit_id),
+             AND (boundary = 'demo' OR (boundary = 'capture' AND action = 'start'))
+           UNION ALL
+           SELECT requester_user_id, 'review', batch_id, week_start FROM public.payment_batches
+           WHERE company_id = %s AND request_id = %s""",
+        (company, f"demo:{request_id}", company, request_id),
     ).fetchone()
 
 
 def receipt(conn: Connection, company: str, user: str, request_id: str) -> dict:
-    previous = _applied(conn, company, _audit_id(request_id, 404))
+    _audit_id(request_id, 404)
+    previous = _applied(conn, company, request_id)
     if not previous or previous[0] != user:
         abort(404)
     result = {"request_id": request_id, "action": previous[1], "applied": True}
     if previous[1] == "start":
         result["draft_id"] = previous[2]
+    elif previous[1] == "review":
+        result.update(batch_id=previous[2], week_start=previous[3].isoformat())
     return result
 
 
@@ -115,7 +121,7 @@ def _request(conn, company, user, action, form):
     ):
         abort(400)
     audit_id = _audit_id(form["request_id"], 400)
-    previous = _applied(conn, company, audit_id)
+    previous = _applied(conn, company, form["request_id"])
     if previous and previous[:2] != (user, action):
         abort(409, "This request has already been used for a different action.")
     return audit_id, previous

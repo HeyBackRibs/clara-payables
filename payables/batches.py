@@ -33,6 +33,7 @@ _ERRORS = {
     **approvals._ERRORS,
     "BATCH_NOT_FOUND": "Batch not found.",
     "NO_RETRYABLE_ITEMS": "No confirmed unpaid items are available to retry.",
+    "CANCEL_SCOPE_CHANGED": "The batch changed. Review the remaining payments before canceling.",
     "RETRY_SELECTION_CHANGED": "Your selection is no longer available. Open Weekly Payment Run and select the items to review.",
     "REVIEW_IN_PROGRESS": "You already have a review for this week. Open Weekly Payment Run to finish it.",
     "REVIEW_REQUIRED": "Review every boleto again before submitting this batch.",
@@ -155,14 +156,33 @@ def valid_binding(conn, b, *, before_send=False):
     return count == b["item_count"] and matching
 
 
-def _view(conn, b, enabled, schedule_enabled):
+def _cancel_scope(conn, batch, members=None):
+    status = batch["status"]
+    if status in ("PENDING_APPROVAL", "SCHEDULED"):
+        return weekly._digest([batch["batch_id"], status, batch["reviewed_terms_hash"]])
+    if status == "PROCESSING" and batch["is_scheduled"]:
+        if members is None:
+            members = _members(conn, batch)
+        retries = [
+            (row["bill_id"], row["quote_centavos"])
+            for row in members
+            if row["status"] == "RETRY_SCHEDULED"
+        ]
+        if retries:
+            return weekly._digest([batch["batch_id"], status, retries])
+    return None
+
+
+def _view(conn, b, enabled, schedule_enabled, now):
     members = _members(conn, b)
-    requester, approver, locked = conn.execute(
-        """SELECT u.email,a.email,o.locked_until_sp
+    requester, approver, locked, submission_code_active = conn.execute(
+        """SELECT u.email,a.email,o.locked_until_sp,
+            o.challenge_id IS NOT NULL AND o.user_id=u.user_id
+            AND o.action='submit' AND o.expires_at_sp>%s
         FROM users u LEFT JOIN users a ON a.company_id=u.company_id AND a.user_id=%s
         LEFT JOIN payment_otp o ON o.company_id=u.company_id AND o.batch_id=%s
         WHERE u.company_id=%s AND u.user_id=%s""",
-        (b["approver"], b["batch_id"], b["company_id"], b["requester_user_id"]),
+        (now, b["approver"], b["batch_id"], b["company_id"], b["requester_user_id"]),
     ).fetchone()
     items = []
     paid = 0
@@ -193,7 +213,10 @@ def _view(conn, b, enabled, schedule_enabled):
                 },
             }
         )
-    return {
+    owner = (
+        session["role"] == "operator" and session["user_id"] == b["requester_user_id"]
+    )
+    view = {
         "batch_id": b["batch_id"],
         "status": b["status"],
         "approval_rule": b["rule"],
@@ -203,9 +226,7 @@ def _view(conn, b, enabled, schedule_enabled):
         "is_scheduled": b["is_scheduled"],
         "schedule_enabled": schedule_enabled,
         "schedule_paused": any(bool(q["schedule_paused"]) for q in members),
-        "can_retry": session["role"] == "operator"
-        and session["user_id"] == b["requester_user_id"]
-        and bool(weekly.retry_candidates(conn, b)),
+        "can_retry": owner and bool(weekly.retry_candidates(conn, b)),
         "locked": bool(locked and locked > decision_time()),
         "invalidated": bool(b["authorization_invalidated_at_sp"]),
         "total_centavos": str(b["total_centavos"]) if b["total_centavos"] else None,
@@ -216,6 +237,12 @@ def _view(conn, b, enabled, schedule_enabled):
             for k in ("week_start", "requested_date", "effective_settlement_date")
         },
     }
+    if owner and request.blueprint == "mobile" and request.method == "GET":
+        if b["status"] == "DRAFT":
+            view["submission_code_active"] = submission_code_active
+        elif scope := _cancel_scope(conn, b, members):
+            view["cancel_scope"] = scope
+    return view
 
 
 def check_calendar(conn, b, now, audit):
@@ -364,7 +391,7 @@ def _recheck(conn, b, rows, user, now, version):
         raise DecisionError("AMOUNT_CHANGED")
 
 
-def _submit(conn, b, rows, now):
+def _submit(conn, b, rows, now, *, entry_channel="web"):
     company, bid = b["company_id"], b["batch_id"]
     for q in rows:
         bill = q["live"]
@@ -384,6 +411,7 @@ def _submit(conn, b, rows, now):
             "settlement": q["settlement_date"],
             "idempotency_key": q["idempotency_key"] or str(uuid4()),
             "supersedes": bill["supersedes_payment_id"],
+            "entry_channel": entry_channel,
         }
         args["payload_hash"] = reservation.fingerprint(args)
         if q["pid"]:
@@ -403,7 +431,8 @@ def _submit(conn, b, rows, now):
                 requested_date,effective_settlement_date,amount_centavos,idempotency_key,payload_hash,supersedes_payment_id,
                 status,rail,entry_channel,is_scheduled) VALUES (%(company_id)s,%(bill_id)s,%(payment_id)s,%(draft_id)s,%(batch_id)s,
                 %(quote_id)s,%(requester)s,%(rule)s,%(approver)s,%(now)s,%(authorized_terms_hash)s,%(requested_date)s,
-                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,'PENDING_APPROVAL','boleto','web',%(is_scheduled)s)""",
+                %(settlement)s,%(total)s,%(idempotency_key)s,%(payload_hash)s,%(supersedes)s,
+                'PENDING_APPROVAL','boleto',%(entry_channel)s,%(is_scheduled)s)""",
                 args,
             )
         conn.execute(
@@ -607,7 +636,8 @@ def _authorize(conn, b, user, action, form, enabled, schedule_enabled, audit):
     # caught by handle(), but never commit a partial reservation or receipt.
     with conn.transaction():
         if action == "submit":
-            _submit(conn, b, rows, now)
+            channel = "mobile" if request.blueprint == "mobile" else "web"
+            _submit(conn, b, rows, now, entry_channel=channel)
         conn.execute(
             """INSERT INTO authorization_receipts
                 (challenge_id,code_digest,company_id,batch_id,user_id,action,decided_at_sp)
@@ -737,13 +767,13 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         return None
     require_boleto_request(form)
     action = form.get("action") if op in ("code", "confirm") else op
-    fields = (
-        {"action"}
-        if op == "code"
-        else set()
-        if op == "retry"
-        else approvals._FIELDS[op]
-    )
+    mobile_cancel = request.blueprint == "mobile" and op == "cancel"
+    if mobile_cancel:
+        fields = {"cancel_scope"}
+    elif op == "code":
+        fields = {"action"}
+    else:
+        fields = set() if op == "retry" else approvals._FIELDS[op]
     if form.keys() & {
         "amount_centavos",
         "total_centavos",
@@ -762,7 +792,7 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
     ):
         raise DecisionError("INVALID_FORM", 400)
     if request.blueprint == "mobile" and (
-        role == "admin" or action == "submit" or (op == "invalidate" and not designated)
+        role == "admin" or (op == "invalidate" and owner and b["status"] != "DRAFT")
     ):
         raise DecisionError("FORBIDDEN", 403)
     if (action in ("submit", "cancel", "retry") and not owner) or (
@@ -771,6 +801,13 @@ def _command(conn, b, user, op, form, enabled, schedule_enabled, audit):
         raise DecisionError("FORBIDDEN", 403)
     if op in ("reassign", "reset") and role != "admin":
         raise DecisionError("FORBIDDEN", 403)
+    if mobile_cancel:
+        # Morning release can turn a whole-batch cancellation into a subset of retries.
+        scope = _cancel_scope(conn, b)
+        if not scope:
+            raise DecisionError("NOT_CANCELABLE")
+        if form["cancel_scope"] != scope:
+            raise DecisionError("CANCEL_SCOPE_CHANGED")
     if op == "retry":
         return weekly.retry(conn, b, audit)
     if op in ("code", "confirm"):
@@ -872,4 +909,4 @@ def handle(conn, company, bid, op, *, form=None):
         return result
     if op not in ("view", "code"):
         b = lock_batch(conn, company, bid)
-    return {**_view(conn, b, enabled, schedule_enabled), **(result or {})}
+    return {**_view(conn, b, enabled, schedule_enabled, audit["at"]), **(result or {})}

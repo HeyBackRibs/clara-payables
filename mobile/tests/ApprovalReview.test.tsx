@@ -12,6 +12,7 @@ const second = { ...item, id: 'box', payee_name: 'Embalagens', payee_document: '
   principal_centavos: '9790', fine_centavos: '0', interest_centavos: '0', amount_centavos: '9790' };
 const batch: ApprovalDetail = {
   viewer_user_id: 'signer-1', viewer_email: 'ana@example.test', viewer_role: 'approver',
+  approval_rule: 'one_approver', can_retry: false, week_start: '2026-12-14',
   kind: 'batch', id: 'batch-1', requester_email: 'operator@example.test', approver_email: 'ana@example.test',
   requested_date: '2026-12-20', effective_settlement_date: '2026-12-21', total_centavos: '20000', paid_centavos: null,
   status: 'PENDING_APPROVAL', execution_enabled: true, schedule_enabled: true, schedule_paused: false,
@@ -20,12 +21,85 @@ const batch: ApprovalDetail = {
     { ...second, effective_due_date: second.due_date }],
 };
 const single: ApprovalDetail = { ...batch, kind: 'payment', id: 'paper', quote_id: 'quote',
-  total_centavos: '10210', items: [item] };
+  total_centavos: '10210', items: [item], week_start: null };
+const owner: ApprovalDetail = { ...batch, viewer_role: 'operator', viewer_email: batch.requester_email, viewer_user_id: 'op' };
+const draft: ApprovalDetail = { ...owner, status: 'DRAFT', items: owner.items.map(bill => ({ ...bill, status: 'DRAFT' })) };
 const props = { busy: false, error: null, onApprove: jest.fn(), onReject: jest.fn(), onCheck: jest.fn() };
 
 function button(name: string) {
   return screen.getByRole('button', { name });
 }
+
+test('operator submits the whole draft with the reviewed approval rule and timing', async () => {
+  const onApprove = jest.fn();
+  await render(<ApprovalReview {...props} detail={draft} onApprove={onApprove} />);
+  expect(screen.getByText('Batch review')).toBeVisible();
+  expect(screen.getByText(/requests approval for the whole batch/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /Approve|Reject|Cancel/ })).toBeNull();
+  await fireEvent.press(button('Submit batch'));
+  expect(onApprove).toHaveBeenCalledTimes(1);
+  const automatic = { ...draft, approval_rule: 'none' as const, approver_email: null };
+  await screen.rerender(<ApprovalReview {...props} detail={automatic} />);
+  expect(screen.getByText('Automatic')).toBeVisible();
+  expect(screen.getByText(/requests payment now using simulated funds/)).toBeVisible();
+  await screen.rerender(<ApprovalReview {...props} detail={{ ...automatic, is_scheduled: true }} busy />);
+  expect(screen.getByText(/schedules release at 08:00 São Paulo time/)).toHaveTextContent(/No funds are reserved now/);
+  expect(button('Submit batch')).toBeDisabled();
+});
+
+test.each([
+  { locked: true }, { invalidated: true }, { execution_enabled: false },
+  { is_scheduled: true, schedule_enabled: false }, { is_scheduled: true, schedule_paused: true },
+])('blocked draft allows only a status check (case %#)', async flags => {
+  await render(<ApprovalReview {...props} detail={{ ...draft, ...flags }} onCancel={jest.fn()} />);
+  expect(screen.getByRole('button')).toHaveTextContent('Check status');
+});
+
+test('pending and paused scheduled batches allow owner cancellation, never self-approval', async () => {
+  const onCancel = jest.fn();
+  await render(<ApprovalReview {...props} detail={owner} onCancel={onCancel} />);
+  expect(screen.getByText(/Waiting for the designated approver/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /Approve|Reject|Submit/ })).toBeNull();
+  await fireEvent.press(button('Cancel batch'));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+  const scheduled = { ...owner, status: 'SCHEDULED', is_scheduled: true, schedule_enabled: false,
+    items: owner.items.map(bill => ({ ...bill, status: 'SCHEDULED' })) };
+  await screen.rerender(<ApprovalReview {...props} detail={scheduled} onCancel={onCancel} busy />);
+  expect(screen.getByText('Scheduled · paused')).toBeVisible();
+  expect(button('Cancel batch')).toBeDisabled();
+  expect(screen.queryByText(/Paid before reversals/)).toBeNull();
+});
+
+test('only an eligible operator can review failed items; reversed amounts remain in the paid total', async () => {
+  const onRetry = jest.fn();
+  const result = { ...owner, status: 'PARTIALLY_SETTLED', paid_centavos: '9790', can_retry: true, items: [
+    { ...item, status: 'FAILED', rejection_code: 'PROVIDER_ERROR' }, { ...second, status: 'REVERSED' },
+  ] };
+  await render(<ApprovalReview {...props} detail={result} onRetry={onRetry} />);
+  for (const text of ['Reversed', 'Reason: Provider error', 'R$ 200,00', 'Paid before reversals: R$ 97,90']) {
+    expect(screen.getByText(text)).toBeVisible();
+  }
+  await fireEvent.press(button('Review failed items'));
+  expect(onRetry).toHaveBeenCalledTimes(1);
+  await screen.rerender(<ApprovalReview {...props} detail={{ ...result, can_retry: false }} onRetry={onRetry} />);
+  expect(screen.queryByRole('button', { name: 'Review failed items' })).toBeNull();
+  expect(button('Check status')).toBeEnabled();
+  await screen.rerender(<ApprovalReview {...props} detail={{ ...result, viewer_role: 'admin' }} onRetry={onRetry} />);
+  expect(screen.queryByRole('button')).toBeNull();
+});
+
+test('a mixed run can cancel only scheduled retries, not unresolved or paid items', async () => {
+  const onCancel = jest.fn();
+  const result = { ...owner, status: 'PROCESSING', is_scheduled: true, paid_centavos: '0', items: [
+    { ...item, status: 'PROCESSING' }, { ...second, status: 'RETRY_SCHEDULED' },
+  ] };
+  await render(<ApprovalReview {...props} detail={result} onCancel={onCancel} onRetry={jest.fn()} />);
+  expect(screen.getByText(/Their holds were released/)).toHaveTextContent(/Other unresolved payments remain on hold/);
+  expect(screen.getByText('Paid before reversals: R$ 0,00')).toBeVisible();
+  expect(screen.queryByRole('button', { name: /Cancel batch|Review failed items/ })).toBeNull();
+  await fireEvent.press(button('Cancel retries'));
+  expect(onCancel).toHaveBeenCalledTimes(1);
+});
 
 test('shows submitted terms and only one decision for the entire batch', async () => {
   await render(<ApprovalReview {...props} detail={batch} />);

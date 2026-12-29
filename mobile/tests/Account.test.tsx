@@ -4,9 +4,9 @@ import type * as ReactNative from 'react-native';
 import { Account } from '../src/Account';
 import type { AccountData, User } from '../src/api';
 
-jest.mock('../src/Funding', () => {
+jest.mock('../src/DemoAction', () => {
   const { Text } = jest.requireActual<typeof ReactNative>('react-native');
-  return { Funding: () => <Text>Fund account</Text> };
+  return { DemoAction: ({ action }: { action: string }) => <Text>{action === 'fund' ? 'Fund account' : 'Auto-ingest'}</Text> };
 });
 
 const user: User = {

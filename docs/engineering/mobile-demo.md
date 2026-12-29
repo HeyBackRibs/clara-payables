@@ -1,6 +1,6 @@
 # Local mobile demo: engineering contract
 
-The [isolated launcher](../../README.md#local-mobile-api-demo) serves the [native client](../../README.md#run-the-native-demo) and the web workspace. Mobile supports sign-in, Home, Account history, operator-only simulated funding, payment search, individual boleto capture and submission, assigned single and batch decisions, and sign-out. Mobile ingestion is API-only; [subsequent parity](#subsequent-parity) remains a design. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
+The [isolated launcher](../../README.md#local-mobile-api-demo) serves the [native client](../../README.md#run-the-native-demo) and the web workspace. Mobile supports sign-in, Home, Account history, operator-only simulated funding and ingestion, payment search, individual boleto capture, weekly runs, assigned single and batch decisions, and sign-out. The [demo scope](../../artifacts/mobile-demo/lean-spec.md) leaves the [current MVP design](current-mvp-design.md) unchanged.
 
 ## Client and local transport
 
@@ -18,7 +18,7 @@ All paths below are relative to that prefix. Return no-store JSON, not redirects
 - Reuse Flask’s signed HttpOnly, SameSite=Strict session cookie. Extend the existing CSRF check to require `X-CSRF-Token` on every API POST, including login and raw uploads. Reject client company overrides in headers, query or body. Recheck active company/user/email/role membership on every authenticated request, under the existing locks for writes. Derive actor and permissions server-side.
 - Use a private cookie jar per client and demo origin, separate from browser sessions. Verify [native cookie handling](https://reactnative.dev/docs/network#known-issues-with-fetch-and-cookie-based-authentication) on both platforms. `POST /logout` clears the session. On logout, expiry or role switch clear cookies, CSRF, challenges and cached views. Discard late responses, bootstrap again and require fresh login. Do not log payment instructions, credentials or codes.
 
-Send a JSON object with unique string fields, or `{}` for a parameterless POST. Use a separate cookie jar from web even on the same host. The two session types cannot authorize each other's routes. The API does not accept browser form tokens or caller-supplied identities.
+Send a JSON object with unique string fields, or `{}` for a parameterless POST. The only array is `bill_id` on weekly review. Use a separate cookie jar from web even on the same host. The two session types cannot authorize each other's routes. The API does not accept browser form tokens or caller-supplied identities.
 
 ## First handoff: web submission, mobile decision
 
@@ -34,7 +34,14 @@ A web operator reviews one single-date batch via `/weekly/review` and submits un
 
 Use existing decision locks, receipts and reservation transactions. Only the winner holding committed claims invokes `dispatch.send`; a concurrent loser reloads status, never sends. Scheduled approval reserves nothing now. Reject self-approval, reassigned signers and attempts to edit locked fields. Preserve OTP failure evidence: expire after 120 seconds, lock after three failures for 15 minutes. Request a fresh challenge after expiry or invalidation.
 
-`POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile. The current API accepts `approve`, not `submit`, on batch challenges. Submission stays on web.
+`POST /batches/{id}/reconcile {}` checks original keys for the requester or designated approver. An admin may inspect details but cannot decide or reconcile from mobile.
+
+### Weekly runs on mobile
+
+- **Operator:** `GET /weekly?week_start=…` returns the week containing the chosen date (default: today in São Paulo), eligible bills, exclusions, flags, the current selection and saved review. `POST /weekly/review {request_id,week_start,bill_id,requested_date,prior_batch_id?,new_run?}` takes a Monday and a list of unique internal bill IDs. The receipt includes `action:"review"`, `applied:true`, `request_id`, `batch_id` and `week_start`. Reload the same week and check its batch ID. A stale or incomplete review cannot authorize a payment.
+- **Requester only:** use `/batches/{id}/code` and `/confirm` with `action:"submit"` instead of `approve`. Abandon a draft code with `/invalidate`. Use `/retry {}` to open a fresh draft for eligible definitive failures. Review again before submitting. Narrow a retry by selecting fewer failed items, or send `new_run:"yes"` to start a separate run.
+- **Cancellation:** the requester's `GET /batches/{id}` returns `cancel_scope` only for a cancelable batch. Echo it in `/cancel {cancel_scope}`. Under the batch lock, require the same state and reviewed terms or the same remaining noon retry IDs and amounts. If the scope changed, refresh and confirm again. The reference does not grant permission.
+- New members created at submission take the submitting client’s origin. Existing drafts keep their original channel. Approval never changes the entry channel.
 
 ### Individual approval and recovery
 
@@ -48,7 +55,7 @@ The phone checks the challenge against the review, stores only the target kind a
 
 Home uses `POST /dashboard {}`. A single repeatable-read transaction returns `account` balances and the `payments` summary. Counts and totals cover the workspace. The list contains up to three rows ordered by printed due date, then payment ID, ascending. Never combine separate account and search responses to render Home.
 
-- `GET /account`: posted, held and available centavos plus `entries` in descending ledger order. An opaque `workspace_id` is stable across sign-ins to this launcher, not across fresh databases. It namespaces pending request IDs; it never grants access.
+- `GET /account`: posted, held and available centavos plus `entries` in descending ledger order. The opaque `workspace_id` survives sign-in and an application rebuild against the same database. A fresh demo database gets a different ID. This scopes local recovery, never access.
 - `POST /payments/search {}`: `payments`, tab `counts`, `sent_centavos`, `pending_centavos` and `pending_count`. Rows include `is_scheduled`, nullable `effective_settlement_date` and `rejection_code`. Optional filters: `tab`, `q`, `status`, `rail`, `due_from`, `due_to`. Use `overview`, `pending` or `drafts`; workspace totals do not follow filters.
 - Operator only: `POST /demo/ingest` and `POST /demo/fund` each take one UUIDv4 `request_id`. On success, return `request_id`, `action`, `applied:true` and either `draft_count` or `amount_centavos`. Identical replays return `already_applied:true` instead of a new result. `GET /requests/{request_id}` returns the owning operator's `request_id`, `action` and `applied:true`, not the original random amount. Read the ledger for the credit.
 
@@ -67,14 +74,18 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 
 The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 - Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
-- Operators only: `GET /weekly?week_start=…` returns eligible bills, exclusions and saved review. `POST /weekly/review {request_id,week_start,bill_id[],requested_date,prior_batch_id?,new_run?}` returns one batch with one date. Require a complete review before submission.
-- Operator batch `/retry` opens a fresh review for eligible definitive unpaid failures only.
 
 ## Denials, recovery and origin
 
 Return `{error,message,review_required?}`: 400 malformed, 401 sign in again, 403 forbidden or invalid CSRF, 404 unavailable target, 409 stale/conflicting state, 423 OTP lock. Preserve specific registry and upload errors. Recheck prices and permissions at each decision; check funds and limits when reserving. Resolve dates from `provider_calendar` in `America/Sao_Paulo`, never from the device clock. Block when required settlement or grace evidence is missing. On drift require renewed review and authorization, even at identical totals.
 
-Save only opaque pending IDs in Expo SecureStore, scoped to origin, workspace and actor, before sending. Restore them only after validating that identity. Clear resolved IDs. For `/drafts` creation, `/weekly/review`, `/demo/ingest` and `/demo/fund`, bind a stable UUIDv4 `request_id` to company, actor, operation and payload. Commit the receipt and result together. Reuse weekly and demo safeguards; return the original reference on identical retry and 409 on conflicting reuse. `GET /requests/{request_id}` returns only the owner's reference or outcome. A missing receipt during an interrupted request does not prove failure. Never create another key to resolve uncertainty.
+Save opaque pending IDs in Expo SecureStore, scoped to origin, workspace and actor, before sending. For weekly review, also retain a fingerprint of the week, payment date, sorted selection, prior batch and separate-run choice. Never store the instructions themselves. Restore references only after verifying the actor. For `/drafts` creation, `/weekly/review`, `/demo/ingest` and `/demo/fund`, bind a UUIDv4 `request_id` to company, actor, operation and payload. Commit the receipt and result together. Return the original reference on identical retry and 409 on conflicting reuse. `GET /requests/{request_id}` returns only the owner's reference or outcome. A missing receipt does not prove failure. Never create a new key to resolve uncertainty.
+
+Keep the review reference until the original week loads and the batch matches, or the operator acknowledges a superseded review. Reload that week after a background interruption. Retry reviews return `retry_eligible_ids` separately from the saved selection so the operator can reselect omitted failures without adding paid or uncertain items.
+
+An interrupted submission does not block cancellation of another run. Track each cancellation by batch ID. When only noon retries can be canceled, show their count and amount, not the whole batch. **Done** can acknowledge an accepted submission while its cancellation remains uncertain. Reopen that batch in Payments to check its status. Acknowledging its result must not erase another batch’s recovery reference.
+
+For an operator submission, keep the opaque challenge ID with the batch ID, never the five-digit code. **Abandon submission** invalidates that challenge under the batch lock and checks the original batch again. For an earlier reference with only a batch ID, the server must confirm that no submission code is active. Clear the reference only after this check on a draft or when the requester acknowledges a known outcome.
 
 For decisions, persist the batch or payment ID, not the OTP. After timeout or restart authenticate and reload that resource, even if it left the queue. Never replay confirmation automatically. Never expose or accept registry keys. Preserve `PROCESSING` and holds on uncertainty; reconcile with original keys. Show scheduled, paused and `RETRY_SCHEDULED` work separately from success. Display member failures and reversals alongside `SETTLED`, `PARTIALLY_SETTLED` or `FAILED` totals.
 

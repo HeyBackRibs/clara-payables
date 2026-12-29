@@ -120,6 +120,66 @@ export type PaymentOutcome = {
   rejection_code?: string | null;
 };
 
+export type WeeklyBill = {
+  bill_id: string;
+  payee_name: string | null;
+  payee_document: string | null;
+  due_date: string;
+  amount_centavos: string;
+  reason: string | null;
+};
+export type WeeklyQuote = {
+  bill_id: string;
+  quote_centavos: string | null;
+  fine_centavos: string | null;
+  interest_centavos: string | null;
+  rejection_code: string | null;
+  message: string | null;
+};
+export type WeeklyData = {
+  workspace_id: string;
+  viewer_user_id: string;
+  viewer_email: string;
+  viewer_role: 'operator';
+  today: string;
+  week_start: string;
+  week_end: string;
+  previous_week: string | null;
+  next_week: string | null;
+  requested_date: string;
+  execution_enabled: boolean;
+  schedule_enabled: boolean;
+  eligible: WeeklyBill[];
+  excluded: WeeklyBill[];
+  selected: string[];
+  review: null | {
+    batch_id: string;
+    stale: boolean;
+    is_scheduled: boolean;
+    requested_date: string;
+    effective_settlement_date: string;
+    total_centavos: string | null;
+    retry_of_batch_id: string | null;
+    retry_eligible_ids?: string[];
+    quotes: WeeklyQuote[];
+  };
+};
+export type WeeklyRequest = {
+  request_id: string;
+  week_start: string;
+  requested_date: string;
+  bill_id: string[];
+  prior_batch_id?: string;
+  new_run?: 'yes';
+};
+export type WeeklyReceipt = {
+  action: 'review';
+  applied: true;
+  request_id: string;
+  batch_id: string;
+  week_start: string;
+};
+
 export type ApprovalRef = { kind: 'batch' | 'payment'; id: string };
 export type ApprovalTask = ApprovalRef & {
   requester_email: string;
@@ -146,12 +206,17 @@ export type ApprovalItem = {
   status: string;
   rejection_code: string | null;
 };
-export type ApprovalDetail = ApprovalRef & {
+ export type ApprovalDetail = ApprovalRef & {
+   submission_code_active?: boolean;
+   cancel_scope?: string;
   viewer_user_id: string;
   viewer_role: Role;
   viewer_email: string;
   requester_email: string;
-  approver_email: string;
+  approver_email: string | null;
+  approval_rule: 'one_approver' | 'none';
+  can_retry: boolean;
+  week_start: string | null;
   requested_date: string;
   effective_settlement_date: string;
   total_centavos: string;
@@ -205,7 +270,7 @@ async function responseError(response: Response, json: boolean) {
 }
 
 async function request(
-  path: string, signal?: AbortSignal, token?: string, body?: Record<string, string | undefined>,
+  path: string, signal?: AbortSignal, token?: string, body?: Record<string, string | undefined> | WeeklyRequest,
   upload?: { extension: string; bytes: ArrayBuffer },
 ) {
   const controller = new AbortController();
@@ -426,8 +491,10 @@ export function isRequestId(value: string): boolean {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 }
 
-function verifyFunding(data: Record<string, unknown>, requestId: string, method: 'POST' | 'GET') {
-  valid(data.request_id === requestId && data.action === 'fund' && data.applied === true);
+function verifyDemoAction(
+  data: Record<string, unknown>, requestId: string, action: 'fund' | 'ingest', method: 'POST' | 'GET',
+) {
+  valid(data.request_id === requestId && data.action === action && data.applied === true);
   // Only POST carries a result (either a credit or a replay acknowledgement).
   valid(Object.keys(data).length === (method === 'POST' ? 4 : 3));
 }
@@ -435,7 +502,7 @@ function verifyFunding(data: Record<string, unknown>, requestId: string, method:
 export async function fundAccount(token: string, requestId: string): Promise<void> {
   valid(isRequestId(requestId));
   const data = await request('/demo/fund', undefined, token, { request_id: requestId });
-  verifyFunding(data, requestId, 'POST');
+  verifyDemoAction(data, requestId, 'fund', 'POST');
   if (data.already_applied === true) return;
   const credit = BigInt(cents(data.amount_centavos));
   valid(credit >= BigInt(20000) && credit <= BigInt(50000));
@@ -444,13 +511,165 @@ export async function fundAccount(token: string, requestId: string): Promise<voi
 export async function getFundingReceipt(requestId: string): Promise<void> {
   valid(isRequestId(requestId));
   const data = await request(`/requests/${requestId}`);
-  verifyFunding(data, requestId, 'GET');
+  verifyDemoAction(data, requestId, 'fund', 'GET');
+}
+
+export async function ingestBills(token: string, id: string): Promise<void> {
+  valid(isRequestId(id));
+  const data = await request('/demo/ingest', undefined, token, { request_id: id });
+  verifyDemoAction(data, id, 'ingest', 'POST');
+  if (data.already_applied === true) return;
+  const drafts = count(data.draft_count);
+  valid(drafts >= 5 && drafts <= 10);
+}
+
+export async function getIngestReceipt(id: string): Promise<void> {
+  valid(isRequestId(id));
+  verifyDemoAction(await request(`/requests/${id}`), id, 'ingest', 'GET');
 }
 
 function identifier(value: unknown): string {
   const id = text(value);
   valid(/^[\w-][\w.:-]*$/.test(id));
   return id;
+}
+
+function monday(value: unknown): string {
+  const day = isoDate(value);
+  valid(new Date(day).getUTCDay() === 1);
+  return day;
+}
+
+function eligibleIds(value: unknown, bills: Map<string, WeeklyBill>) {
+  valid(Array.isArray(value));
+  const ids = value.map(identifier);
+  const unique = new Set(ids);
+  valid(unique.size === ids.length && ids.every(id => bills.get(id)?.reason === null));
+  return { ids, unique };
+}
+
+function weeklyReview(
+  value: unknown, bills: Map<string, WeeklyBill>, selected: Set<string>, requested: string, today: string,
+): WeeklyData['review'] {
+  if (value === null) {
+    valid(!selected.size);
+    return null;
+  }
+  const row = object(value);
+  const { stale, is_scheduled } = row;
+  const requested_date = isoDate(row.requested_date);
+  const effective_settlement_date = isoDate(row.effective_settlement_date);
+  valid(typeof stale === 'boolean' && typeof is_scheduled === 'boolean' && effective_settlement_date >= requested_date);
+  if (!stale) valid(requested_date === requested && (!is_scheduled || requested_date > today));
+  const batch_id = identifier(row.batch_id);
+  const retry_of_batch_id = row.retry_of_batch_id === null ? null : identifier(row.retry_of_batch_id);
+  valid(batch_id !== retry_of_batch_id && Array.isArray(row.quotes) && (stale || row.quotes.length > 0));
+  const seen = new Set<string>();
+  let total = BigInt(0);
+  let complete = !stale;
+  const quotes = row.quotes.map((value): WeeklyQuote => {
+    const quote = object(value);
+    const bill_id = identifier(quote.bill_id);
+    const bill = bills.get(bill_id);
+    valid(!seen.has(bill_id) && (stale || bill) && selected.has(bill_id) === (bill?.reason === null));
+    seen.add(bill_id);
+    const rejection_code = nullableText(quote.rejection_code);
+    const message = nullableText(quote.message);
+    if (rejection_code !== null) {
+      valid(quote.quote_centavos === null && quote.fine_centavos === null && quote.interest_centavos === null);
+      complete = false;
+      return { bill_id, quote_centavos: null, fine_centavos: null, interest_centavos: null, rejection_code, message };
+    }
+    const quote_centavos = cents(quote.quote_centavos);
+    const fine_centavos = cents(quote.fine_centavos);
+    const interest_centavos = cents(quote.interest_centavos);
+    valid(message === null && quote_centavos !== '0');
+    // A stale snapshot may predate a change to the live principal.
+    if (!stale) valid(bill?.reason === null && BigInt(quote_centavos) ===
+      BigInt(bill.amount_centavos) + BigInt(fine_centavos) + BigInt(interest_centavos));
+    total += BigInt(quote_centavos);
+    return { bill_id, quote_centavos, fine_centavos, interest_centavos, rejection_code, message };
+  });
+  for (const id of selected) valid(seen.has(id));
+  // The server keeps individual prices but withholds totals outside PostgreSQL bigint.
+  const total_centavos = complete && total <= BigInt('9223372036854775807') ? total.toString() : null;
+  valid(row.total_centavos === total_centavos);
+  const review = { batch_id, stale, is_scheduled, requested_date, effective_settlement_date, total_centavos, retry_of_batch_id, quotes };
+  if (retry_of_batch_id === null) {
+    valid(row.retry_eligible_ids === undefined);
+    return review;
+  }
+  const retry = eligibleIds(row.retry_eligible_ids, bills);
+  if (!stale) for (const id of selected) valid(retry.unique.has(id));
+  return { ...review, retry_eligible_ids: retry.ids };
+}
+
+export async function getWeekly(week: string | undefined, signal: AbortSignal): Promise<WeeklyData> {
+  const data = await request(week === undefined ? '/weekly' : `/weekly?week_start=${isoDate(week)}`, signal);
+  const today = isoDate(data.today);
+  const week_start = monday(data.week_start);
+  const week_end = isoDate(data.week_end);
+  const requested_date = isoDate(data.requested_date);
+  const day = week ?? today;
+  const start = Date.parse(week_start);
+  const previous_week = data.previous_week === null ? null : isoDate(data.previous_week);
+  const next_week = data.next_week === null ? null : isoDate(data.next_week);
+  valid(week_start <= day && day <= week_end && requested_date >= today &&
+    Date.parse(week_end) === start + 6 * 86400000 &&
+    (previous_week === null || Date.parse(previous_week) === start - 7 * 86400000) &&
+    (next_week === null || Date.parse(next_week) === start + 7 * 86400000));
+  const { viewer_role, execution_enabled, schedule_enabled } = data;
+  valid(viewer_role === 'operator' && typeof execution_enabled === 'boolean' && typeof schedule_enabled === 'boolean');
+  const bills = new Map<string, WeeklyBill>();
+  function rows(values: unknown, excluded: boolean) {
+    valid(Array.isArray(values));
+    return values.map(value => {
+      const row = object(value);
+      const bill = {
+        bill_id: identifier(row.bill_id), payee_name: nullableText(row.payee_name),
+        payee_document: nullableText(row.payee_document), due_date: isoDate(row.due_date),
+        amount_centavos: cents(row.amount_centavos), reason: nullableText(row.reason),
+      };
+      valid(!bills.has(bill.bill_id) && bill.due_date >= week_start && bill.due_date <= week_end &&
+        (bill.reason !== null) === excluded && (excluded || (bill.payee_document !== null && bill.amount_centavos !== '0')));
+      bills.set(bill.bill_id, bill);
+      return bill;
+    });
+  }
+  const eligible = rows(data.eligible, false);
+  const excluded = rows(data.excluded, true);
+  const selected = eligibleIds(data.selected, bills);
+  return {
+    workspace_id: workspace(data.workspace_id), viewer_user_id: identifier(data.viewer_user_id),
+    viewer_email: text(data.viewer_email), viewer_role, today, week_start, week_end, previous_week, next_week,
+    requested_date, execution_enabled, schedule_enabled, eligible, excluded, selected: selected.ids,
+    review: weeklyReview(data.review, bills, selected.unique, requested_date, today),
+  };
+}
+
+function reviewReceipt(data: Record<string, unknown>, id: string): WeeklyReceipt {
+  valid(data.action === 'review' && data.applied === true && data.request_id === id);
+  return {
+    action: 'review', applied: true, request_id: id, batch_id: identifier(data.batch_id), week_start: monday(data.week_start),
+  };
+}
+
+export async function reviewWeekly(token: string, body: WeeklyRequest): Promise<WeeklyReceipt> {
+  const { request_id, week_start, requested_date, bill_id, prior_batch_id, new_run } = body;
+  valid(isRequestId(request_id) && Array.isArray(bill_id) && bill_id.length > 0 &&
+    new Set(bill_id).size === bill_id.length && (new_run === undefined || new_run === 'yes'));
+  const data = await request('/weekly/review', undefined, token, {
+    request_id, week_start: monday(week_start), requested_date: isoDate(requested_date), bill_id: bill_id.map(identifier),
+    prior_batch_id: prior_batch_id === undefined ? undefined : identifier(prior_batch_id), new_run,
+  });
+  const receipt = reviewReceipt(data, request_id);
+  valid(receipt.week_start === week_start && receipt.batch_id !== prior_batch_id);
+  return receipt;
+}
+
+export async function weeklyReceipt(id: string): Promise<WeeklyReceipt> {
+  valid(isRequestId(id));
+  return reviewReceipt(await request(`/requests/${id}`), id);
 }
 
 function codeLine(value: unknown): string {
@@ -698,7 +917,7 @@ function approvalItem(
     valid(BigInt(amount_centavos) === BigInt(principal_centavos) + BigInt(fine_centavos) + BigInt(interest_centavos));
   }
   const status = paymentStatus(row.status);
-  valid(status !== 'DRAFT');
+  valid(status !== 'DRAFT' || (effective_due_date !== null && row.rejection_code === null));
   return {
     id, payee_name: nullableText(row.payee_name), payee_document: text(row.payee_document),
     due_date: isoDate(row.due_date), effective_due_date, principal_centavos, fine_centavos, interest_centavos,
@@ -708,10 +927,16 @@ function approvalItem(
 
 function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef): ApprovalDetail {
   const batch = kind === 'batch';
-  valid((batch ? data.batch_id : data.payment_id) === id && data.approval_rule === 'one_approver');
+  valid((batch ? data.batch_id : data.payment_id) === id);
+  const { viewer_role, approval_rule } = data;
+  if (viewer_role === 'admin') throw new ApiError(403);
+  const viewer_email = text(data.viewer_email);
   const requester_email = text(data.requester_email);
-  const approver_email = text(data.approver_email);
-  valid(requester_email !== approver_email);
+  const approver_email = nullableText(data.approver_email);
+  valid(approval_rule === 'one_approver' || approval_rule === 'none');
+  valid((approval_rule === 'none') === (approver_email === null) && requester_email !== approver_email);
+  valid((viewer_role === 'approver' && viewer_email === approver_email) ||
+    (batch && viewer_role === 'operator' && viewer_email === requester_email));
   const requested_date = isoDate(data.requested_date);
   const effective_settlement_date = isoDate(batch ? data.effective_settlement_date : data.settlement_date);
   valid(effective_settlement_date >= requested_date);
@@ -720,10 +945,8 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   valid(typeof execution_enabled === 'boolean' && typeof schedule_enabled === 'boolean' &&
     typeof schedule_paused === 'boolean' && typeof is_scheduled === 'boolean' &&
     typeof locked === 'boolean' && typeof invalidated === 'boolean');
-  const viewer_role = data.viewer_role;
-  valid(viewer_role === 'operator' || viewer_role === 'approver' || viewer_role === 'admin');
   const common = {
-    viewer_user_id: text(data.viewer_user_id), viewer_role, viewer_email: text(data.viewer_email),
+    viewer_user_id: identifier(data.viewer_user_id), viewer_role, viewer_email, approval_rule,
     kind, id, requester_email, approver_email, requested_date, effective_settlement_date,
     execution_enabled, schedule_enabled, schedule_paused, is_scheduled, locked, invalidated,
   } as const;
@@ -732,13 +955,20 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
     const quote_id = data.quote_id === null ? null : identifier(data.quote_id);
     const item = approvalItem(data, id, null, quote_id === null);
     return {
-      ...common, quote_id, items: [item], status: item.status, total_centavos: item.amount_centavos, paid_centavos: null,
+      ...common, week_start: null, can_retry: false, quote_id, items: [item], status: item.status,
+      total_centavos: item.amount_centavos, paid_centavos: null,
     };
   }
 
   const status = text(data.status);
-  valid(['PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING', 'CANCELED', 'REJECTED', 'SETTLED',
-    'PARTIALLY_SETTLED', 'FAILED'].includes(status));
+  const week_start = monday(data.week_start);
+  const { can_retry } = data;
+  valid(typeof can_retry === 'boolean' && (!can_retry || (viewer_role === 'operator' &&
+    ['PROCESSING', 'PARTIALLY_SETTLED', 'FAILED'].includes(status))));
+  valid((status === 'DRAFT' && viewer_role === 'operator') ||
+    ['PENDING_APPROVAL', 'SCHEDULED', 'PROCESSING', 'CANCELED', 'REJECTED', 'SETTLED',
+      'PARTIALLY_SETTLED', 'FAILED'].includes(status));
+  if (status === 'PENDING_APPROVAL' || status === 'REJECTED') valid(approval_rule === 'one_approver');
   valid(Array.isArray(data.items) && data.items.length > 0);
   const seen = new Set<string>();
   let total = BigInt(0);
@@ -751,6 +981,7 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
       (effective_settlement_date <= item.due_date || effective_due_date <= effective_settlement_date));
     valid(!seen.has(item.id));
     seen.add(item.id);
+    valid((status === 'DRAFT') === (item.status === 'DRAFT'));
     if (status === 'PENDING_APPROVAL') valid(item.status === status);
     const amount = BigInt(item.amount_centavos);
     total += amount;
@@ -760,18 +991,40 @@ function approvalDetail(data: Record<string, unknown>, { kind, id }: ApprovalRef
   const total_centavos = cents(data.total_centavos);
   const paid_centavos = data.paid_centavos === null ? null : cents(data.paid_centavos);
   valid(total.toString() === total_centavos && paid.toString() === (paid_centavos ?? '0'));
-  return { ...common, quote_id: null, status, total_centavos, paid_centavos, items };
+  if (can_retry) valid(items.some(item => item.status === 'FAILED'));
+  return { ...common, week_start, can_retry, quote_id: null, status, total_centavos, paid_centavos, items };
+}
+
+function canCancelBatch(detail: ApprovalDetail) {
+  return detail.kind === 'batch' && detail.viewer_role === 'operator' && detail.viewer_email === detail.requester_email &&
+    (detail.status === 'PENDING_APPROVAL' || detail.status === 'SCHEDULED' ||
+      (detail.status === 'PROCESSING' && detail.is_scheduled && detail.items.some(item => item.status === 'RETRY_SCHEDULED')));
+}
+
+function cancelScope(value: unknown): string {
+  valid(typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+  return value;
 }
 
 export async function getApproval(target: ApprovalRef, signal?: AbortSignal): Promise<ApprovalDetail> {
   const path = approvalPath(target) + (target.kind === 'payment' ? '/approval' : '');
-  return approvalDetail(await request(path, signal), target);
+  const data = await request(path, signal);
+  const detail = approvalDetail(data, target);
+  if (detail.status === 'DRAFT') {
+    valid(typeof data.submission_code_active === 'boolean');
+    detail.submission_code_active = data.submission_code_active;
+  }
+  if (canCancelBatch(detail)) detail.cancel_scope = cancelScope(data.cancel_scope);
+  return detail;
 }
 
 export async function requestApprovalCode(token: string, detail: ApprovalDetail): Promise<ApprovalCode> {
-  valid(detail.status === 'PENDING_APPROVAL' && !detail.locked && !detail.invalidated);
+  const submit = detail.viewer_role === 'operator' && detail.kind === 'batch' && detail.status === 'DRAFT';
+  valid(submit || (detail.viewer_role === 'approver' && detail.status === 'PENDING_APPROVAL'));
+  valid(!detail.locked && !detail.invalidated && (detail.kind !== 'batch' || detail.execution_enabled) &&
+    (!detail.is_scheduled || (detail.schedule_enabled && (!detail.schedule_paused || !detail.execution_enabled))));
   const data = await request(`${approvalPath(detail)}/code`, undefined, token, {
-    action: 'approve', quote_id: detail.kind === 'payment' ? identifier(detail.quote_id) : undefined,
+    action: submit ? 'submit' : 'approve', quote_id: detail.kind === 'payment' ? identifier(detail.quote_id) : undefined,
   });
   const confirmed = approvalDetail(data, detail);
   valid(Object.entries(confirmed).every(([key, value]) => key === 'items' || detail[key as keyof ApprovalDetail] === value));
@@ -784,15 +1037,20 @@ async function approvalCommand(
   token: string, target: ApprovalRef, command: string, body?: Record<string, string>,
 ): Promise<void> {
   const data = await request(`${approvalPath(target)}/${command}`, undefined, token, body);
-  if (target.kind === 'batch') approvalDetail(data, target);
-  else outcome(data, target.id);
+  if (target.kind === 'batch') {
+    const detail = approvalDetail(data, target);
+    if (command === 'confirm' || command === 'reject') {
+      const role = body?.action === 'submit' ? 'operator' : 'approver';
+      if (detail.viewer_role !== role) throw new ApiError(403);
+    }
+  } else outcome(data, target.id);
 }
 
 export async function confirmApproval(
-  token: string, target: ApprovalRef, challengeId: string, code: string,
+  token: string, target: ApprovalRef, challengeId: string, code: string, action: 'approve' | 'submit' = 'approve',
 ): Promise<void> {
-  valid(/^\d{5}$/.test(code));
-  await approvalCommand(token, target, 'confirm', { action: 'approve', challenge_id: identifier(challengeId), code });
+  valid(/^\d{5}$/.test(code) && (action === 'approve' || (action === 'submit' && target.kind === 'batch')));
+  await approvalCommand(token, target, 'confirm', { action, challenge_id: identifier(challengeId), code });
 }
 
 export async function rejectApproval(token: string, target: ApprovalRef, reason: RejectReason): Promise<void> {
@@ -805,4 +1063,29 @@ export async function invalidateApproval(token: string, target: ApprovalRef, cha
 
 export async function reconcileApproval(token: string, target: ApprovalRef): Promise<void> {
   await approvalCommand(token, target, 'reconcile');
+}
+
+export async function cancelBatch(token: string, detail: ApprovalDetail): Promise<void> {
+  valid(canCancelBatch(detail));
+  const data = await request(`${approvalPath(detail)}/cancel`, undefined, token, {
+    cancel_scope: cancelScope(detail.cancel_scope),
+  });
+  const result = approvalDetail(data, detail);
+  const retries = detail.status === 'PROCESSING';
+  valid(result.viewer_role === 'operator' && result.viewer_user_id === detail.viewer_user_id &&
+    result.viewer_email === detail.viewer_email && result.items.length === detail.items.length &&
+    (retries ? ['PROCESSING', 'PARTIALLY_SETTLED', 'FAILED'].includes(result.status) : result.status === 'CANCELED'));
+  const reviewed = new Map(detail.items.map(item => [item.id, item]));
+  for (const item of result.items) {
+    const before = reviewed.get(item.id);
+    valid(before && before.amount_centavos === item.amount_centavos);
+    const canceled = !retries || before.status === 'RETRY_SCHEDULED' || before.status === 'CANCELED';
+    valid((item.status === 'CANCELED') === canceled);
+  }
+}
+
+export async function retryBatch(token: string, id: string): Promise<{ week_start: string; batch_id: string }> {
+  const data = await request(`/batches/${identifier(id)}/retry`, undefined, token);
+  valid(data.status === 'DRAFT' && data.batch_id !== id);
+  return { week_start: monday(data.week_start), batch_id: identifier(data.batch_id) };
 }

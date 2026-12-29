@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { paymentStatuses, type ApprovalRef, type PaymentFilters, type PaymentResults, type PaymentRow } from './api';
+import { DemoAction } from './DemoAction';
 import { DueDate } from './DueDate';
 import type { PaymentTarget } from './PaymentFlow';
 import { pendingKey, store } from './pending';
@@ -16,6 +17,9 @@ type Props = ScreenProps & {
   onFilters: (next: PaymentFilters) => void;
   onOpen: (target: PaymentTarget) => void;
   onApproval: (target: ApprovalRef, workspaceId: string) => void;
+  token: string;
+  onIngested: () => Promise<void>;
+  onAccessDenied: () => void;
 };
 
 const tabs = [['overview', 'All'], ['pending', 'Pending'], ['drafts', 'Drafts']] as const;
@@ -114,7 +118,8 @@ function Payment({ row, masked, open }: { row: PaymentRow; masked: boolean; open
   );
 }
 
-export function Payments({ user, data, filters, onFilters, onOpen, onApproval, refreshing, onRefresh, onLogout }: Props) {
+export function Payments({ user, data, filters, onFilters, onOpen, onApproval, refreshing, onRefresh, onLogout,
+  token, onIngested, onAccessDenied }: Props) {
   const open = data && user.role === 'operator' && !refreshing
     ? (row: PaymentRow | null, recovery?: Recovery) =>
       onOpen({ workspaceId: data.workspace_id, scheduleEnabled: data.schedule_enabled, row, recovery })
@@ -126,8 +131,12 @@ export function Payments({ user, data, filters, onFilters, onOpen, onApproval, r
       const target: ApprovalRef = row.batch_id ? { kind: 'batch', id: row.batch_id } : { kind: 'payment', id: row.payment_id };
       return () => onApproval(target, data.workspace_id);
     }
-    if (open && !row.batch_id && row.requester_user_id === user.user_id &&
-        (row.status === 'DRAFT' ? row.draft_id : row.has_quote)) return () => open(row);
+    if (!open || row.requester_user_id !== user.user_id) return;
+    if (row.batch_id) {
+      const id = row.batch_id;
+      return () => onApproval({ kind: 'batch', id }, data.workspace_id);
+    }
+    if (row.status === 'DRAFT' ? row.draft_id : row.has_quote) return () => open(row);
   }
 
   const [masked, setMasked] = useState(true);
@@ -186,8 +195,18 @@ export function Payments({ user, data, filters, onFilters, onOpen, onApproval, r
         <View style={styles.header}>
           <PageHeader title="Payments" masked={masked} onToggle={() => setMasked(!masked)}
             refreshing={refreshing} onRefresh={onRefresh} onLogout={onLogout} />
-          {open && data && <NewPayment key={data.workspace_id} workspace={data.workspace_id} userId={user.user_id}
-            onPress={recovery => open(null, recovery)} />}
+          {user.role === 'operator' && data && (
+            <View style={styles.commands}>
+              {open && <View style={styles.command}>
+                <NewPayment key={data.workspace_id} workspace={data.workspace_id} userId={user.user_id}
+                  onPress={recovery => open(null, recovery)} />
+              </View>}
+              <View style={styles.command}>
+                <DemoAction action="ingest" user={user} workspaceId={data.workspace_id} token={token}
+                  refreshing={refreshing} onApplied={onIngested} onAccessDenied={onAccessDenied} />
+              </View>
+            </View>
+          )}
           <View style={styles.row}>
             <TextInput
               testID="payment-search"
@@ -288,10 +307,12 @@ export function Payments({ user, data, filters, onFilters, onOpen, onApproval, r
 const styles = StyleSheet.create({
   content: { width: '100%', maxWidth: 600, alignSelf: 'center', paddingHorizontal: space.md, paddingBottom: space.xl },
   header: { gap: space.sm, paddingBottom: space.sm },
+  commands: { flexDirection: 'row', flexWrap: 'wrap', gap: space.sm, alignItems: 'flex-end' },
+  command: { flexGrow: 1, flexBasis: 140 },
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: space.sm },
   search: { flexGrow: 1, flexBasis: '60%', minHeight: 44, backgroundColor: colors.white, color: colors.ink, fontSize: 15, borderRadius: 8, borderWidth: 1, borderColor: colors.border, paddingHorizontal: space.sm },
   button: { minHeight: 44, minWidth: 44, justifyContent: 'center' },
-  primary: { minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: space.md, backgroundColor: colors.accent, borderRadius: 8 },
+  primary: { minHeight: 48, justifyContent: 'center', alignItems: 'center', paddingHorizontal: space.sm, backgroundColor: colors.accent, borderRadius: 12 },
   primaryText: { fontSize: 15, fontWeight: '600', color: colors.white },
   disabled: { opacity: 0.6 },
   action: { fontSize: 15, fontWeight: '600', color: colors.accent },
