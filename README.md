@@ -162,6 +162,9 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
   As Operator, **Auto-ingest** adds 5–10 unpaid sample drafts to the current
   São Paulo week. **Done** acknowledges the receipt. If interrupted, check
   the saved request or retry that same ID, not a second import.
+  If an import finishes while you are editing a weekly run, **Refresh**
+  shows the new drafts and discards unsaved edits. **Review** checks and
+  saves your current selection instead.
 - **Weekly** is for operators. Choose the week, check exclusions, select
   eligible boletos and set one payment date. **Review** saves the itemized
   quotes, not an authorization. If a quote is missing, remove or correct the

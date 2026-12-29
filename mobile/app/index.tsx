@@ -134,7 +134,8 @@ export default function Workspace() {
   function refreshDrafts() {
     cache.removeQueries({ queryKey: [...actorKey, 'Payments'], type: 'inactive' });
     void cache.resetQueries({ queryKey: [...actorKey, 'Home'] });
-    void cache.resetQueries({ queryKey: [...actorKey, 'Weekly'] });
+    // A late import must not replace an open selection. Review revalidates it under lock.
+    cache.removeQueries({ queryKey: [...actorKey, 'Weekly'], type: 'inactive' });
     return cache.invalidateQueries({ queryKey: [...actorKey, 'Payments'] });
   }
 
@@ -170,8 +171,7 @@ export default function Workspace() {
         if (!picking.current) setEditor(null);
         setDecision(null);
         setFilters(allPayments);
-        // A matched receipt can finish clearing while hidden. Reload its destination after revalidation.
-        setWeek(destination => destination.request_id ? destination : {});
+        // Keep the week and review destination, not its private data. Reload after revalidation.
         cache.removeQueries({ queryKey: privateKey });
       } else if (!changingSession.current) {
         void cache.invalidateQueries({ queryKey: sessionKey });
@@ -310,7 +310,11 @@ export default function Workspace() {
       : <Weekly key={`${data.workspace_id}:${data.week_start}:${data.review?.batch_id ?? ''}`}
           {...props} data={data} token={current.csrf_token} recovery={recovery} onWeek={chooseWeek}
           deliveredId={week.request_id} recovered={week.recovered} onRefresh={() => chooseWeek(data.week_start)}
-          onReviewed={showReview} onOpen={target => openApproval(target, data.workspace_id)} onAccessDenied={blockAccess} />;
+          onReviewed={showReview} onOpen={target => {
+            // Submission can remove the draft. Its outcome now belongs to batch recovery.
+            setWeek({ week_start: data.week_start });
+            openApproval(target, data.workspace_id);
+          }} onAccessDenied={blockAccess} />;
   } else if (view.data?.tab === 'Tasks' && current.user.role === 'approver') {
     const { data, recovery } = view.data;
     screen = <Tasks {...props} data={data} recovery={recovery} onOpen={target => openApproval(target, data.workspace_id)} />;

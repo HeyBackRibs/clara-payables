@@ -454,9 +454,18 @@ def test_retry_only_definitive_unpaid_member_preserves_existing_web_origin(
     assert result["status"] == ("PROCESSING" if timeout else "PARTIALLY_SETTLED")
     assert result["can_retry"]
     _member(db, bid, "bill-1", 10210, "PROVIDER_INTERNAL_ERROR")
-    _member(
-        db, bid, "bill-2", 9790, "PROCESSING" if timeout else "PAID", timeout=timeout
-    )
+
+    def sibling_attempt():
+        status = "PROCESSING" if timeout else "PAID"
+        key = _member(db, bid, "bill-2", 9790, status, timeout=timeout)
+        payment_id, attempt_id = db.execute(
+            """SELECT payment_id, attempt_id FROM payments
+               WHERE batch_id=%s AND bill_id='bill-2'""",
+            (bid,),
+        ).fetchone()
+        return payment_id, attempt_id, key
+
+    original = sibling_attempt()
     assert db.execute(
         """SELECT p.payment_id, p.entry_channel, d.entry_channel FROM payments p
            JOIN payment_drafts d USING (company_id, payment_id, draft_id)
@@ -484,3 +493,4 @@ def test_retry_only_definitive_unpaid_member_preserves_existing_web_origin(
         (replacement,),
     ).fetchall() == [("bill-1", pid, "web")]
     _member(db, replacement, "bill-1", 10210, "PAID")
+    assert sibling_attempt() == original
