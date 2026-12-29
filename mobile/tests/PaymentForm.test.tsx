@@ -40,6 +40,10 @@ async function press(name: string) {
   await fireEvent.press(screen.getByRole('button', { name }));
 }
 
+async function toggleSchedule() {
+  await fireEvent.press(screen.getByRole('checkbox', { name: 'Schedule for later' }));
+}
+
 async function enter(label: string, value: string) {
   await fireEvent.changeText(screen.getByLabelText(label), value);
 }
@@ -63,7 +67,7 @@ test.each(['denied', 'unavailable'])('camera %s leaves the original entry editab
   else permission.mockRejectedValueOnce(new Error('No camera'));
   const request = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(known));
   await render(<PaymentForm {...props} />);
-  await press('Schedule');
+  await toggleSchedule();
   await pick('Requested date (São Paulo)');
   const barcode = '00096166700000100010000000000000000000000001';
   const invalid = `8${barcode.slice(1)}`;
@@ -80,7 +84,7 @@ test.each(['denied', 'unavailable'])('camera %s leaves the original entry editab
   expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({ payment_code: code });
   expect(screen.getByText('Principal · R$ 100,01')).toBeVisible();
   expect(props.onSave).not.toHaveBeenCalled();
-  await press('Save & review');
+  await press('Review schedule');
   expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: '' },
     { timing: 'schedule', settlement_date: '2026-12-24' });
 });
@@ -88,7 +92,7 @@ test.each(['denied', 'unavailable'])('camera %s leaves the original entry editab
 test('a pasted variable line requires details and converts BRL exactly, never rounding or truncating', async () => {
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json({ payment_code: variable, source: 'typed', bill: null, encoded_amount_centavos: null }));
   await render(<PaymentForm {...props} scheduleEnabled={false} />);
-  expect(screen.queryByText('Schedule')).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: 'Schedule for later' })).toBeNull();
   await enter('Boleto code', `00190.00033 ${variable.slice(10)}`);
   await press('Check code');
   await press('Save draft');
@@ -98,7 +102,7 @@ test('a pasted variable line requires details and converts BRL exactly, never ro
   await pick('Due date');
   for (const malformed of ['0,00', '1.234', '-1', '1e3', '92233720368547758,08']) {
     await enter('Amount (R$)', malformed);
-    await press('Save & review');
+    await press('Pay now');
     expect(screen.getByRole('alert')).toHaveTextContent(/positive amount/);
   }
   expect(props.onSave).not.toHaveBeenCalled();
@@ -108,19 +112,19 @@ test('a pasted variable line requires details and converts BRL exactly, never ro
   expect(props.onSave).toHaveBeenCalledWith({ payment_code: variable, payee_name: 'Loja', payee_document: '123.456.789-00',
     due_date: '2026-12-24', amount_centavos: '9007199254740993', expense_details: '' }, null);
   await enter('Amount (R$)', '0001.2');
-  await press('Save & review');
+  await press('Pay now');
   expect(props.onSave).toHaveBeenLastCalledWith(expect.objectContaining({ amount_centavos: '120' }), { timing: 'now' });
 });
 
 test('auto-fill leaves the chosen São Paulo date intact and locks the encoded amount', async () => {
   const request = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(demo));
   await render(<PaymentForm {...props} />);
-  await press('Schedule');
+  await toggleSchedule();
   await pick('Requested date (São Paulo)');
   await press('Auto-fill');
   expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({ demo: '1', timing: 'schedule' });
   expect(screen.queryByLabelText('Amount (R$)')).toBeNull();
-  await press('Save & review');
+  await press('Review schedule');
   expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: 'Supplies' },
     { timing: 'schedule', settlement_date: '2026-12-24' });
 });
@@ -157,6 +161,7 @@ test('a failed replacement preserves checked details; an edited code cannot subm
   jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(known)).mockRejectedValueOnce(new Error('offline'));
   await render(<PaymentForm {...props} />);
   await enter('Boleto code', code);
+  expect(screen.queryByRole('button', { name: 'Pay now' })).toBeNull();
   await press('Check code');
   expect(screen.queryByLabelText('Payee name')).toBeNull();
   await enter('Expense details', 'Keep this');
@@ -165,7 +170,7 @@ test('a failed replacement preserves checked details; an edited code cannot subm
   expect(screen.getByText('Papelaria')).toBeVisible();
   expect(screen.getByLabelText('Expense details')).toHaveDisplayValue('Keep this');
   await enter('Boleto code', variable);
-  expect(screen.queryByText('Save & review')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Pay now' })).toBeNull();
   expect(screen.queryByText('Save draft')).toBeNull();
   await press('Discard draft');
   expect(props.onCancel).toHaveBeenCalledTimes(1);
@@ -181,23 +186,30 @@ test('late lookup cannot replace a newer edit or unlock saving', async () => {
   await enter('Boleto code', variable);
   await act(async () => { pending.resolve(json(known)); });
   expect(screen.getByLabelText('Boleto code')).toHaveDisplayValue(variable);
+  expect(screen.queryByRole('button', { name: 'Pay now' })).toBeNull();
   expect(screen.queryByText('Save draft')).toBeNull();
 });
 
 test('saved fields stay locked, busy prevents actions and scheduling needs a date before review', async () => {
   const saved = { draft_id: draftId, payment_id: 'payment', payment_code: code, bill, expense_details: 'Filed' };
   await render(<PaymentForm {...props} saved={saved} busy />);
-  expect(screen.getByRole('button', { name: 'Review' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Pay now' })).toBeDisabled();
   expect(screen.getByRole('button', { name: 'Cancel draft' })).toBeDisabled();
   await screen.rerender(<PaymentForm {...props} saved={saved} />);
   expect(screen.queryByLabelText('Boleto code')).toBeNull();
   expect(screen.queryByText('Scan barcode')).toBeNull();
   expect(screen.queryByText('Save draft')).toBeNull();
-  await press('Schedule');
-  await press('Review');
+  await toggleSchedule();
+  expect(screen.getByRole('checkbox', { name: 'Schedule for later' })).toBeChecked();
+  expect(screen.queryByRole('button', { name: 'Pay now' })).toBeNull();
+  await press('Review schedule');
+  expect(screen.getByRole('alert')).toHaveTextContent('Choose a requested payment date.');
+  await pick('Requested date (São Paulo)');
+  await toggleSchedule();
+  expect(screen.getByRole('checkbox', { name: 'Schedule for later' })).not.toBeChecked();
+  expect(screen.queryByRole('button', { name: 'Requested date (São Paulo)' })).toBeNull();
   expect(props.onSave).not.toHaveBeenCalled();
   await press('Pay now');
-  await press('Review');
   expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: 'Filed' }, { timing: 'now' });
   await press('Cancel draft');
   expect(props.onCancel).toHaveBeenCalledTimes(1);

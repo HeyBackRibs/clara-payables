@@ -152,7 +152,7 @@ def test_mobile_manual_barcode_lookup(browser, mobile_server, registry_sends):
         code.fill("80191000000000000000000300000000000000000000")
         check.click()
         expect(page.get_by_role("alert")).to_contain_text("Invalid boleto barcode")
-        expect(page.get_by_role("button", name="Save & review")).to_have_count(0)
+        expect(page.get_by_role("button", name="Pay now")).to_have_count(0)
         assert not lookups
         code.fill("00096166700000100010000000000000000000000001")
         check.click()

@@ -56,6 +56,9 @@ def test_native_flow(mobile_server, db, registry_sends, flow):
                 lookups.append(request.json)
     elif flow != "home":
         _enable_execution(db)
+        if flow == "individual":
+            db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=true")
+            db.execute("UPDATE companies SET ap_scheduled_payments_enabled=true")
     db.commit()
     before = db.execute("SELECT * FROM ledger_entries ORDER BY entry_id").fetchall()
     camera = flow == "barcode" and os.environ.get("CAMERA_SCAN") == "1"

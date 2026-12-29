@@ -1,5 +1,6 @@
 // Hallmark · Index-First · modern-minimal · Clara native · N1b / Ft1 · no motion
 // Pre-emit critique: P5 H5 E4 S5 R5 V4
+import Check from 'lucide-react-native/icons/check';
 import Eye from 'lucide-react-native/icons/eye';
 import EyeOff from 'lucide-react-native/icons/eye-off';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
@@ -19,6 +20,18 @@ type Visibility = { masked: boolean; onToggle: () => void };
 
 function button({ pressed }: { pressed: boolean }) {
   return [styles.button, pressed && styles.pressed];
+}
+
+export function checkbox(label: string, checked: boolean | 'mixed', toggle: () => void, disabled = false) {
+  return (
+    <Pressable accessibilityRole="checkbox" accessibilityLabel={label} aria-checked={checked}
+      disabled={disabled} onPress={toggle} style={[styles.checkRow, disabled && styles.pressed]}>
+      <View style={[styles.box, !!checked && styles.checked]}>
+        {checked === 'mixed' ? <View style={styles.dash} /> : checked && <Check size={17} color={colors.white} />}
+      </View>
+      <Text style={styles.choice}>{label}</Text>
+    </Pressable>
+  );
 }
 
 function EyeButton({ masked, onToggle, light }: Visibility & { light?: boolean }) {
@@ -91,6 +104,11 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: space.sm },
   button: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
   pressed: { opacity: 0.6 },
+  checkRow: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: space.sm },
+  choice: { flex: 1, color: colors.ink, fontWeight: '600', fontSize: 16 },
+  box: { width: 22, height: 22, borderWidth: 1, borderColor: colors.border, borderRadius: 5, alignItems: 'center', justifyContent: 'center' },
+  checked: { backgroundColor: colors.accent, borderColor: colors.accent },
+  dash: { width: 12, height: 2, backgroundColor: colors.white },
   action: { fontSize: 15, color: colors.accent, fontWeight: '600' },
   demo: { fontSize: 14, color: colors.green, fontWeight: '600' },
   identity: { flex: 1, gap: space.xs },
