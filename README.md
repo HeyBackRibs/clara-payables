@@ -981,9 +981,20 @@ The full suite includes Playwright against a disposable PostgreSQL database
 and a loopback server. Install Google Chrome, then run
 `uv run pytest -q tests/e2e` to exercise the browser journeys alone.
 
-**Application checks** requires every Linux job to pass on pull requests to
-`main` and pushes to `main`. CI distributes Python tests by test ID and
-runs iOS, Android and the exported companion in separate jobs.
+**Application checks** runs the full suite on pushes to `main`. On pull
+requests it checks the entire PR, including both sides of renames. Every
+selected job must pass. All PRs keep financial and static checks, preflight
+tests and session archive checks.
+
+- Documentation alone needs no mobile installation or browser suite.
+- Web changes run backend and browser tests. Changes to the web-to-phone
+  handoff also test the web export, without native builds or Jest.
+- Mobile changes run type checking, iOS and Android Jest, all Expo exports
+  and the exported companion tests. Mobile API changes also run the backend.
+- Shared code, SQL, CI, unknown paths or an unreadable diff run everything.
+
+HeadGate runs independently of this selection.
+
 To run the application suite locally, put Node.js and the PostgreSQL 16
 server and client binaries on `PATH`, then run:
 

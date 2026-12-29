@@ -5,12 +5,28 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          matrix=$(node .github/scripts/application-ci.mjs)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
   test:
+    needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: {suite: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, tests/e2e, tests/batches/test_rehearsal.py, mobile]}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env: {SUITE: "${{ matrix.suite }}", TZ: UTC}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,26 +34,35 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {version: '0.11.2', enable-cache: false}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with: {node-version: 24, cache: "${{ matrix.suite == 'mobile' && 'npm' || '' }}", cache-dependency-path: mobile/package-lock.json}
+        with:
+          node-version: 24
+          cache: ${{ (matrix.suite == 'mobile' || matrix.suite == 'handoff') && 'npm' || '' }}
+          cache-dependency-path: mobile/package-lock.json
       - run: |
           uv sync --locked --python 3.12
           for tool in postgres psql pg_ctl initdb; do /usr/lib/postgresql/16/bin/"$tool" --version; done
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           report="--junitxml=$RUNNER_TEMP/pytest.xml"
-          if [[ $SUITE == mobile ]]; then
+          if [[ $SUITE == smoke ]]; then
+            PAYABLES_PYTEST_ADDOPTS="$report -k 'preflight or test_archive_publication or test_archive_rollback or test_session_export'" ./scripts/verify.sh --full
+          elif [[ $SUITE == mobile || $SUITE == handoff ]]; then
             export EXPO_NO_TELEMETRY=1 MOBILE_WEB_EXPORT="$RUNNER_TEMP/mobile-export"
             npm --prefix mobile ci --ignore-scripts --no-fund --no-audit --prefer-offline
-            npm --prefix mobile run typecheck & types=$!
-            npm --prefix mobile test -- --ci --preset jest-expo/ios & ios=$!
-            npm --prefix mobile test -- --ci --preset jest-expo/android & android=$!
-            (cd mobile && npx --no-install expo export --platform all --max-workers 4 --output-dir "$MOBILE_WEB_EXPORT")
+            platform=web
+            if [[ $SUITE == mobile ]]; then
+              platform=all
+              npm --prefix mobile run typecheck & types=$!
+              npm --prefix mobile test -- --ci --preset jest-expo/ios & ios=$!
+              npm --prefix mobile test -- --ci --preset jest-expo/android & android=$!
+            fi
+            (cd mobile && npx --no-install expo export --platform "$platform" --max-workers 4 --output-dir "$MOBILE_WEB_EXPORT")
             .venv/bin/pytest -q "$report" tests/e2e/mobile_export.py
-            wait "$types"; wait "$ios"; wait "$android"
+            if [[ $SUITE == mobile ]]; then wait "$types"; wait "$ios"; wait "$android"; fi
           elif [[ $SUITE == tests/* ]]; then
             .venv/bin/pytest -q "$report" "$SUITE"
           else
             uv pip install --no-deps --require-hashes -r - <<< 'pytest-shard==0.1.2 --hash=sha256:407a1df385cebe1feb9b4d2e7eeee8b044f8a24f0919421233159a17c59be2b9'
-            opts="$report --shard-id=$SUITE --num-shards=$((${{ strategy.job-total }} - 3)) --ignore=tests/e2e --ignore=tests/batches/test_rehearsal.py"
+            opts="$report --shard-id=$SUITE --num-shards=${{ matrix.shards }} --ignore=tests/e2e --ignore=tests/batches/test_rehearsal.py"
             if [[ $SUITE == 0 ]]; then PAYABLES_PYTEST_ADDOPTS="$opts" ./scripts/verify.sh --full
             else PYTEST_ADDOPTS="$opts" .venv/bin/pytest -q; fi
           fi
@@ -50,8 +75,9 @@ jobs:
           PY
   checks:
     name: Application checks
-    needs: test
+    needs: [plan, test]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 1
-    steps: [{run: "test '${{ needs.test.result }}' = success"}]
+    steps:
+      - run: test '${{ needs.plan.result }}' = success && test '${{ needs.test.result }}' = success
