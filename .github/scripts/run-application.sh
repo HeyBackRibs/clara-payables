@@ -21,33 +21,29 @@ PY
 }
 
 case "$SUITE" in
+  backend|full)
+    mode=--ci
+    if [[ $SUITE == full ]]; then mode=--full; fi
+    checked "$mode" --ignore=tests/e2e --ignore=tests/batches/test_rehearsal.py
+    checked tests/batches/test_rehearsal.py ;;
+  web) checked tests/e2e ;;
   smoke)
     checked --ci -m preflight
     for group in archive_publication archive_rollback session_export; do
       checked "tests/test_$group.py"
     done ;;
-  ios|android|mobile|handoff)
+  mobile|handoff)
     npm --prefix mobile ci --ignore-scripts --no-fund --no-audit --prefer-offline
-    if [[ $SUITE == ios || $SUITE == android ]]; then
-      if [[ $SUITE == ios ]]; then npm --prefix mobile run typecheck; fi
-      npm --prefix mobile test -- --ci --preset "jest-expo/$SUITE"
-    else
-      platform=web
-      if [[ $SUITE == mobile ]]; then platform=all; fi
-      export EXPO_NO_TELEMETRY=1 MOBILE_WEB_EXPORT="$RUNNER_TEMP/mobile-export"
-      (cd mobile && npx --no-install expo export --platform "$platform" --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
-      checked tests/e2e/mobile_export.py
-    fi ;;
-  tests/*) checked "$SUITE" ;;
-  [0-9]*)
-    uv pip install --no-deps --require-hashes -r - <<< 'pytest-shard==0.1.2 --hash=sha256:407a1df385cebe1feb9b4d2e7eeee8b044f8a24f0919421233159a17c59be2b9'
-    opts=("--shard-id=$SUITE" "--num-shards=$SHARDS" --ignore=tests/e2e --ignore=tests/batches/test_rehearsal.py)
-    if [[ $SUITE == 0 ]]; then
-      mode=--ci
-      if [[ ${FULL:-} == true ]]; then mode=--full; fi
-      checked "$mode" "${opts[@]}"
-    else
-      checked "${opts[@]}"
-    fi ;;
+    platform=web
+    if [[ $SUITE == mobile ]]; then
+      platform=all
+      npm --prefix mobile run typecheck
+      for preset in ios android; do
+        npm --prefix mobile test -- --ci --preset "jest-expo/$preset"
+      done
+    fi
+    export EXPO_NO_TELEMETRY=1 MOBILE_WEB_EXPORT="$RUNNER_TEMP/mobile-export"
+    (cd mobile && npx --no-install expo export --platform "$platform" --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
+    checked tests/e2e/mobile_export.py ;;
   *) echo "Unknown application suite: $SUITE" >&2; exit 1 ;;
 esac

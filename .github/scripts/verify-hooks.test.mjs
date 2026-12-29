@@ -26,7 +26,7 @@ test('CI keeps tracked checks and application options but only full runs both e2
   command('.venv/bin/bun', 'echo "$*"; if [ "$2" = "$FAIL" ]; then exit 17; fi');
   command('scripts/verify-e2e.sh', 'echo verify-e2e; if [ "$FAIL" = verify-e2e ]; then exit 18; fi');
 
-  const opts = '--junitxml=app.xml --shard-id=0';
+  const opts = '--junitxml=app.xml --ignore=tests/e2e';
   function run(mode, fail = '') {
     return spawnSync('bash', ['scripts/verify.sh', mode], { cwd, encoding: 'utf8', env: {
       PATH: `${cwd}/.venv/bin:${process.env.PATH}`, PYTEST_ADDOPTS: '-x', PAYABLES_PYTEST_ADDOPTS: opts, FAIL: fail,

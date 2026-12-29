@@ -1044,19 +1044,19 @@ The full suite includes Playwright against a disposable PostgreSQL database
 and a loopback server. Install Google Chrome, then run
 `uv run pytest -q tests/e2e` to exercise the browser journeys alone.
 
-**Application checks** runs the full suite on pushes to `main`. On pull
-requests it checks the entire PR, including both sides of renames. Every
-selected job must pass. All PRs keep financial and static checks, payment
-preflight and session archive checks. The smoke job requires a separate
-report for preflight and for each archive module. When backend tests run
-instead, those cases are included in the shard reports.
+**Application checks** is one job on one runner. It runs the full suite on
+pushes to `main`. On pull requests it selects steps from the entire PR,
+including both sides of renames. Every selected step must pass. All PRs
+keep financial and static checks, payment preflight and session archive
+checks. The smoke step requires a separate report for preflight and for
+each archive module. Backend runs include those cases in the main report.
 
 - Documentation alone needs no mobile installation or browser suite.
 - Web changes run backend and browser tests. Changes to the web-to-phone
   handoff also test the web export, without native builds or Jest.
-- Mobile changes run iOS Jest, Android Jest and Expo on separate runners.
-  Type checking runs before iOS Jest. Expo builds all platforms and tests
-  the exported companion. Mobile API changes also run the backend.
+- Mobile changes install dependencies once, then run type checking, iOS
+  Jest, Android Jest and Expo in sequence. Expo builds all platforms before
+  the companion tests. Mobile API changes also run the backend.
 - Shared code, SQL, CI, unknown paths or an unreadable diff run everything.
 
 The required **HeadGate tests** job runs the suite selection and execution
@@ -1076,7 +1076,7 @@ uv sync --locked --python 3.12
   Also run the tests for the specific feature you changed.
 - **Before review**, `--full` scans all tracked application code and runs
   every application test. CI rejects missing or empty pytest reports and
-  skipped tests in each job that runs pytest. Optional `test:e2e` scripts
+  skipped tests for every pytest invocation. Optional `test:e2e` scripts
   and `scripts/verify-e2e.sh` run only in full validation, not in reduced CI.
 
 Both modes run Ruff and JavaScript syntax checks. Tests run with a UTC host

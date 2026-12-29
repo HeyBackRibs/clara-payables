@@ -4,58 +4,47 @@ permissions: {contents: read}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  plan:
+  checks:
+    name: Application checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
+    timeout-minutes: 20
+    env: {TZ: UTC}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 0}
-      - id: select
+      - name: Select affected checks
+        id: select
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          matrix=$(node .github/scripts/application-ci.mjs)
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-  test:
-    needs: plan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    env:
-      SUITE: ${{ matrix.suite }}
-      SHARDS: ${{ matrix.shards }}
-      FULL: ${{ matrix.full && 'true' || 'false' }}
-      TZ: UTC
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
+          plan=$(node .github/scripts/application-ci.mjs)
+          echo "plan=$plan" | tee -a "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: matrix.suite != 'ios' && matrix.suite != 'android'
         with: {version: '0.11.2', enable-cache: false}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24
-          cache: ${{ contains(fromJSON('["ios","android","mobile","handoff"]'), matrix.suite) && 'npm' || '' }}
+          cache: ${{ fromJSON(steps.select.outputs.plan).mobile != 'none' && 'npm' || '' }}
           cache-dependency-path: mobile/package-lock.json
       - name: Prepare Python and PostgreSQL 16
-        if: matrix.suite != 'ios' && matrix.suite != 'android'
+        id: prepare
         run: |
           uv sync --locked --python 3.12
           for tool in postgres psql pg_ctl initdb; do /usr/lib/postgresql/16/bin/"$tool" --version; done
           echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
-      - name: Run selected application suite
+      - name: Static checks and ${{ fromJSON(steps.select.outputs.plan).application }} tests
+        env:
+          SUITE: ${{ fromJSON(steps.select.outputs.plan).application }}
         run: bash .github/scripts/run-application.sh
-  checks:
-    name: Application checks
-    needs: [plan, test]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 1
-    steps:
-      - run: test '${{ needs.plan.result }}' = success && test '${{ needs.test.result }}' = success
+      - name: Web browser tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && fromJSON(steps.select.outputs.plan).web"
+        env: {SUITE: web}
+        run: bash .github/scripts/run-application.sh
+      - name: Mobile or web-to-phone checks
+        if: "!cancelled() && steps.prepare.outcome == 'success' && fromJSON(steps.select.outputs.plan).mobile != 'none'"
+        env:
+          SUITE: ${{ fromJSON(steps.select.outputs.plan).mobile }}
+        run: bash .github/scripts/run-application.sh
