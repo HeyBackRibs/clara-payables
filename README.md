@@ -1047,8 +1047,9 @@ and a loopback server. Install Google Chrome, then run
 **Application checks** runs the full suite on pushes to `main`. On pull
 requests it checks the entire PR, including both sides of renames. Every
 selected job must pass. All PRs keep financial and static checks, payment
-preflight and session archive checks. Reduced runs require results from
-preflight and each archive module independently.
+preflight and session archive checks. The smoke job requires a separate
+report for preflight and for each archive module. When backend tests run
+instead, those cases are included in the shard reports.
 
 - Documentation alone needs no mobile installation or browser suite.
 - Web changes run backend and browser tests. Changes to the web-to-phone
