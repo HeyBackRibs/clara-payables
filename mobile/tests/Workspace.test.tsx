@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { Camera, type PermissionResponse } from 'expo-camera';
 import { randomUUID } from 'expo-crypto';
 import { getDocumentAsync, type DocumentPickerResult } from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
@@ -16,6 +17,10 @@ jest.mock('expo-crypto', () => ({
   CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
   digestStringAsync: async (_algorithm: string, value: string) =>
     jest.requireActual('node:crypto').createHash('sha256').update(value).digest('hex'),
+}));
+jest.mock('expo-camera', () => ({
+  Camera: { requestCameraPermissionsAsync: jest.fn() },
+  CameraView: jest.requireActual('react-native').View,
 }));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: jest.fn(), deleteItemAsync: jest.fn() }));
@@ -85,6 +90,7 @@ afterEach(() => {
   AppState.currentState = initialState;
   jest.restoreAllMocks();
   jest.mocked(getDocumentAsync).mockReset();
+  jest.mocked(Camera.requestCameraPermissionsAsync).mockReset();
   jest.mocked(SecureStore.getItemAsync).mockReset();
   jest.mocked(SecureStore.setItemAsync).mockReset();
   jest.mocked(SecureStore.deleteItemAsync).mockReset();
@@ -388,6 +394,43 @@ async function openNewPayment() {
   await fireEvent.changeText(await screen.findByLabelText('Boleto code'), paymentCode);
   return changeState;
 }
+
+const barcode = '00096166700000100010000000000000000000000001';
+const scannedLine = '00090000010000000000000000000018616670000010001';
+
+test.each([true, false])('camera permission returning from the OS requires the same verified session (%s)', async same => {
+  const changeState = await openNewPayment();
+  const grant = Promise.withResolvers<PermissionResponse>();
+  const session = Promise.withResolvers<api.Session>();
+  jest.mocked(Camera.requestCameraPermissionsAsync).mockReturnValueOnce(grant.promise);
+  jest.mocked(api.getSession).mockReturnValueOnce(session.promise);
+  const lookup = jest.spyOn(api, 'lookupBoleto').mockResolvedValue({
+    payment_code: scannedLine, source: 'typed',
+    bill: { payee_name: 'Papelaria Demo', payee_document: '00000000000002', due_date: '2026-12-21', amount_centavos: '10001' },
+  });
+  const save = jest.spyOn(api, 'saveDraft');
+  await press('Scan barcode');
+  await changeState('background');
+  await act(async () => grant.resolve({ granted: true } as PermissionResponse));
+  await changeState('active');
+  expect(await screen.findByText('Checking your session…')).toBeVisible();
+  expect(screen.queryByTestId('boleto-camera', { includeHiddenElements: true })).toBeNull();
+  await act(async () => session.resolve(same ? signedIn : { ...signedIn, csrf_token: 'rotated' }));
+  if (!same) {
+    await screen.findByText('Resume draft');
+    expect(screen.queryByText('Scan boleto')).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
+    return;
+  }
+  const camera = await screen.findByTestId('boleto-camera');
+  await fireEvent(camera, 'barcodeScanned', { type: 'itf14', data: barcode });
+  expect(await screen.findByText('Papelaria Demo')).toBeVisible();
+  expect(screen.getByLabelText('Boleto code')).toHaveDisplayValue(scannedLine);
+  expect(screen.getByText('Principal · R$ 100,01')).toBeVisible();
+  expect(lookup.mock.calls).toEqual([[signedIn.csrf_token, draftId, { payment_code: scannedLine }]]);
+  expect(screen.queryByTestId('boleto-camera')).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
 
 test('resuming during a backgrounded save loads the original saved draft without creating another', async () => {
   const changeState = await openNewPayment();

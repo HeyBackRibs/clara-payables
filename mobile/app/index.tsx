@@ -239,7 +239,7 @@ export default function Workspace() {
     return (
       <View style={styles.screen}>
         <View style={visible ? styles.page : styles.hidden}>
-          <PaymentFlow {...editor} user={current.user} onAccessDenied={blockAccess}
+          <PaymentFlow {...editor} visible={visible} user={current.user} onAccessDenied={blockAccess}
             onPicking={value => { picking.current = value; }}
             onClose={() => {
               cache.removeQueries({ queryKey: privateKey });

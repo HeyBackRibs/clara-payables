@@ -1,0 +1,34 @@
+appId: dev.clarapayables.demo
+---
+# A fresh workspace; exercise the same conversion without requiring camera hardware.
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Payments"
+- tapOn: "New payment"
+- assertVisible: "Scan barcode"
+- tapOn:
+    id: "boleto-code"
+- inputText: "00096166700000100010000000000000000000000001"
+- tapOn: "Check code"
+- assertVisible: "Papelaria Demo"
+- scrollUntilVisible:
+    element: 'Principal · R\$ 100,01'
+    centerElement: true
+- assertNotVisible: "Use mock code"
+- scrollUntilVisible:
+    element: "Discard draft"
+    centerElement: true
+- tapOn: "Discard draft"
+- assertVisible:
+    id: "payment-search"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

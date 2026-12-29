@@ -17,6 +17,7 @@ export type PaymentTarget = {
 };
 type Props = PaymentTarget & {
   user: api.User; token: string; onClose: () => void; onAccessDenied: () => void;
+  visible: boolean;
   onPicking: (active: boolean) => void;
 };
 type Step =
@@ -35,7 +36,7 @@ function denied(error: unknown) {
   return error instanceof api.ApiError && (error.status === 401 || error.status === 403);
 }
 
-export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, recovery, onClose, onAccessDenied, onPicking }: Props) {
+export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, recovery, onClose, onAccessDenied, onPicking, visible }: Props) {
   const startKey = pendingKey('start', workspaceId, user.user_id);
   const submitKey = pendingKey('submit', workspaceId, user.user_id);
   const [step, setStep] = useState<Step>({ kind: 'opening' });
@@ -275,7 +276,7 @@ export function PaymentFlow({ user, token, workspaceId, scheduleEnabled, row, re
             {action('Retry same request', () => start(step.requestId, 'retry'))}
           </View>
         )}
-        {step.kind === 'edit' && <PaymentForm token={token} draftId={step.draftId} saved={step.saved}
+        {step.kind === 'edit' && <PaymentForm token={token} draftId={step.draftId} saved={step.saved} visible={visible}
           scheduleEnabled={scheduleEnabled} initialDate={step.initialDate} busy={busy} run={run} onPicking={onPicking}
           onSave={(fields, timing) => run(() => save(fields, timing))} onCancel={() => run(cancelDraft)} />}
         {step.kind === 'review' && <PaymentReview quote={step.quote} challenge={step.challenge} busy={busy}

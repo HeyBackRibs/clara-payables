@@ -16,6 +16,15 @@
       }
     },
     "android": { "package": "dev.clarapayables.demo" },
-    "plugins": ["expo-router", ["expo-secure-store", { "faceIDPermission": false }], "./plugins/local-network"]
+    "plugins": [
+      "expo-router",
+      ["expo-secure-store", { "faceIDPermission": false }],
+      ["expo-camera", {
+        "cameraPermission": "Scan a synthetic boleto barcode to fill in its payment details.",
+        "microphonePermission": false,
+        "recordAudioAndroid": false
+      }],
+      "./plugins/local-network"
+    ]
   }
 }

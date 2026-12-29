@@ -70,10 +70,11 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 - `POST /payments/{id}/code {action:"submit",quote_id}` binds the challenge to current terms. `/confirm {action:"submit",challenge_id,code}` requires a separate tap. `/invalidate {challenge_id}` abandons the code. `GET /payments/{id}/approval` reads the original status, including an unsubmitted draft. `/reconcile {}` checks the original execution key without resending. `/cancel {}` uses the shared cancellation policy. These paths never operate on batch members.
 - Individual outcomes include the persisted `schedule_paused` state. Opening an explicit payment row always targets that payment. A separate pending submission stays recoverable until its own acknowledgment.
 
-## Subsequent parity
+## Native barcode capture
 
-The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
-- Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
+Only the unsaved operator form offers **Scan barcode**. Request camera access on demand, not at sign-in. Read Interleaved 2 of 5 locally; do not capture photos, audio or video files. Reject invalid check digits, currency, date factors and utility codes. Convert the 44 digits to a 47-digit cobrança line without changing the bank, amount, date factor or free field. Send only the line to the existing typed lookup and verify the response matches. The server still rejects raw barcodes. Never infer a due-date cycle or payee from the barcode. Manual entry remains available after denial, cancellation or camera failure.
+
+Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 
 ## Denials, recovery and origin
 
