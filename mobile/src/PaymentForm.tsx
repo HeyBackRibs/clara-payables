@@ -1,9 +1,12 @@
+import { Camera } from 'expo-camera';
 import { getDocumentAsync, type DocumentPickerAsset } from 'expo-document-picker';
 import { File, FileMode } from 'expo-file-system';
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, type TextInputProps, View } from 'react-native';
+import { Keyboard, Platform, Pressable, StyleSheet, Text, TextInput, type TextInputProps, View } from 'react-native';
 
 import { lookupBoleto, uploadBoleto, type Fields, type Lookup, type SavedDraft, type Timing } from './api';
+import { BarcodeScanner } from './BarcodeScanner';
+import { barcodeLine } from './boleto';
 import { DueDate } from './DueDate';
 import { brl, colors, space } from './theme';
 
@@ -17,6 +20,7 @@ type Props = {
   run: (work: () => Promise<void>) => void;
   onSave: (fields: Fields, timing: Timing | null) => void;
   onCancel: () => void;
+  visible: boolean;
   onPicking: (active: boolean) => void;
 };
 
@@ -61,7 +65,8 @@ export function PaymentForm(props: Props) {
   return <Editor key={props.draftId} {...props} />;
 }
 
-function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run, onSave, onCancel, onPicking }: Props) {
+function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run, onSave, onCancel, onPicking, visible }: Props) {
+  const [scanning, setScanning] = useState(false);
   const [code, setCode] = useState('');
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [name, setName] = useState('');
@@ -101,14 +106,36 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
     }
   }
 
-  function check(source: 'typed' | 'demo' | 'upload') {
+  function scan() {
+    Keyboard.dismiss();
     run(async () => {
       setError('');
       const request = ++revision.current;
+      onPicking(true);
+      try {
+        const permission = await Camera.requestCameraPermissionsAsync();
+        if (request !== revision.current) return;
+        if (permission.granted) setScanning(true);
+        else setError('Camera access denied. Enter the code manually or enable camera access in Settings.');
+      } catch {
+        if (request === revision.current) setError('Camera unavailable. Enter the code manually.');
+      } finally {
+        onPicking(false);
+      }
+    });
+  }
+
+  function check(source: 'typed' | 'demo' | 'upload', scanned?: string) {
+    run(async () => {
+      setError('');
+      const request = ++revision.current;
+      const entered = scanned ?? (source === 'typed' && canonical.length === 44 ? barcodeLine(canonical) : code);
+      if (entered === null) return setError('Invalid boleto barcode. Check the digits or enter the 47-digit line.');
+      if (scanned) setCode(scanned);
       const result = source === 'upload' ? await pick(request) : await lookupBoleto(token, draftId, source === 'demo'
-        ? { demo: '1', timing: scheduled ? 'schedule' : 'now' } : { payment_code: code });
+        ? { demo: '1', timing: scheduled ? 'schedule' : 'now' } : { payment_code: entered });
       if (!result || request !== revision.current) return;
-      if (source === 'typed' && result.payment_code !== canonical) {
+      if (source === 'typed' && result.payment_code !== entered.replace(/[ .-]/g, '')) {
         setError('The returned boleto does not match the entered code.');
         return;
       }
@@ -169,13 +196,18 @@ function Editor({ token, draftId, saved, scheduleEnabled, initialDate, busy, run
     <View style={styles.group}>
       {saved ? <Text selectable style={styles.label}>Boleto code · {saved.payment_code}</Text> : (
         <>
-          {input('Boleto code', code, setCode, { keyboardType: 'number-pad', multiline: true, placeholder: 'Type or paste 47 digits' })}
+          {input('Boleto code', code, setCode, { testID: 'boleto-code', keyboardType: 'number-pad', multiline: true, placeholder: '47-digit line or 44-digit barcode' })}
           <View style={styles.row}>
+            {Platform.OS !== 'web' && action('Scan barcode', scan)}
             {action('Check code', () => check('typed'), false, !code.trim() || !!checked)}
+          </View>
+          <View style={styles.row}>
             {action('Upload file', () => check('upload'))}
             {action('Auto-fill', () => check('demo'))}
           </View>
-          <Text style={styles.note}>{fileHint} The demo reads test metadata, not scans. Pix and utility bills aren’t supported.</Text>
+          <Text style={styles.note}>{fileHint} Upload reads test metadata, not images. Pix and utility bills aren’t supported.</Text>
+          {scanning && visible && !busy && <BarcodeScanner onClose={() => setScanning(false)}
+            onRead={line => { setScanning(false); check('typed', line); }} />}
         </>
       )}
       {checked && (

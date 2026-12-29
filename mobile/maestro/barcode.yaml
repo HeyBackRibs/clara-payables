@@ -1,0 +1,47 @@
+appId: dev.clarapayables.demo
+---
+# On a camera-equipped test device, present papelaria.svg and pass -e CAMERA_SCAN=1.
+- launchApp
+- runFlow:
+    when:
+      visible: "Sign out"
+    commands:
+      - tapOn: "Sign out"
+- tapOn: "Operator"
+- tapOn:
+    id: "submit-sign-in"
+- assertVisible: "Atlas Comércio"
+- tapOn:
+    id: "nav-Payments"
+- tapOn: "New payment"
+- assertVisible: "Scan barcode"
+- runFlow:
+    when:
+      true: ${typeof CAMERA_SCAN !== 'undefined' && CAMERA_SCAN === '1'}
+    commands:
+      - tapOn: "Scan barcode"
+      - extendedWaitUntil:
+          visible: "Papelaria Demo"
+          timeout: 30000
+- runFlow:
+    when:
+      true: ${typeof CAMERA_SCAN === 'undefined' || CAMERA_SCAN !== '1'}
+    commands:
+      - tapOn:
+          id: "boleto-code"
+      - inputText: "00096166700000100010000000000000000000000001"
+      - tapOn: "Check code"
+- assertVisible: "Papelaria Demo"
+- assertVisible: "00090000010000000000000000000018616670000010001"
+- scrollUntilVisible:
+    element: 'Principal · R\$ 100,01'
+    centerElement: true
+- assertNotVisible: "Use mock code"
+- scrollUntilVisible:
+    element: "Discard draft"
+    centerElement: true
+- tapOn: "Discard draft"
+- assertVisible:
+    id: "payment-search"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

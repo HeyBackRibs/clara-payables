@@ -12,7 +12,7 @@ jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: j
 const props = {
   user: { user_id: 'demo-001', company_name: 'Atlas Comércio', email: 'operator@clara.test', role: 'operator' as const },
   token: 'csrf', workspaceId: 'a'.repeat(32), row: null, scheduleEnabled: true,
-  onClose: jest.fn(), onAccessDenied: jest.fn(), onPicking: jest.fn(),
+  onClose: jest.fn(), onAccessDenied: jest.fn(), onPicking: jest.fn(), visible: true,
 };
 const draftId = 'b'.repeat(32);
 const payment_id = 'd184808c-b26b-471c-8402-4093b2bc2e4c';

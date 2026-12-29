@@ -1,10 +1,15 @@
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { Camera, type PermissionResponse } from 'expo-camera';
 import { getDocumentAsync } from 'expo-document-picker';
 import { Platform } from 'react-native';
 
 import { PaymentForm } from '../src/PaymentForm';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
+jest.mock('expo-camera', () => ({
+  Camera: { requestCameraPermissionsAsync: jest.fn() },
+  CameraView: jest.requireActual('react-native').View,
+}));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 const mockOpen = jest.fn();
 jest.mock('expo-file-system', () => ({ File: class { open = mockOpen; }, FileMode: { ReadOnly: 'r' } }));
@@ -21,7 +26,7 @@ const demo = {
 const draftId = 'a'.repeat(32);
 const failed = jest.fn();
 const props = {
-  onPicking: jest.fn(),
+  onPicking: jest.fn(), visible: true,
   draftId, token: 'operator', saved: null, scheduleEnabled: true, busy: false,
   run: (work: () => Promise<void>) => { void work().catch(failed); }, onSave: jest.fn(), onCancel: jest.fn(),
 };
@@ -47,8 +52,37 @@ async function pick(label: string) {
 
 afterEach(() => {
   jest.mocked(getDocumentAsync).mockReset();
+  jest.mocked(Camera.requestCameraPermissionsAsync).mockReset();
   jest.restoreAllMocks();
   jest.clearAllMocks();
+});
+
+test.each(['denied', 'unavailable'])('camera %s leaves the original entry editable; only a valid line reaches lookup', async reason => {
+  const permission = jest.mocked(Camera.requestCameraPermissionsAsync);
+  if (reason === 'denied') permission.mockResolvedValueOnce({ granted: false } as PermissionResponse);
+  else permission.mockRejectedValueOnce(new Error('No camera'));
+  const request = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(json(known));
+  await render(<PaymentForm {...props} />);
+  await press('Schedule');
+  await pick('Requested date (São Paulo)');
+  const barcode = '00096166700000100010000000000000000000000001';
+  const invalid = `8${barcode.slice(1)}`;
+  await enter('Boleto code', invalid);
+  expect(permission).not.toHaveBeenCalled();
+  await press('Scan barcode');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Enter the code manually/);
+  expect(screen.getByLabelText('Boleto code')).toHaveDisplayValue(invalid);
+  await press('Check code');
+  expect(screen.getByRole('alert')).toHaveTextContent(/Invalid boleto barcode/);
+  expect(request).not.toHaveBeenCalled();
+  await enter('Boleto code', barcode);
+  await press('Check code');
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({ payment_code: code });
+  expect(screen.getByText('Principal · R$ 100,01')).toBeVisible();
+  expect(props.onSave).not.toHaveBeenCalled();
+  await press('Save & review');
+  expect(props.onSave).toHaveBeenCalledWith({ ...bill, payment_code: code, expense_details: '' },
+    { timing: 'schedule', settlement_date: '2026-12-24' });
 });
 
 test('a pasted variable line requires details and converts BRL exactly, never rounding or truncating', async () => {
@@ -157,6 +191,7 @@ test('saved fields stay locked, busy prevents actions and scheduling needs a dat
   expect(screen.getByRole('button', { name: 'Cancel draft' })).toBeDisabled();
   await screen.rerender(<PaymentForm {...props} saved={saved} />);
   expect(screen.queryByLabelText('Boleto code')).toBeNull();
+  expect(screen.queryByText('Scan barcode')).toBeNull();
   expect(screen.queryByText('Save draft')).toBeNull();
   await press('Schedule');
   await press('Review');

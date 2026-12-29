@@ -70,10 +70,13 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 - `POST /payments/{id}/code {action:"submit",quote_id}` binds the challenge to current terms. `/confirm {action:"submit",challenge_id,code}` requires a separate tap. `/invalidate {challenge_id}` abandons the code. `GET /payments/{id}/approval` reads the original status, including an unsubmitted draft. `/reconcile {}` checks the original execution key without resending. `/cancel {}` uses the shared cancellation policy. These paths never operate on batch members.
 - Individual outcomes include the persisted `schedule_paused` state. Opening an explicit payment row always targets that payment. A separate pending submission stays recoverable until its own acknowledgment.
 
-## Subsequent parity
+## Native barcode capture
 
-The following capabilities are planned, not enabled. Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
-- Accept only a validated 47-digit cobrança line after normalization. A later camera experiment may convert a verified 44-digit synthetic barcode into a candidate line before lookup. Require matching bank, amount, date factor, free field and check digits; revalidate server-side. Do not extend the server to accept raw barcodes. Offer manual entry if scanning fails or permission is denied.
+Only the unsaved operator form offers **Scan barcode**. Request camera access on demand, not at sign-in. Read Interleaved 2 of 5 locally; do not capture photos, audio or video files. Reject invalid check digits, currency, date factors and utility codes. Convert the 44 digits to a 47-digit cobrança line without changing the bank, amount, date factor or free field. Send only the line to the existing typed lookup and verify the response matches. The server still rejects raw barcodes. Never infer a due-date cycle or payee from the barcode. Manual entry remains available after denial, cancellation or camera failure.
+
+`expo-camera` 58.0.15 calls the format `itf14` on both platforms. This is not a 14-digit filter. On iOS, `BarcodeScanner.setSettings` calls `BarcodeScannerUtils.augmentedBarcodeTypes` to add AVFoundation’s variable-length `interleaved2of5`. `BarcodeType.toBarcodeType` maps both native types back to `itf14`. Android uses ML Kit `FORMAT_ITF`. Recheck this mapping when upgrading Expo; the [sample](../../mobile/maestro/papelaria.svg) must yield a single lookup even if the decoder reports the same code more than once.
+
+Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 
 ## Denials, recovery and origin
 

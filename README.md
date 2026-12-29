@@ -192,10 +192,27 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
   **View status** or **View batch**, even after the task leaves the inbox.
 
 **Individual boleto:** As Operator, open **Payments → New payment**. Type
-a 47-digit cobrança line and select **Check code**, choose **Upload file**
-for a supported [test file](payables/static/sample-boleto.xml), or use
-**Auto-fill**. No scans or real customer documents. Use **Save draft** to
-stop here. Expand your draft in Payments and select **Open draft** to resume.
+a 47-digit cobrança line or 44-digit barcode and select **Check code**,
+choose **Upload file** for a supported [test file](payables/static/sample-boleto.xml),
+or use **Auto-fill**. Use **Save draft** to stop here. Expand your draft
+in Payments and select **Open draft** to resume.
+
+On a camera-equipped phone, press **Scan barcode**, allow camera access
+and frame the full [synthetic Papelaria barcode](mobile/maestro/papelaria.svg).
+If the camera is unavailable (including the iOS Simulator), enter the
+44 digits printed under the bars. The app validates the barcode and checks
+the converted line with the demo server. Verify the supplier and principal
+(R$ 100,01 for Papelaria); fill in any missing details. A scan alone never
+saves or submits a payment. Use synthetic samples only, not real bills.
+
+On a fresh workspace, `maestro test mobile/maestro/barcode.yaml` checks
+the manual fallback. For an optical smoke test on a camera-equipped test
+device with access to the local demo and camera permission, present the
+sample and run `maestro test -e CAMERA_SCAN=1 mobile/maestro/barcode.yaml`.
+The optical branch taps **Scan barcode** without typing a code. Check for
+one successful `/lookup` in the API log and no `/save` or `/confirm`.
+The iOS Simulator does not supply camera frames. Do not expose the demo
+API on a public network to test a camera.
 
 For a payment, choose **Pay now** or **Schedule** and a future São Paulo
 date. **Save & review** locks the details and requests updated charges.
