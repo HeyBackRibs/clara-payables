@@ -37,6 +37,27 @@ test('each file reports its tier and rule, and the highest tier decides the PR',
   check([file('README.md'), file('payables/static/app.css')], 'R1', 'trivial', 'trivial');
 });
 
+test('a public session refresh is documentation and still counts towards total review size', () => {
+  const page = 'docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html';
+  const manifest = 'scripts/public-sessions.txt';
+  const index = 'docs/ai-sessions/index.html';
+  // Same paths and numstat as #46. The transcript is prose, not 944 implementation lines.
+  const refresh = [file('README.md', 85), file(page, 944), file(manifest, 2)];
+  check(refresh, 'R0', 'fast-standard', 'fast-standard');
+  check([file(page), file(manifest), file(index)], 'R0', 'trivial', 'trivial');
+  check(refresh, 'R0', 'fast-standard', 'standard', { audit: true });
+  check(refresh, 'R3', 'fast-standard', 'complex', { labels: ['risk-override:R3'] });
+  check([file('tests/test_funnel.py'), ...refresh], 'R2', 'fast-standard', 'fast-standard');
+  for (const path of [page, manifest, index]) {
+    assert.equal(classify([{ ...file(path, 0), binary: true }]).risk, 'R3');
+  }
+  for (const path of ['scripts/omp-export-sessions.sh', 'scripts/public-sessions.txt.sh',
+    'docs/ai-sessions/other.html', 'docs/ai-sessions/sub/index.html', page + '.js',
+    page.replace('docs/ai-sessions/', 'docs/'), '.github/scripts/classify-risk.mjs', 'payables/dispatch.py']) {
+    check([...refresh, file(path)], 'R3', 'fast-standard', 'complex', { labels: ['risk-override:R0'] });
+  }
+});
+
 test('only exact approved paths get R2 and retain the audit and override floors', () => {
   for (const path of ['tests/test_adoption.py', 'tests/test_funnel.py', 'payables/templates/pilot.html']) {
     const changes = [file(path)];
