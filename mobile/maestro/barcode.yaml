@@ -1,6 +1,6 @@
 appId: dev.clarapayables.demo
 ---
-# A fresh workspace; exercise the same conversion without requiring camera hardware.
+# On a camera-equipped test device, present papelaria.svg and pass -e CAMERA_SCAN=1.
 - launchApp
 - runFlow:
     when:
@@ -15,11 +15,24 @@ appId: dev.clarapayables.demo
     id: "nav-Payments"
 - tapOn: "New payment"
 - assertVisible: "Scan barcode"
-- tapOn:
-    id: "boleto-code"
-- inputText: "00096166700000100010000000000000000000000001"
-- tapOn: "Check code"
+- runFlow:
+    when:
+      true: ${typeof CAMERA_SCAN !== 'undefined' && CAMERA_SCAN === '1'}
+    commands:
+      - tapOn: "Scan barcode"
+      - extendedWaitUntil:
+          visible: "Papelaria Demo"
+          timeout: 30000
+- runFlow:
+    when:
+      true: ${typeof CAMERA_SCAN === 'undefined' || CAMERA_SCAN !== '1'}
+    commands:
+      - tapOn:
+          id: "boleto-code"
+      - inputText: "00096166700000100010000000000000000000000001"
+      - tapOn: "Check code"
 - assertVisible: "Papelaria Demo"
+- assertVisible: "00090000010000000000000000000018616670000010001"
 - scrollUntilVisible:
     element: 'Principal · R\$ 100,01'
     centerElement: true

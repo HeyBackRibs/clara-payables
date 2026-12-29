@@ -205,6 +205,15 @@ the converted line with the demo server. Verify the supplier and principal
 (R$ 100,01 for Papelaria); fill in any missing details. A scan alone never
 saves or submits a payment. Use synthetic samples only, not real bills.
 
+On a fresh workspace, `maestro test mobile/maestro/barcode.yaml` checks
+the manual fallback. For an optical smoke test on a camera-equipped test
+device with access to the local demo and camera permission, present the
+sample and run `maestro test -e CAMERA_SCAN=1 mobile/maestro/barcode.yaml`.
+The optical branch taps **Scan barcode** without typing a code. Check for
+one successful `/lookup` in the API log and no `/save` or `/confirm`.
+The iOS Simulator does not supply camera frames. Do not expose the demo
+API on a public network to test a camera.
+
 For a payment, choose **Pay now** or **Schedule** and a future São Paulo
 date. **Save & review** locks the details and requests updated charges.
 Check the requested and effective dates and total before **Continue to

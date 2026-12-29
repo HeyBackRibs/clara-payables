@@ -76,7 +76,7 @@ async function press(name: string) {
 
 function watchAppState() {
   const events = jest.spyOn(AppState, 'addEventListener').mockClear();
-  return async (state: 'background' | 'active') => {
+  return async (state: 'inactive' | 'background' | 'active') => {
     AppState.currentState = state;
     await act(async () => {
       for (const [type, notify] of events.mock.calls) if (type === 'change') notify(state);
@@ -398,7 +398,12 @@ async function openNewPayment() {
 const barcode = '00096166700000100010000000000000000000000001';
 const scannedLine = '00090000010000000000000000000018616670000010001';
 
-test.each([true, false])('camera permission returning from the OS requires the same verified session (%s)', async same => {
+test.each([
+  { state: 'inactive', same: true },
+  { state: 'inactive', same: false },
+  { state: 'background', same: true },
+  { state: 'background', same: false },
+] as const)('camera permission returning from $state requires a verified session (same token: $same)', async ({ state, same }) => {
   const changeState = await openNewPayment();
   const grant = Promise.withResolvers<PermissionResponse>();
   const session = Promise.withResolvers<api.Session>();
@@ -410,19 +415,22 @@ test.each([true, false])('camera permission returning from the OS requires the s
   });
   const save = jest.spyOn(api, 'saveDraft');
   await press('Scan barcode');
-  await changeState('background');
+  await changeState(state);
   await act(async () => grant.resolve({ granted: true } as PermissionResponse));
+  expect(screen.queryByTestId('boleto-camera', { includeHiddenElements: true })).toBeNull();
   await changeState('active');
   expect(await screen.findByText('Checking your session…')).toBeVisible();
   expect(screen.queryByTestId('boleto-camera', { includeHiddenElements: true })).toBeNull();
   await act(async () => session.resolve(same ? signedIn : { ...signedIn, csrf_token: 'rotated' }));
   if (!same) {
     await screen.findByText('Resume draft');
+    expect(screen.queryByTestId('boleto-camera', { includeHiddenElements: true })).toBeNull();
     expect(screen.queryByText('Scan boleto')).toBeNull();
     expect(lookup).not.toHaveBeenCalled();
     return;
   }
   const camera = await screen.findByTestId('boleto-camera');
+  expect(camera).toBeVisible();
   // A single rendered sample can produce several native detections before the modal closes.
   const deliver = camera.props.onBarcodeScanned;
   await act(() => {
