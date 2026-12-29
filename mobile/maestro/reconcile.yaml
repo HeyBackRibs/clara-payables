@@ -1,0 +1,17 @@
+appId: dev.clarapayables.demo
+---
+# Continue the open timeout result; never start a new approval.
+- assertVisible: "^Processing$"
+- assertVisible: 'Paid before reversals: R\$ 97,90'
+- tapOn: "Check status"
+- assertVisible: "^Settled$"
+- assertVisible: 'Paid before reversals: R\$ 200,00'
+- scrollUntilVisible:
+    element: "Papelaria Demo: Paid"
+- scrollUntilVisible:
+    element: "Embalagens Demo: Paid"
+- tapOn: "Done"
+- assertVisible: "No pending tasks."
+- assertNotVisible: "Recover decision"
+- tapOn: "Sign out"
+- assertVisible: "Operator"

@@ -229,31 +229,51 @@ are retained, not unsaved text or confirmation codes. Use **Done** to
 acknowledge the outcome. Expand an owned submitted payment and select
 **View status** to check, reconcile or cancel it when allowed.
 
-Inside `mobile/`, run `npm run typecheck`, `npm test -- --preset jest-expo/ios`
-and `npm test -- --preset jest-expo/android`. The hosted application workflow
-runs both presets. With a local build installed and the API running, use
-`maestro test maestro/home.yaml` to check the two-role journey. On a fresh
-one-approver demo, `maestro test maestro/individual.yaml` submits one
-Auto-filled boleto for approval without a debit. On a fresh one-approver
-demo with `--enable-execution`, `maestro test maestro/approvals.yaml` runs
-that submission, abandons the approver’s code, rejects the request and
-reopens the result from Payments.
-On another fresh one-approver demo with `--enable-execution`, run
-`maestro test maestro/weekly.yaml` to ingest drafts, submit one weekly
-batch and reject it as a separate signer without debiting the account.
+### Build and qualify the mobile demo
 
-For the Account and Payments journey, start a fresh `mobile-demo` with
-execution **off**. Before adding any drafts, load the fixed dashboard from
-the repository root. Replace `PRINTED_NAME` with the database name from
-that launcher and keep its PostgreSQL connection settings:
+For local **development builds** (not store releases), install the tools
+above and run from the repository root. Use the same Mac architecture as
+the simulators. `ios` and `android` also work individually instead of `all`.
 
 ```sh
-psql -X -v ON_ERROR_STOP=1 -d PRINTED_NAME -f fixtures/dashboard.sql
-maestro test mobile/maestro/account-payments.yaml
+npm ci --prefix mobile
+./scripts/build-mobile-demo.sh all
+xcrun simctl install booted mobile/build/ClaraDemo.app
+adb -s emulator-5554 install -r mobile/build/ClaraDemo.apk
+adb -s emulator-5554 reverse tcp:8081 tcp:8081
 ```
 
-Each run adds one simulated credit and verifies the two matching draft rows
-against a mix of pending, scheduled and processing payments.
+Keep Metro running on port 8081 (`npm start --prefix mobile`). Replace the
+example serial with one from `adb devices`; use `xcrun simctl list devices booted`
+to find the iOS UDID. Rebuilding replaces only the selected demo outputs.
+
+**Qualification:** install [Maestro](https://docs.maestro.dev/) (tested with
+2.14.0) on `PATH` and use the same `uv sync --locked --python 3.12`,
+Chrome and PostgreSQL 16 prerequisites as the web tests. Stop the demo API
+on port 8003 first, not Metro. Run one simulator at a time, never against a
+personal device. Each case provisions a disposable workspace with a fixed
+São Paulo clock. No existing workspace is opened or reset.
+
+```sh
+MAESTRO_DEVICE=emulator-5554 .venv/bin/pytest -q tests/e2e/mobile_demo.py
+MAESTRO_DEVICE=YOUR_SIMULATOR_UDID .venv/bin/pytest -q tests/e2e/mobile_demo.py
+```
+
+This runs the account, manual barcode, payment, approval and weekly journeys,
+then pairs a real browser operator with the native approver. It checks a lost
+confirmation and restart, rejection, expiry, partial refusal and timeout
+reconciliation against the ledger and registry. Set `CAMERA_SCAN=1` only
+with a working test camera and the sample in frame. For the normal demo,
+restart the [shared API](#local-mobile-api-demo) after qualification.
+
+**Hosted CI** runs TypeScript and both Jest presets, bundles iOS, Android
+and web, then exercises the exported client with Playwright. This does not
+replace the two simulator runs. To repeat the bundle checks locally:
+
+```sh
+(cd mobile && npx --no-install expo export --platform all --output-dir dist)
+MOBILE_WEB_EXPORT="$PWD/mobile/dist" .venv/bin/pytest -q tests/e2e/mobile_export.py
+```
 
 ## Explore payments and the account
 

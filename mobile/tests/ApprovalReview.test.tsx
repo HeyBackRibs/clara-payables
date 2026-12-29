@@ -125,6 +125,8 @@ test('keeps paid and refused items visible after partial settlement, with no rep
     'Batch ID: batch-1', 'Bill ID: paper', 'Bill ID: box', 'Papelaria', 'Failed', 'Reason: Already paid elsewhere', 'Embalagens', 'Paid']) {
     expect(screen.getByText(value)).toBeVisible();
   }
+  expect(screen.getByLabelText('Papelaria: Failed')).toHaveTextContent('Failed');
+  expect(screen.getByLabelText('Embalagens: Paid')).toHaveTextContent('Paid');
   expect(screen.queryByRole('button', { name: /Approve|Reject/ })).toBeNull();
   await fireEvent.press(button('Check status'));
   expect(onCheck).toHaveBeenCalledTimes(1);

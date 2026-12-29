@@ -1,0 +1,159 @@
+appId: dev.clarapayables.demo
+---
+# The web operator has submitted two boletos as a single batch.
+- assertTrue: ${['lost', 'reject', 'timeout', 'refusal', 'expired'].includes(CASE)}
+- launchApp
+- tapOn: "Approver"
+- assertVisible: 'approver@clara\.test'
+- tapOn:
+    id: "submit-sign-in"
+- tapOn:
+    id: "nav-Tasks"
+- assertVisible: 'Batch · 2 boletos, Batch ID: .+, Requested by operator@clara\.test, Effective date: 24/12/2026, Amount hidden'
+- assertNotVisible: '.*R\$.*'
+- assertNotVisible:
+    id: 'task-payment-.*'
+- assertNotVisible:
+    id: 'task-batch-.*'
+    index: 1
+- tapOn:
+    id: 'task-batch-.*'
+- assertVisible: "Batch review"
+- assertVisible: "Pending approval"
+- assertVisible: "2 boletos · Requested total"
+- assertVisible: '^R\$ 200,00$'
+- scrollUntilVisible:
+    element: 'operator@clara\.test'
+- scrollUntilVisible:
+    element: 'approver@clara\.test'
+- scrollUntilVisible:
+    element: "Papelaria Demo"
+- scrollUntilVisible:
+    element: '^R\$ 100,01$'
+- scrollUntilVisible:
+    element: '^R\$ 2,00$'
+- scrollUntilVisible:
+    element: '^R\$ 0,09$'
+- scrollUntilVisible:
+    element: '^R\$ 102,10$'
+- scrollUntilVisible:
+    element: "Embalagens Demo"
+- scrollUntilVisible:
+    element: '^R\$ 97,90$'
+- runFlow:
+    when:
+      true: ${CASE == 'reject'}
+    commands:
+      - tapOn: "Reject"
+      - assertVisible: "Reject request"
+      - scrollUntilVisible:
+          element: "Duplicate"
+      - tapOn: "Duplicate"
+      - scrollUntilVisible:
+          element: "Confirm rejection"
+      - tapOn: "Confirm rejection"
+      - assertVisible: "Batch result"
+      - assertVisible: "^Rejected$"
+      - assertVisible: "Rejected without a debit."
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Rejected"
+      - scrollUntilVisible:
+          element: "Reason: Duplicate"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Rejected"
+- runFlow:
+    when:
+      true: ${CASE != 'reject'}
+    commands:
+      - tapOn: "Approve batch"
+      - assertVisible: "Confirm approval"
+      - assertVisible: "Entire batch · 2 boletos"
+      - assertVisible: '^R\$ 200,00$'
+      - scrollUntilVisible:
+          element: "Use mock code"
+      - tapOn: "Use mock code"
+      - scrollUntilVisible:
+          element: "^Confirm$"
+          centerElement: true
+      - tapOn: "^Confirm$"
+- runFlow:
+    when:
+      true: ${CASE == 'expired'}
+    commands:
+      - assertVisible: "Batch review"
+      - assertVisible: "This confirmation code expired. Request a new code."
+      - assertVisible: "Pending approval"
+      - assertVisible: "Approve batch"
+      - tapOn: "Close"
+      - assertVisible:
+          id: 'task-batch-.*'
+- runFlow:
+    when:
+      true: ${CASE == 'lost'}
+    commands:
+      - assertVisible: "Status unknown"
+      - stopApp
+      - launchApp
+      # Session cookies may not survive a process restart on both platforms.
+      - assertVisible:
+          id: 'submit-sign-in|nav-Tasks'
+      - runFlow:
+          when:
+            visible:
+              id: "submit-sign-in"
+          commands:
+            - tapOn: "Approver"
+            - tapOn:
+                id: "submit-sign-in"
+      - tapOn:
+          id: "nav-Tasks"
+      - tapOn: "Recover decision"
+      - assertVisible: "Batch result"
+      - assertVisible: "^Settled$"
+      - assertVisible: 'Paid before reversals: R\$ 200,00'
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Paid"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
+- runFlow:
+    when:
+      true: ${CASE == 'refusal'}
+    commands:
+      - assertVisible: "Batch result"
+      - assertVisible: "Partially settled"
+      - assertVisible: 'Paid before reversals: R\$ 97,90'
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Failed"
+      - scrollUntilVisible:
+          element: "Reason: Invalid payee data"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
+- runFlow:
+    when:
+      true: ${CASE == 'timeout'}
+    commands:
+      # Keep this screen open for reconcile.yaml after the provider resolves.
+      - assertVisible: "Batch result"
+      - assertVisible: "^Processing$"
+      - assertVisible: 'Paid before reversals: R\$ 97,90'
+      - scrollUntilVisible:
+          element: "Papelaria Demo: Processing"
+      - scrollUntilVisible:
+          element: "Embalagens Demo: Paid"
+      - scrollUntilVisible:
+          element: "Batch result"
+          direction: UP
+      - assertVisible: "Check status"
+- runFlow:
+    when:
+      true: ${CASE != 'expired' && CASE != 'timeout'}
+    commands:
+      - tapOn: "Done"
+      - assertVisible: "No pending tasks."
+      - assertNotVisible: "Recover decision"
+- runFlow:
+    when:
+      true: ${CASE != 'timeout'}
+    commands:
+      - tapOn: "Sign out"
+      - assertVisible: "Operator"

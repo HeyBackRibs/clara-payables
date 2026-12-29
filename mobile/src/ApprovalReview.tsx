@@ -74,12 +74,14 @@ function row(label: string, value: string) {
 }
 
 function renderItem(item: ApprovalItem, batch: boolean) {
+  const payee = item.payee_name || 'Unnamed payee';
+  const status = paymentStatus(item);
   return (
     <View style={styles.item}>
-      <Text accessibilityRole="header" style={styles.heading}>{item.payee_name || 'Unnamed payee'}</Text>
+      <Text accessibilityRole="header" style={styles.heading}>{payee}</Text>
       {batch && <Text style={styles.note}>Bill ID: {item.id}</Text>}
       <Text style={styles.note}>CNPJ or CPF: {item.payee_document}</Text>
-      <Text style={styles.value}>{paymentStatus(item)}</Text>
+      <Text accessibilityLabel={batch ? `${payee}: ${status}` : undefined} style={styles.value}>{status}</Text>
       {item.rejection_code && <Text style={styles.warning}>Reason: {paymentStatus({ status: item.rejection_code })}</Text>}
       {row('Printed due date', date(item.due_date))}
       {item.effective_due_date && item.effective_due_date !== item.due_date &&
