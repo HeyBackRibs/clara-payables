@@ -176,6 +176,34 @@ test('a definitive stale review response clears the request and does not restore
   expect(saved.has(key)).toBe(false);
 });
 
+test('a retry past cutoff keeps the original ID until its stale review is recovered and must be repriced', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValueOnce(new Error('lost response'))
+    .mockRejectedValue(new api.ApiError(409, 'STALE_REVIEW'));
+  const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  await render(<Weekly {...props} data={data} />);
+  await check('Atlas · a');
+  await press('Review');
+  const original = saved.get(key);
+  await press('Retry same request');
+  expect(await screen.findByText(/Review status unknown/)).toBeVisible();
+  expect(saved.get(key)).toBe(original);
+  expect(props.onReviewed).not.toHaveBeenCalled();
+
+  lookup.mockResolvedValue(receipt);
+  await press('Retry same request');
+  expect(post.mock.calls.map(([, request]) => request.request_id)).toEqual([id, id, id]);
+  expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
+  expect(saved.has(key)).toBe(false);
+
+  await screen.unmount();
+  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, stale: true } }} recovered />);
+  expect(await screen.findByText(/Review out of date/)).toBeVisible();
+  expect(screen.queryByText('View batch')).toBeNull();
+  expect(screen.queryByText(/Reviewed amount/)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Review' })).toBeEnabled();
+});
+
 test('a failed durable write blocks dispatch and requires a successful storage read', async () => {
   const post = jest.spyOn(api, 'reviewWeekly');
   jest.mocked(SecureStore.setItemAsync).mockRejectedValueOnce(new Error('storage offline'));

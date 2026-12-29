@@ -170,6 +170,59 @@ def test_independent_sessions_replay_review_and_submit_once(
     assert not sends
 
 
+@pytest.mark.parametrize("abandon_first", [True, False])
+def test_abandon_races_mobile_submission(
+    run, post, mobile_client, db, sends, wait_for_blocked, abandon_first
+):
+    run.policy("none")
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    form = _code(post, bid)
+    peer = run.app.test_client()
+    abandon = partial(
+        peer.post,
+        f"{path}/invalidate",
+        headers=login(peer),
+        json={"challenge_id": form["challenge_id"]},
+    )
+    confirm = partial(post, f"{path}/confirm", json=form)
+    if abandon_first:
+        abandoned, submitted = _compete(db, wait_for_blocked, abandon, confirm)
+        assert abandoned.json["status"] == "DRAFT"
+        _blocked(db, submitted, "STALE_OTP")
+        assert mobile_client.get(path).json["status"] == "DRAFT"
+        _blocked(db, confirm(), "STALE_OTP")
+        assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
+        _assert_no_dispatch(db)
+        assert not sends
+    else:
+        submitted, abandoned = _compete(db, wait_for_blocked, confirm, abandon)
+        assert (abandoned.status_code, abandoned.json["error"]) == (403, "FORBIDDEN")
+        assert submitted.json["status"] == "SETTLED"
+        assert mobile_client.get(path).json == submitted.json == confirm().json
+        assert db.execute(
+            "SELECT batch_id, action, challenge_id::text FROM authorization_receipts"
+        ).fetchall() == [(bid, "submit", form["challenge_id"])]
+        _completed(db, bid, "SETTLED", 2, 20000)
+        assert sends == [10210, 9790]
+
+
+def test_owner_can_abandon_after_bill_becomes_unavailable(
+    run, post, mobile_client, db, sends
+):
+    bid = _review(post)
+    path = f"{API}/batches/{bid}"
+    form = _code(post, bid)
+    _individual(run, FIRST)
+    _blocked(db, post(f"{path}/code", json={"action": "submit"}), "BILL_UNAVAILABLE")
+    response = post(f"{path}/invalidate", json={"challenge_id": form["challenge_id"]})
+    assert response.json["status"] == mobile_client.get(path).json["status"] == "DRAFT"
+    assert db.execute(
+        "SELECT challenge_id, code_digest FROM payment_otp WHERE batch_id=%s", (bid,)
+    ).fetchone() == (None, None)
+    assert not sends
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_concurrent_mobile_submission_without_approval_dispatches_once(
     run, post, db, sends, wait_for_blocked, timeout

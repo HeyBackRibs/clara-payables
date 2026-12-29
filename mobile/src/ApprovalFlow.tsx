@@ -25,6 +25,16 @@ function decisionKey(user: api.User, workspaceId: string) {
   return pendingKey(user.role === 'operator' ? 'batch' : 'decision', workspaceId, user.user_id);
 }
 
+function submission(saved: string) {
+  const value: unknown = JSON.parse(saved);
+  if (!value || typeof value !== 'object' || !('id' in value) || !('challenge_id' in value) ||
+      typeof value.id !== 'string' || typeof value.challenge_id !== 'string' ||
+      !/^[\w-][\w.:-]*$/.test(value.id) || !/^[\w-][\w.:-]*$/.test(value.challenge_id)) {
+    throw new TypeError('Invalid saved submission');
+  }
+  return { id: value.id, challenge_id: value.challenge_id };
+}
+
 async function withRecovery<T extends api.Inbox | api.WeeklyData>(user: api.User, read: () => Promise<T>) {
   async function verified() {
     const data = await read();
@@ -44,9 +54,11 @@ async function withRecovery<T extends api.Inbox | api.WeeklyData>(user: api.User
   }
   const saved = await store.getItemAsync(key);
   let recovery: api.ApprovalRef | null = null;
-  if (saved) {
+  if (saved && user.role === 'operator') {
+    recovery = { kind: 'batch', id: submission(saved).id };
+  } else if (saved) {
     const match = /^(batch|payment):([\w-][\w.:-]*)$/.exec(saved);
-    if (!match || (user.role === 'operator' && match[1] === 'payment')) throw new TypeError('Invalid saved decision');
+    if (!match) throw new TypeError('Invalid saved decision');
     recovery = { kind: match[1] === 'payment' ? 'payment' : 'batch', id: match[2] };
   }
   return { data, recovery };
@@ -98,8 +110,13 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     return () => { mounted.current = false; };
   }, []);
 
+  function matches(saved: string | null, storageKey: string) {
+    if (!saved) return false;
+    return operator && storageKey === key ? submission(saved).id === target.id : saved === reference;
+  }
+
   async function forgetMatching(storageKey = key) {
-    if (await store.getItemAsync(storageKey) === reference) await store.deleteItemAsync(storageKey);
+    if (matches(await store.getItemAsync(storageKey), storageKey)) await store.deleteItemAsync(storageKey);
   }
 
   async function acknowledge() {
@@ -107,7 +124,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     if (operator) await forgetMatching(cancelKey);
   }
 
-  async function reload() {
+  async function reload(abandoned?: string) {
     setStep({ kind: 'review' });
     setDetail(null);
     try {
@@ -115,18 +132,24 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       const expected = operator ? fresh.requester_email : fresh.approver_email;
       if (fresh.viewer_role !== user.role || fresh.viewer_user_id !== user.user_id ||
           fresh.viewer_email !== user.email || expected !== user.email) throw new api.ApiError(403);
+      if (abandoned && fresh.status === 'DRAFT' && active()) {
+        if (await store.getItemAsync(key) !== abandoned) throw new TypeError('Submission changed');
+        await store.deleteItemAsync(key);
+        if (active()) onClose();
+        return;
+      }
       const cancelable = operator && (['PENDING_APPROVAL', 'SCHEDULED'].includes(fresh.status) ||
         fresh.items.some(item => item.status === 'RETRY_SCHEDULED'));
       const undecided = fresh.status === (operator ? 'DRAFT' : 'PENDING_APPROVAL');
       const uncertain = (cancelable && await store.getItemAsync(cancelKey) === reference) ||
-        (undecided && await store.getItemAsync(key) === reference);
+        (undecided && matches(await store.getItemAsync(key), key));
       if (active()) {
         setUnresolved(uncertain);
         setDetail(fresh);
       }
     } catch (problem) {
-      // A reassigned request can no longer be recovered by the former signer.
-      if (problem instanceof api.ApiError && problem.status === 403 && problem.code === 'FORBIDDEN') {
+      // Only an approver can be reassigned; never discard the requester's pending confirmation here.
+      if (!operator && problem instanceof api.ApiError && problem.status === 403 && problem.code === 'FORBIDDEN') {
         onAccessDenied();
         // A different browser session can also receive 403 for the original signer's target.
         const session = await api.getSession(new AbortController().signal);
@@ -137,6 +160,16 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       }
       throw problem;
     }
+  }
+
+  async function abandon() {
+    const saved = await store.getItemAsync(key);
+    if (!active() || !operator || detail?.status !== 'DRAFT' || !saved) return;
+    const original = submission(saved);
+    if (original.id !== target.id) throw new TypeError('Submission changed');
+    // This locks the same batch as confirm. Never forget a code that could still win.
+    await api.invalidateApproval(token, target, original.challenge_id);
+    if (active()) await reload(saved);
   }
 
   async function issue() {
@@ -153,13 +186,16 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
   async function decide(send: () => Promise<void>) {
     const storageKey = step.kind === 'cancel' ? cancelKey : key;
     const saved = await store.getItemAsync(storageKey);
-    if (saved && saved !== reference) {
+    if (saved && !matches(saved, storageKey)) {
       setError(operator ? 'Use Recover submission in Weekly before deciding another batch.'
         : 'Use Recover decision in Tasks before deciding another request.');
       return;
     }
     if (!active()) return;
-    if (!saved) await store.setItemAsync(storageKey, reference);
+    if (operator && step.kind === 'confirm') {
+      if (saved) throw new Error('Recover the previous submission first.');
+      await store.setItemAsync(key, JSON.stringify({ id: target.id, challenge_id: step.challenge.challenge_id }));
+    } else if (!saved) await store.setItemAsync(storageKey, reference);
     if (!active()) {
       if (!saved) await forgetMatching(storageKey);
       return;
@@ -253,6 +289,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
         <ApprovalReview detail={detail} busy={busy}
           error={error ?? (unresolved ? 'Decision not confirmed. Check status before deciding again. Closing keeps this request in recovery.' : null)}
           onApprove={() => run(issue)}
+          onAbandon={operator && unresolved && detail.status === 'DRAFT' ? () => run(abandon) : undefined}
           onCancel={() => { setError(null); setStep({ kind: 'cancel' }); }}
           onRetry={() => run(retry)}
           onReject={() => { setError(null); setStep({ kind: 'reject' }); }} onCheck={() => run(check)} />

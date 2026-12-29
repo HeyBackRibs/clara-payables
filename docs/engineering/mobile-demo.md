@@ -82,6 +82,8 @@ Save opaque pending IDs in Expo SecureStore, scoped to origin, workspace and act
 
 An interrupted submission does not block cancellation of another run. Track each cancellation by batch ID. Reopen that batch in Payments to check its status. Acknowledging its result must not erase another batch’s recovery reference.
 
+For an operator submission, keep the opaque challenge ID with the batch ID, never the five-digit code. **Abandon submission** invalidates that challenge under the batch lock and checks the original batch again. Clear the reference only if it is still a draft or the requester acknowledges a known outcome.
+
 For decisions, persist the batch or payment ID, not the OTP. After timeout or restart authenticate and reload that resource, even if it left the queue. Never replay confirmation automatically. Never expose or accept registry keys. Preserve `PROCESSING` and holds on uncertainty; reconcile with original keys. Show scheduled, paused and `RETRY_SCHEDULED` work separately from success. Display member failures and reversals alongside `SETTLED`, `PARTIALLY_SETTLED` or `FAILED` totals.
 
 [Migration 034](../../sql/034_mobile_entry.sql) accepts only `web` and `mobile` operational origins. Mobile ingestion starts mobile drafts and events. Saving retains that origin. A replacement payment inherits its predecessor's channel even if a new draft started elsewhere. Web submissions stay `web` when approved on mobile. Audit the actual signer separately. No changes to imported history.

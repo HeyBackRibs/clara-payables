@@ -11,6 +11,7 @@ type Props = {
   onReject: () => void;
   onCheck: () => void;
   onCancel?: () => void;
+  onAbandon?: () => void;
   onRetry?: () => void;
 };
 
@@ -91,7 +92,7 @@ function renderItem(item: ApprovalItem, batch: boolean) {
   );
 }
 
-export function ApprovalReview({ detail, busy, error, onApprove, onReject, onCheck, onCancel, onRetry }: Props) {
+export function ApprovalReview({ detail, busy, error, onApprove, onReject, onCheck, onCancel, onRetry, onAbandon }: Props) {
   const batch = detail.kind === 'batch';
   const type = batch ? 'Batch' : 'Payment';
   const draft = batch && detail.status === 'DRAFT';
@@ -99,17 +100,19 @@ export function ApprovalReview({ detail, busy, error, onApprove, onReject, onChe
   const operator = batch && detail.viewer_role === 'operator';
   const decide = pending && detail.viewer_role === 'approver';
   const block = draft || pending ? approvalBlock(detail) : null;
-  const submit = operator && draft && !block;
+  const abandon = operator && draft && onAbandon;
+  const submit = operator && draft && !block && !abandon;
   const retries = detail.status === 'PROCESSING' && detail.is_scheduled &&
     detail.items.some(item => item.status === 'RETRY_SCHEDULED');
   const cancel = operator && (pending || detail.status === 'SCHEDULED' || retries) && onCancel;
   const retry = operator && detail.can_retry && onRetry;
   const paused = detail.schedule_paused || (batch && detail.is_scheduled && (!detail.execution_enabled || !detail.schedule_enabled));
-  const message = block || explanation(detail, paused, retries);
+  const message = abandon ? 'Abandoning invalidates the previous code. The draft stays available for review.' :
+    block || explanation(detail, paused, retries);
   const approve = submit ? 'Submit batch' : batch ? 'Approve batch' : !detail.execution_enabled ? 'Approve only, no payment'
     : detail.is_scheduled ? 'Approve schedule' : 'Approve and Pay';
   const count = detail.items.length;
-  const hasAction = decide || submit || cancel || retry;
+  const hasAction = decide || submit || cancel || retry || abandon;
   const check = (
     <Pressable accessibilityRole="button" disabled={busy} onPress={onCheck}
       style={({ pressed }) => [styles.button, (pressed || busy) && styles.dim]}>
@@ -146,6 +149,10 @@ export function ApprovalReview({ detail, busy, error, onApprove, onReject, onChe
         } />
       {detail.viewer_role !== 'admin' && <View style={styles.actions}>
         {!hasAction && check}
+        {abandon && <Pressable accessibilityRole="button" disabled={busy} onPress={abandon}
+          style={({ pressed }) => [styles.button, (pressed || busy) && styles.dim]}>
+          <Text style={styles.reject}>Abandon submission</Text>
+        </Pressable>}
         {(decide || cancel) && <Pressable accessibilityRole="button" disabled={busy} onPress={cancel || onReject}
           style={({ pressed }) => [styles.button, (pressed || busy) && styles.dim]}>
           <Text style={styles.reject}>{decide ? 'Reject' : retries ? 'Cancel retries' : 'Cancel batch'}</Text>

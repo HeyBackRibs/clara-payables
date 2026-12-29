@@ -767,6 +767,7 @@ const run: api.WeeklyData = {
       message: null, rejection_code: null }] },
 };
 const batchDraft = { ...pending, ...operatorView, status: 'DRAFT', items: [{ ...pending.items[0], status: 'DRAFT' }] };
+const savedSubmission = JSON.stringify({ id: target.id, challenge_id: otp.challenge_id });
 
 async function openRun(data = run) {
   const saved = mockPendingStore();
@@ -812,7 +813,7 @@ test('a replaced review cannot silently substitute another batch after saving', 
   expect(await screen.findByRole('button', { name: 'View batch' })).toBeEnabled();
 });
 
-test('an interrupted submission recovers the operator result without replaying or showing approval controls', async () => {
+async function interruptSubmission() {
   const { saved, changeState } = await openRun();
   await press('View batch');
   await press('Submit batch');
@@ -822,7 +823,12 @@ test('an interrupted submission recovers the operator result without replaying o
   jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('connection lost'));
   await press('Confirm');
   expect(await screen.findByText(/Decision not confirmed/)).toBeVisible();
-  expect([...saved.values()]).toEqual(['batch:run-1']);
+  expect([...saved.values()]).toEqual([savedSubmission]);
+  return { saved, changeState };
+}
+
+test('an interrupted submission recovers the operator result without replaying or showing approval controls', async () => {
+  const { saved, changeState } = await interruptSubmission();
   await changeState('background');
   jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: null, selected: [], eligible: [] });
   jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
@@ -837,35 +843,101 @@ test('an interrupted submission recovers the operator result without replaying o
   expect(saved.size).toBe(0);
 });
 
-test('a lost draft submission does not block stopping another schedule or lose the original recovery', async () => {
-  const { saved } = await openRun();
+test('abandoning a lost submission releases another batch only after invalidation and a fresh draft read', async () => {
+  const invalidate = jest.spyOn(api, 'invalidateApproval').mockResolvedValue(undefined);
+  const { saved } = await interruptSubmission();
+  jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: null, selected: [], eligible: [] });
+  await press('Close');
+  await screen.findByText('No eligible boletos are due this week.');
+  await press('Recover submission');
+  await screen.findByText(/Decision not confirmed/);
+  expect(screen.queryByRole('button', { name: 'Submit batch' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Check status' })).toBeEnabled();
+  expect(invalidate).not.toHaveBeenCalled();
+
+  const fresh = Promise.withResolvers<api.ApprovalDetail>();
+  const read = jest.mocked(api.getApproval).mockClear().mockReturnValueOnce(fresh.promise);
+  await press('Abandon submission');
+  await waitFor(() => expect(read).toHaveBeenCalledWith(target));
+  expect(invalidate.mock.calls).toEqual([[signedIn.csrf_token, target, otp.challenge_id]]);
+  expect(invalidate.mock.invocationCallOrder[0]).toBeLessThan(read.mock.invocationCallOrder[0]);
+  expect([...saved.values()]).toEqual([savedSubmission]);
+  await act(async () => fresh.resolve(batchDraft));
+  await screen.findByText('No eligible boletos are due this week.');
+  expect(saved.size).toBe(0);
+  expect(screen.queryByText('Recover submission')).toBeNull();
+
+  const other = { ...target, id: 'run-2' };
+  jest.mocked(api.getWeekly).mockResolvedValue({ ...run, review: { ...run.review!, batch_id: other.id } });
+  read.mockResolvedValueOnce({ ...batchDraft, ...other }).mockResolvedValue({ ...pending, ...operatorView, ...other });
+  jest.mocked(api.requestApprovalCode).mockResolvedValue({ ...otp, challenge_id: 'challenge-2' });
+  await press('Refresh');
   await press('View batch');
   await press('Submit batch');
   await press('Use mock code');
-  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('interrupted'));
   await press('Confirm');
+  await screen.findByText(/Waiting for the designated approver/);
+  expect(api.confirmApproval).toHaveBeenCalledTimes(2);
+  expect(api.confirmApproval).toHaveBeenLastCalledWith(signedIn.csrf_token, other, 'challenge-2', otp.mock_code, 'submit');
+});
+
+test('a lost status read after invalidation preserves recovery until the operator acknowledges the submitted result', async () => {
+  jest.spyOn(api, 'invalidateApproval').mockResolvedValue(undefined);
+  const { saved } = await interruptSubmission();
+  jest.mocked(api.getApproval).mockRejectedValueOnce(new Error('offline'));
+  await press('Abandon submission');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify/);
+  expect([...saved.values()]).toEqual([savedSubmission]);
+  await press('Close');
+  await press('Recover submission');
   await screen.findByText(/Decision not confirmed/);
+  jest.mocked(api.getApproval).mockResolvedValue({ ...pending, ...operatorView });
+  await press('Abandon submission');
+  await screen.findByText(/Waiting for the designated approver/);
+  expect([...saved.values()]).toEqual([savedSubmission]);
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+  await press('Done');
+  await screen.findByText('Weekly run');
+  expect(saved.size).toBe(0);
+});
+
+test('a lost cancellation stays separate from a lost submission until the canceled result is acknowledged', async () => {
+  const { saved } = await interruptSubmission();
   await press('Close');
   await screen.findByText('Recover submission');
-  const other = { ...batchDraft, id: 'earlier', is_scheduled: true, status: 'SCHEDULED' };
+  const other = { ...batchDraft, id: 'earlier', is_scheduled: true, schedule_enabled: true, status: 'SCHEDULED',
+    items: [{ ...batchDraft.items[0], status: 'SCHEDULED' }] };
   jest.spyOn(api, 'searchPayments').mockResolvedValue({ ...searchData, payments: [{
     ...draft, batch_id: other.id, draft_id: 'member', requester_user_id: signedIn.user.user_id,
     payee_document: '123', designated_approver_id: signer.user.user_id, is_scheduled: true, has_quote: true,
     source: 'typed', entry_channel: 'web', status: 'SCHEDULED', rejection_code: null,
     effective_settlement_date: other.effective_settlement_date,
   }] });
-  const cancel = jest.spyOn(api, 'cancelBatch').mockResolvedValue(undefined);
-  jest.mocked(api.getApproval).mockResolvedValueOnce(other).mockResolvedValueOnce({ ...other, status: 'CANCELED',
-    items: [{ ...other.items[0], status: 'CANCELED' }] });
+  const cancel = jest.spyOn(api, 'cancelBatch').mockRejectedValue(new Error('response lost'));
+  jest.mocked(api.getApproval).mockResolvedValue(other);
   await fireEvent.press(screen.getByRole('tab', { name: 'Payments' }));
   await fireEvent.press(await screen.findByRole('button', { name: /^Previous recipient,/ }));
   await press('View batch');
   await press('Cancel batch');
   await press('Confirm cancellation');
+  expect(await screen.findByText(/Decision not confirmed/)).toBeVisible();
+  expect([...saved.values()]).toEqual([savedSubmission, 'batch:earlier']);
+  await press('Close');
+  await screen.findByTestId('payment-search');
+  await fireEvent.press(await screen.findByRole('button', { name: /^Previous recipient,/ }));
+  await press('View batch');
+  expect(await screen.findByText(/Decision not confirmed/)).toBeVisible();
+  expect(screen.getByText(/Scheduled for 08:00/)).toBeVisible();
+  expect([...saved.values()]).toEqual([savedSubmission, 'batch:earlier']);
+  jest.mocked(api.getApproval).mockResolvedValueOnce({ ...other, status: 'CANCELED',
+    items: [{ ...other.items[0], status: 'CANCELED' }] }).mockResolvedValue(batchDraft);
+  await press('Check status');
+  expect((await screen.findAllByText('Canceled'))[0]).toBeVisible();
+  expect([...saved.values()]).toEqual([savedSubmission, 'batch:earlier']);
   expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, other.id]]);
   await press('Done');
   await screen.findByTestId('payment-search');
-  expect([...saved.values()]).toEqual(['batch:run-1']);
+  expect([...saved.values()]).toEqual([savedSubmission]);
   await fireEvent.press(screen.getByRole('tab', { name: 'Weekly' }));
   await press('Recover submission');
   expect(await screen.findByText('Batch ID: run-1')).toBeVisible();

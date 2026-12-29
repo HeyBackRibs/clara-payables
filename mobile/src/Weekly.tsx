@@ -141,7 +141,9 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
         if (problem instanceof api.ApiError) {
           if ([401, 403].includes(problem.status)) return onAccessDenied();
           if (!active()) return;
-          if ([400, 409].includes(problem.status) && problem.code && problem.code !== 'IDEMPOTENCY_PAYLOAD_CONFLICT') {
+          // A cutoff can invalidate a retry even when the original review succeeded.
+          const staleRetry = saved !== null && problem.status === 409 && problem.code === 'STALE_REVIEW';
+          if (!staleRetry && [400, 409].includes(problem.status) && problem.code && problem.code !== 'IDEMPOTENCY_PAYLOAD_CONFLICT') {
             await store.deleteItemAsync(key);
             pending.current = null;
             setError(problem.message);
