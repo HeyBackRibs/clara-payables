@@ -163,6 +163,15 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
         if (problem instanceof api.ApiError && [401, 403].includes(problem.status)) return onAccessDenied();
         if (!active()) return;
         if (action === 'forget' && problem instanceof api.ApiError && problem.status === 404) {
+          // Another operator's cookie also produces a 404 for this receipt.
+          const session = await api.getSession(new AbortController().signal).catch(() => null);
+          if (!active()) return;
+          if (session?.csrf_token !== token || session.user?.role !== 'operator' ||
+              session.user.user_id !== user.user_id || session.user.email !== user.email) {
+            return onAccessDenied();
+          }
+          if (await store.getItemAsync(key) !== saved) throw new Error('Saved review changed');
+          if (!active()) return;
           await store.deleteItemAsync(key);
           if (!active()) return;
           pending.current = null;

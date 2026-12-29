@@ -21,6 +21,7 @@ const props = {
   user, token: 'signed-in', refreshing: false, recovery: null, onAccessDenied: jest.fn(), onReviewed: jest.fn(),
   onRefresh: jest.fn(), onLogout: jest.fn(), onOpen: jest.fn(), onWeek: jest.fn(),
 };
+const signedIn = { csrf_token: props.token, user };
 const id = 'c969859a-110f-4c5d-9ce0-831c87cf1185';
 const today = '2026-12-28';
 const bill = { bill_id: 'a', payee_name: 'Atlas', payee_document: '12345678000195', due_date: today, amount_centavos: '10000', reason: null };
@@ -205,6 +206,7 @@ test('a retry past cutoff keeps the original ID until its stale review is recove
 });
 
 test('an unrecorded stale retry can be released explicitly after a fresh missing-receipt check', async () => {
+  jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValueOnce(new Error('never arrived'))
     .mockRejectedValue(new api.ApiError(409, 'STALE_REVIEW'));
   const checkReceipt = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
@@ -344,6 +346,7 @@ test('a request discovered on Review must be checked first; a late receipt preve
 });
 
 test('a legacy ID is lookup-only; forgetting requires a fresh 404 and reloads without posting', async () => {
+  const verify = jest.spyOn(api, 'getSession').mockResolvedValue(signedIn);
   saved.set(key, id);
   const post = jest.spyOn(api, 'reviewWeekly');
   const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
@@ -354,12 +357,42 @@ test('a legacy ID is lookup-only; forgetting requires a fresh 404 and reloads wi
   await press('Check and forget if missing');
   expect(saved.get(key)).toBe(id);
   expect(props.onWeek).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
   await press('Check and forget if missing');
+  expect(verify).toHaveBeenCalledTimes(1);
   expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
   expect(saved.has(key)).toBe(false);
   expect(props.onWeek).toHaveBeenCalledWith(today);
   expect(post).not.toHaveBeenCalled();
   expect(randomUUID).not.toHaveBeenCalled();
+});
+
+test.each([
+  { reason: 'operator changed', session: { ...signedIn, user: { ...user, user_id: 'other' } } },
+  { reason: 'email changed', session: { ...signedIn, user: { ...user, email: 'other@clara.test' } } },
+  { reason: 'role changed', session: { ...signedIn, user: { ...user, role: 'approver' as const } } },
+  { reason: 'token rotated', session: { ...signedIn, csrf_token: 'rotated' } },
+  { reason: 'verification failed', session: null },
+])('forgetting a missing review preserves the original request when $reason', async ({ session }) => {
+  const original = `${id}:${'f'.repeat(64)}`;
+  saved.set(key, original);
+  const post = jest.spyOn(api, 'reviewWeekly');
+  const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  const verify = jest.spyOn(api, 'getSession');
+  if (session) verify.mockResolvedValue(session);
+  else verify.mockRejectedValue(new Error('offline'));
+
+  await render(<Weekly {...props} data={reviewed} />);
+  await press('Check and forget if missing');
+  expect(lookup.mock.calls).toEqual([[id], [id]]);
+  expect(verify).toHaveBeenCalledTimes(1);
+  expect(props.onAccessDenied).toHaveBeenCalledTimes(1);
+  expect(SecureStore.deleteItemAsync).not.toHaveBeenCalled();
+  expect(saved.get(key)).toBe(original);
+  expect(post).not.toHaveBeenCalled();
+  expect(props.onWeek).not.toHaveBeenCalled();
+  expect(props.onRefresh).not.toHaveBeenCalled();
+  expect(props.onReviewed).not.toHaveBeenCalled();
 });
 
 test('backgrounding during fingerprinting prevents both persistence and dispatch', async () => {
