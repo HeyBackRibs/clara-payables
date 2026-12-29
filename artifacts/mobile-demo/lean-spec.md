@@ -4,7 +4,7 @@
 
 **Demo only.** An operator submits one weekly run on the web. A different person approves it on iOS or Android. Both see the same result for each boleto.
 
-Use one synthetic Atlas Comércio workspace, one simulated ledger and the existing mock registry. The [engineering contract](../../docs/engineering/mobile-demo.md) describes a proposed client and API, not shipped functionality.
+Use one synthetic Atlas Comércio workspace, one simulated ledger and the existing mock registry. The [engineering contract](../../docs/engineering/mobile-demo.md) describes the local client and API. See [build and qualification](../../README.md#build-and-qualify-the-mobile-demo) for the simulator journeys.
 
 This addition changes no [Current MVP requirements](../current-mvp/prd.md#requirements), pilot population, experiments, timeline, targets, pricing or financial assumptions. Never count rehearsals as pilot evidence.
 
@@ -31,7 +31,7 @@ Use English labels and role-specific bottom tabs. Keep profile and sign-out outs
 | Sign in | All | Select a demo role to prefill local credentials. Sign in explicitly. Never switch identity inside a pending decision. |
 | Home | All | Mask available and posted balances and active holds by default. Reveal amounts and inspect transaction history. Only operators can **Fund account** with a simulated R$ 200–500 credit. Funding does not change the daily limit. |
 | Payments | All | Search by supplier or document. Filter by status and due date. Open a payment or its parent batch. Show pending work, scheduled dates, results and reversals. Keep admin access read-only. |
-| New Payment | Operator, from Payments | Type or paste a 47-digit cobrança line, choose a supported sample file or use **Auto-fill**. Save or cancel a draft. Review a dated quote before confirming **Pay Now** or **Schedule Date**. |
+| New Payment | Operator, from Payments | Type a 47-digit cobrança line, scan or enter a 44-digit barcode, choose a supported sample file or use **Auto-fill**. Save or cancel a draft. Review a dated quote before confirming **Pay now** or **Schedule**. |
 | Weekly Run | Operator | Select a São Paulo week, inspect exclusions and choose eligible bills. Review one target date, every updated amount and the total. **Auto-ingest** on Payments adds 5–10 current-week drafts without submitting them. |
 | Tasks | Approver | List assigned requests only. Apply the same review and separate confirmation to single payments. Use **Approve and Pay** for an immediate single payment. Describe scheduled release separately. |
 
@@ -72,7 +72,7 @@ At noon on 24 December 2026 in `America/Sao_Paulo`, use the [two seeded bills](.
 
 ## Rollout & Flag Plan
 
-No customer rollout. Proposed `MOBILE_DEMO_ENABLED` defaults off. Enable it only for the isolated demo. Keep execution and scheduling permissions independent. Disable the adapter to return to web. This does not cancel scheduled work, reverse debits or stop recovery.
+No customer rollout. `MOBILE_DEMO_ENABLED` defaults off. Enable it only for the isolated demo. Keep execution and scheduling permissions independent. Disable the adapter to return to web. This does not cancel scheduled work, reverse debits or stop recovery.
 
 ## Non-Goals
 
@@ -82,6 +82,6 @@ No real money, new payment rails, multi-date batches, new approval tiers, store 
 
 - ASSUMPTION: Test iOS Simulator and Android Emulator separately. Each shares the local web backend.
 - EVIDENCE GAP: Public materials do not establish the exact native weekly approval screen. Its grouping and confirmation sequence are demo design choices.
-- EVIDENCE GAP: Native cookie handling and camera recognition need device validation. Historical mobile use does not establish incremental adoption or return.
+- EVIDENCE GAP: Simulator tests do not establish physical camera performance. Historical mobile use does not establish incremental adoption or return.
 
 *Last Updated: 2026-12-28*

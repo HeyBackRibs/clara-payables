@@ -17,7 +17,7 @@ jobs:
   checks:
     name: Application checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +47,13 @@ jobs:
           npm run typecheck
           npm test -- --ci --preset jest-expo/ios
           npm test -- --ci --preset jest-expo/android
+      - name: Bundle all platforms and exercise the exported companion
+        env:
+          MOBILE_WEB_EXPORT: ${{ runner.temp }}/mobile-export
+          EXPO_NO_TELEMETRY: '1'
+        run: |
+          (cd mobile && npx --no-install expo export --platform all --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
+          .venv/bin/pytest -q tests/e2e/mobile_export.py
       - name: Check Python, JavaScript, financial invariants and all application tests
         env:
           PAYABLES_PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
