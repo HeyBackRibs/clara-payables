@@ -1046,17 +1046,20 @@ and a loopback server. Install Google Chrome, then run
 
 **Application checks** runs the full suite on pushes to `main`. On pull
 requests it checks the entire PR, including both sides of renames. Every
-selected job must pass. All PRs keep financial and static checks, preflight
-tests and session archive checks.
+selected job must pass. All PRs keep financial and static checks, payment
+preflight and session archive checks. Reduced runs require results from
+preflight and each archive module independently.
 
 - Documentation alone needs no mobile installation or browser suite.
 - Web changes run backend and browser tests. Changes to the web-to-phone
   handoff also test the web export, without native builds or Jest.
-- Mobile changes run type checking, iOS and Android Jest, all Expo exports
-  and the exported companion tests. Mobile API changes also run the backend.
+- Mobile changes run iOS Jest, Android Jest and Expo on separate runners.
+  Type checking runs before iOS Jest. Expo builds all platforms and tests
+  the exported companion. Mobile API changes also run the backend.
 - Shared code, SQL, CI, unknown paths or an unreadable diff run everything.
 
-HeadGate runs independently of this selection.
+The required **HeadGate tests** job runs the suite selection and execution
+regressions on every PR, independently of the application suites selected.
 
 To run the application suite locally, put Node.js and the PostgreSQL 16
 server and client binaries on `PATH`, then run:
@@ -1072,7 +1075,8 @@ uv sync --locked --python 3.12
   Also run the tests for the specific feature you changed.
 - **Before review**, `--full` scans all tracked application code and runs
   every application test. CI rejects missing or empty pytest reports and
-  skipped tests in each job that runs pytest.
+  skipped tests in each job that runs pytest. Optional `test:e2e` scripts
+  and `scripts/verify-e2e.sh` run only in full validation, not in reduced CI.
 
 Both modes run Ruff and JavaScript syntax checks. Tests run with a UTC host
 to expose accidental use of local time instead of `America/Sao_Paulo`.

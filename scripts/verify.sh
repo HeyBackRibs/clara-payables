@@ -3,13 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=--changed
 for mode; do
-  [[ $mode == --changed || $mode == --full ]] || { echo 'Usage: ./scripts/verify.sh [--changed | --full]' >&2; exit 2; }
+  [[ $mode == --changed || $mode == --ci || $mode == --full ]] || { echo 'Usage: ./scripts/verify.sh [--changed | --ci | --full]' >&2; exit 2; }
 done
 unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
 paths=('*.ts' '*.tsx' '*.js' '*.jsx' '*.py' ':!*/'{node_modules,.venv,dist,build}'/*'
        ':!'{.omp,.dexter,scripts,docs,.omp-sessions,data,artifacts}'/*')
 forbidden='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|\b(datetime\.(now|today|utcnow)|date\.today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
-if [[ $mode == --full ]]; then
+if [[ $mode != --changed ]]; then
   git ls-files -z -- "${paths[@]}"
 else
   git diff --no-renames --name-only --diff-filter=d -z HEAD -- "${paths[@]}" &&
@@ -24,7 +24,7 @@ fi | xargs -0 sh -c '
 for file in payables/static/*.js; do node --check "$file"; done
 export TZ=UTC CI=true
 opts=${PAYABLES_PYTEST_ADDOPTS:-}
-[[ $mode == --full ]] || opts='-m preflight'
+[[ $mode != --changed ]] || opts='-m preflight'
 manager=(npm --silent)
 command -v bun >/dev/null && manager=(bun)
 for dir in . backend frontend web api app server client apps/* packages/*; do

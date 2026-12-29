@@ -12,10 +12,10 @@ const backend = [
   { suite: 'tests/batches/test_rehearsal.py' },
 ];
 const smoke = { suite: 'smoke' };
-const mobile = { suite: 'mobile' };
+const mobile = [{ suite: 'ios' }, { suite: 'android' }, { suite: 'mobile' }];
 const web = { suite: 'tests/e2e' };
 const handoff = { suite: 'handoff' };
-const full = [...backend, web, mobile];
+const full = [{ suite: '0', shards: 10, full: true }, ...backend.slice(1), web, ...mobile];
 const bySuite = (a, b) => a.suite.localeCompare(b.suite);
 
 function repository(t) {
@@ -51,8 +51,8 @@ for (const [name, expected, paths] of [
   ['documentation', [smoke], ['README.md', 'docs/demo notes.md', 'artifacts/demo/report.html',
     'docs/guide.pdf', 'scripts/public-sessions.txt',
     'docs/ai-sessions/2026-12-23T03-50-19-333Z_01a2a105-75c5-70c5-8a0f-508caad8b2f4.html']],
-  ['mobile client', [smoke, mobile], ['mobile/src/App.tsx', 'tests/e2e/mobile_export.py']],
-  ['mobile API', [...backend, mobile], ['payables/mobile.py', 'payables/mobile_launcher.py',
+  ['mobile client', [smoke, ...mobile], ['mobile/src/App.tsx', 'tests/e2e/mobile_export.py']],
+  ['mobile API', [...backend, ...mobile], ['payables/mobile.py', 'payables/mobile_launcher.py',
     'tests/test_mobile_login.py', 'tests/batches/test_mobile_batches.py', 'tests/mobile_helpers.py']],
   ['web', [...backend, web], ['payables/static/capture.js', 'payables/static/approvals.css',
     'payables/static/sample-boleto.xml', 'payables/templates/capture.html', 'tests/e2e/test_capture.py']],
@@ -80,7 +80,10 @@ test('mixed changes combine suites once and mobile replaces handoff', t => {
   const base = snapshot();
   const mixed = snapshot(base, 'README.md', 'mobile/App.tsx', 'payables/templates/login.html');
   check(base, mixed, full);
-  check(mixed, snapshot(mixed, 'docs/notes.md', 'unknown.file'), full);
+  const more = snapshot(mixed, 'payables/mobile.py', 'tests/e2e/mobile_export.py');
+  check(mixed, more, [...backend, ...mobile]);
+  check(base, more, full);
+  check(more, snapshot(more, 'docs/notes.md', 'unknown.file'), full);
 });
 
 test('PR changes span all commits but exclude changes on the advanced base branch', t => {
@@ -89,7 +92,7 @@ test('PR changes span all commits but exclude changes on the advanced base branc
   const head = snapshot(snapshot(fork, 'mobile/App.tsx'), 'README.md');
   git('read-tree', '--reset', '-u', fork);
   const base = snapshot(fork, 'payables/app.py');
-  check(base, head, [smoke, mobile]);
+  check(base, head, [smoke, ...mobile]);
 });
 
 test('both rename endpoints and deleted files contribute to selection', t => {
@@ -97,7 +100,7 @@ test('both rename endpoints and deleted files contribute to selection', t => {
   const base = snapshot(null, 'payables/mobile.py', 'payables/templates/capture.html');
   renameSync(join(cwd, 'payables/mobile.py'), join(cwd, 'README.md'));
   const moved = snapshot(base);
-  check(base, moved, [...backend, mobile]);
+  check(base, moved, [...backend, ...mobile]);
   renameSync(join(cwd, 'README.md'), join(cwd, 'payables/templates/login.html'));
   const renamed = snapshot(moved);
   check(moved, renamed, [...backend, web, handoff]);

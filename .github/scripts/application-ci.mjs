@@ -6,8 +6,8 @@ const backend = [
   { suite: 'tests/batches/test_rehearsal.py' },
 ];
 const web = { suite: 'tests/e2e' };
-const mobile = { suite: 'mobile' };
-const full = [...backend, web, mobile];
+const mobile = [{ suite: 'ios' }, { suite: 'android' }, { suite: 'mobile' }];
+const full = [{ ...backend[0], full: true }, ...backend.slice(1), web, ...mobile];
 
 const document = /^(docs|artifacts)\/(?:[\w -]+\/)*[\w -]+\.(md|html|pdf)$/;
 const mobileTest = /^tests\/(batches\/)?test_mobile_\w+\.py$/;
@@ -35,9 +35,10 @@ function select({ GITHUB_EVENT_NAME, BASE_SHA, HEAD_SHA }) {
     }
   }
 
+  if (needsWeb && needsMobile) return full;
   const include = needsBackend ? [...backend] : [{ suite: 'smoke' }];
   if (needsWeb) include.push(web);
-  if (needsMobile) include.push(mobile);
+  if (needsMobile) include.push(...mobile);
   else if (needsHandoff) include.push({ suite: 'handoff' });
   return include;
 }

@@ -27,52 +27,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    env: {SUITE: "${{ matrix.suite }}", TZ: UTC}
+    env:
+      SUITE: ${{ matrix.suite }}
+      SHARDS: ${{ matrix.shards }}
+      FULL: ${{ matrix.full && 'true' || 'false' }}
+      TZ: UTC
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.suite != 'ios' && matrix.suite != 'android'
         with: {version: '0.11.2', enable-cache: false}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24
-          cache: ${{ (matrix.suite == 'mobile' || matrix.suite == 'handoff') && 'npm' || '' }}
+          cache: ${{ contains(fromJSON('["ios","android","mobile","handoff"]'), matrix.suite) && 'npm' || '' }}
           cache-dependency-path: mobile/package-lock.json
-      - run: |
+      - name: Prepare Python and PostgreSQL 16
+        if: matrix.suite != 'ios' && matrix.suite != 'android'
+        run: |
           uv sync --locked --python 3.12
           for tool in postgres psql pg_ctl initdb; do /usr/lib/postgresql/16/bin/"$tool" --version; done
-          export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          report="--junitxml=$RUNNER_TEMP/pytest.xml"
-          if [[ $SUITE == smoke ]]; then
-            PAYABLES_PYTEST_ADDOPTS="$report -k 'preflight or test_archive_publication or test_archive_rollback or test_session_export'" ./scripts/verify.sh --full
-          elif [[ $SUITE == mobile || $SUITE == handoff ]]; then
-            export EXPO_NO_TELEMETRY=1 MOBILE_WEB_EXPORT="$RUNNER_TEMP/mobile-export"
-            npm --prefix mobile ci --ignore-scripts --no-fund --no-audit --prefer-offline
-            platform=web
-            if [[ $SUITE == mobile ]]; then
-              platform=all
-              npm --prefix mobile run typecheck & types=$!
-              npm --prefix mobile test -- --ci --preset jest-expo/ios & ios=$!
-              npm --prefix mobile test -- --ci --preset jest-expo/android & android=$!
-            fi
-            (cd mobile && npx --no-install expo export --platform "$platform" --max-workers 4 --output-dir "$MOBILE_WEB_EXPORT")
-            .venv/bin/pytest -q "$report" tests/e2e/mobile_export.py
-            if [[ $SUITE == mobile ]]; then wait "$types"; wait "$ios"; wait "$android"; fi
-          elif [[ $SUITE == tests/* ]]; then
-            .venv/bin/pytest -q "$report" "$SUITE"
-          else
-            uv pip install --no-deps --require-hashes -r - <<< 'pytest-shard==0.1.2 --hash=sha256:407a1df385cebe1feb9b4d2e7eeee8b044f8a24f0919421233159a17c59be2b9'
-            opts="$report --shard-id=$SUITE --num-shards=${{ matrix.shards }} --ignore=tests/e2e --ignore=tests/batches/test_rehearsal.py"
-            if [[ $SUITE == 0 ]]; then PAYABLES_PYTEST_ADDOPTS="$opts" ./scripts/verify.sh --full
-            else PYTEST_ADDOPTS="$opts" .venv/bin/pytest -q; fi
-          fi
-          .venv/bin/python - "$RUNNER_TEMP/pytest.xml" <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          report = ET.parse(sys.argv[1])
-          if report.find('.//testcase') is None: sys.exit('::error::Pytest report contains no tests.')
-          for case in report.findall('.//testcase[skipped]'):
-              sys.exit(f"::error::Required application test skipped: {case.get('classname')}.{case.get('name')}")
-          PY
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Run selected application suite
+        run: bash .github/scripts/run-application.sh
   checks:
     name: Application checks
     needs: [plan, test]
