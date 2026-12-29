@@ -176,11 +176,6 @@ function spawnAsync(cmd, args, opts = {}) {
       stdio: opts.stdio || ['pipe', 'pipe', 'pipe'],
     });
 
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -195,29 +190,23 @@ function spawnAsync(cmd, args, opts = {}) {
       killTimer = setTimeout(() => child.kill('SIGKILL'), 5_000);
     }, timeoutMs);
 
-    if (child.stdout) {
-      child.stdout.on('data', (chunk) => {
-        stdoutBytes += chunk.length;
-        if (stdoutBytes > maxBuffer) {
+    function capture(stream) {
+      const chunks = [];
+      let bytes = 0;
+      stream?.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > maxBuffer) {
           overflowed = true;
           child.kill('SIGTERM');
           return;
         }
-        stdoutChunks.push(chunk);
+        chunks.push(chunk);
       });
+      return chunks;
     }
 
-    if (child.stderr) {
-      child.stderr.on('data', (chunk) => {
-        stderrBytes += chunk.length;
-        if (stderrBytes > maxBuffer) {
-          overflowed = true;
-          child.kill('SIGTERM');
-          return;
-        }
-        stderrChunks.push(chunk);
-      });
-    }
+    const stdoutChunks = capture(child.stdout);
+    const stderrChunks = capture(child.stderr);
 
     child.on('error', (error) => {
       finish({ status: null, signal: null, stdout: '', stderr: '', error });
@@ -279,10 +268,29 @@ function parseAntigravityStdout(stdout) {
 // Only fixed, runner-generated messages may be echoed to Actions or GitHub.
 class ReviewFailure extends Error {}
 
-async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spawnAsync }) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-codex-'));
-  const outFile = path.join(tmpDir, 'last-message.md');
+async function withReviewer(name, { timeoutMs, env, spawn = spawnAsync }, review) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `headgate-${name}-`));
+  async function run(cmd, args, options) {
+    const res = await spawn(cmd, args, {
+      cwd, timeout: timeoutMs, env: buildSubprocessEnv(env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...options,
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) throw new ReviewFailure(`${name} exited ${res.status}`);
+    return res.stdout;
+  }
   try {
+    return await review(run, cwd);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+async function invokeCodex(opts) {
+  const { prompt, model, effort } = opts;
+  return withReviewer('codex', opts, async (run, cwd) => {
+    const outFile = path.join(cwd, 'last-message.md');
     const args = [
       'exec', '--strict-config', '--ignore-user-config', '--ignore-rules',
       '--ephemeral', '--skip-git-repo-check', '--color', 'never', '-o', outFile, '-m', model,
@@ -304,37 +312,18 @@ async function invokeCodex({ prompt, model, effort, timeoutMs, env, spawn = spaw
       args.push('-c', `features.${feature}=false`);
     }
     if (effort) args.push('-c', `model_reasoning_effort="${normalizeEffort(effort)}"`);
-    const res = await spawn('codex', args, {
-      cwd: tmpDir,
-      input: prompt,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: MAX_BUFFER_BYTES,
-      env: buildSubprocessEnv(env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    if (res.error) throw res.error;
-    if (res.status !== 0) {
-      throw new ReviewFailure(`codex exited ${res.status}`);
-    }
+    const stdout = await run('codex', args, { input: prompt, encoding: 'utf8', maxBuffer: MAX_BUFFER_BYTES });
     const fileText = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8').trim() : '';
-    return fileText || String(res.stdout || '').trim();
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+    return fileText || String(stdout || '').trim();
+  });
 }
 
-async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spawnAsync }) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-claude-'));
-  try {
+async function invokeClaude(opts) {
+  const { prompt, model, effort } = opts;
+  return withReviewer('claude', opts, async (run) => {
     const session = path.join(__dirname, 'mac-runner', 'claude-session.sh');
-    const res = await spawn('/bin/bash', [session, 'review', model, normalizeEffort(effort)], {
-      cwd, input: prompt, timeout: timeoutMs, env: buildSubprocessEnv(env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    if (res.error) throw res.error;
-    if (res.status !== 0) throw new ReviewFailure(`claude exited ${res.status}`);
-    const output = JSON.parse(res.stdout);
+    const stdout = await run('/bin/bash', [session, 'review', model, normalizeEffort(effort)], { input: prompt });
+    const output = JSON.parse(stdout);
     // Claude may include an event stream. Never accept an intermediate or ambiguous verdict.
     const reply = Array.isArray(output) ? output.at(-1) : output;
     if (reply?.type !== 'result' || reply.subtype !== 'success' || reply.is_error !== false ||
@@ -346,12 +335,11 @@ async function invokeClaude({ prompt, model, effort, timeoutMs, env, spawn = spa
       throw new ReviewFailure('Claude Code did not use the requested model');
     }
     return reply.result.trim();
-  } finally {
-    fs.rmSync(cwd, { recursive: true, force: true });
-  }
+  });
 }
 
-async function invokeAntigravity({ prompt, model, effort, timeoutMs, env, spawn = spawnAsync }) {
+async function invokeAntigravity(opts) {
+  const { prompt, model, effort, timeoutMs } = opts;
   // agy needs -p last; oversized prompts live only in its private working directory.
   const timeoutSec = Math.max(30, Math.ceil(timeoutMs / 1000));
   const args = [
@@ -360,11 +348,10 @@ async function invokeAntigravity({ prompt, model, effort, timeoutMs, env, spawn 
   ];
   if (effort) args.push('--effort', normalizeEffort(effort));
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'headgate-agy-'));
-  let promptArg = prompt;
-  try {
+  return withReviewer('agy', opts, async (run, cwd) => {
+    let promptArg = prompt;
     if (Buffer.byteLength(prompt, 'utf8') > MAX_AGY_ARGV_PROMPT_BYTES) {
-      const promptFile = path.join(tmpDir, 'headgate_prompt.md');
+      const promptFile = path.join(cwd, 'headgate_prompt.md');
       fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
       promptArg =
         `Read ${promptFile} in full and follow its HeadGate review instructions exactly. ` +
@@ -372,22 +359,11 @@ async function invokeAntigravity({ prompt, model, effort, timeoutMs, env, spawn 
     }
     args.push('-p', promptArg);
 
-    const res = await spawn('agy', args, {
-      cwd: tmpDir,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: MAX_BUFFER_BYTES,
-      env: buildSubprocessEnv(env),
-      stdio: ['ignore', 'pipe', 'pipe'],
+    const stdout = await run('agy', args, {
+      encoding: 'utf8', maxBuffer: MAX_BUFFER_BYTES, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    if (res.error) throw res.error;
-    if (res.status !== 0) {
-      throw new ReviewFailure(`agy exited ${res.status}`);
-    }
-    return parseAntigravityStdout(res.stdout);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+    return parseAntigravityStdout(stdout);
+  });
 }
 
 async function callCliProvider(provider, opts) {
@@ -487,32 +463,23 @@ function resolveContextDir(env = process.env, options = {}) {
   return candidates[0] || '.';
 }
 
-function parseOptionalLine(v) {
-  if (v === null || v === undefined || v === '') return null;
-  if (typeof v === 'number') {
-    return Number.isSafeInteger(v) && v > 0 ? v : null;
-  }
+// Zero means no line; null means malformed input.
+function optionalLineNumber(v) {
+  if (v === null || v === undefined || v === '') return 0;
   if (typeof v === 'string') {
     const trimmed = v.trim();
-    if (!/^[1-9]\d*$/.test(trimmed)) return null;
-    const n = Number(trimmed);
-    return Number.isSafeInteger(n) && n > 0 ? n : null;
+    if (!/^(?:0|[1-9]\d*)$/.test(trimmed)) return null;
+    v = Number(trimmed);
   }
-  return null;
+  return Number.isSafeInteger(v) && v >= 0 ? v : null;
+}
+
+function parseOptionalLine(v) {
+  return optionalLineNumber(v) || null;
 }
 
 function isValidOptionalLine(v) {
-  if (v === null || v === undefined || v === '') return true;
-  if (typeof v === 'number') {
-    return Number.isSafeInteger(v) && v >= 0;
-  }
-  if (typeof v === 'string') {
-    const trimmed = v.trim();
-    if (trimmed === '0') return true;
-    if (!/^[1-9]\d*$/.test(trimmed)) return false;
-    return Number.isSafeInteger(Number(trimmed));
-  }
-  return false;
+  return optionalLineNumber(v) !== null;
 }
 
 const VALID_PRIOR_SOURCES = new Set(['review', 'inline_comment', 'thread']);
