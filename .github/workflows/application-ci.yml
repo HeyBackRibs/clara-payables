@@ -1,7 +1,5 @@
 name: Application CI
-on:
-  pull_request: {branches: [main]}
-  push: {branches: [main]}
+on: {pull_request: {branches: [main]}, push: {branches: [main]}}
 permissions: {contents: read}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -35,25 +33,21 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {version: '0.11.2', enable-cache: false}
       - if: matrix.suite != 'native'
-        env:
-          SUITE: ${{ matrix.suite }}
-          MOBILE_WEB_EXPORT: ${{ runner.temp }}/mobile-export
-          EXPO_NO_TELEMETRY: '1'
-          TZ: UTC
         run: |
           uv sync --locked --python 3.12
           pg=/usr/lib/postgresql/16/bin
           for tool in postgres psql pg_ctl initdb; do "$pg/$tool" --version; done
-          export PATH="$pg:$PATH"
+          export PATH="$pg:$PATH" TZ=UTC
           report="--junitxml=$RUNNER_TEMP/pytest.xml"
           # Complementary selectors cover every batch test, including new ones.
           focus='mobile or schedule or rehearsal or charge'
-          case "$SUITE" in
+          case '${{ matrix.suite }}' in
             application) PAYABLES_PYTEST_ADDOPTS="$report --ignore=tests/batches --ignore=tests/e2e" ./scripts/verify.sh --full ;;
             batches) .venv/bin/pytest -q "$report" tests/batches -k "not ($focus)" ;;
             batch-flows) .venv/bin/pytest -q "$report" tests/batches -k "$focus" ;;
             browser) .venv/bin/pytest -q "$report" tests/e2e ;;
             export)
+              export EXPO_NO_TELEMETRY=1 MOBILE_WEB_EXPORT="$RUNNER_TEMP/mobile-export"
               (cd mobile && npx --no-install expo export --platform all --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
               .venv/bin/pytest -q "$report" tests/e2e/mobile_export.py ;;
             *) exit 1 ;;

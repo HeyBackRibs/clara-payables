@@ -2,39 +2,32 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=--changed
-for arg; do
-  case "$arg" in
-    --changed|--full) mode=$arg ;;
+for mode; do
+  case $mode in
+    --changed|--full) ;;
     *) echo 'Usage: ./scripts/verify.sh [--changed | --full]' >&2; exit 2 ;;
   esac
 done
 
-# Only grep status 1 means no match; a read failure must stop verification.
-matches() {
-  grep "$@" && return 0
-  [[ $? == 1 ]] || exit 1
-  return 1
-}
-
+# Apply the same path filters to tracked changes, untracked files and full runs.
+unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+paths=('*.ts' '*.tsx' '*.js' '*.jsx' '*.py'
+       ':!'{.omp,.dexter,scripts,docs,.omp-sessions,data,artifacts}'/*'
+       ':!*/'{node_modules,.venv,dist,build}'/*')
+forbidden='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|\b(datetime\.(now|today|utcnow)|date\.today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
 if [[ $mode == --full ]]; then
-  git ls-files -z
+  git ls-files -z -- "${paths[@]}"
 else
-  git diff --no-renames --name-only --diff-filter=d -z HEAD -- && git ls-files -z --others --exclude-standard
-fi | (
-  files=()
-  while IFS= read -r -d '' file; do
-    case "$file" in
-      .omp/*|.dexter/*|scripts/*|docs/*|.omp-sessions/*|data/*|artifacts/*|*/node_modules/*|*/.venv/*|*/dist/*|*/build/*) continue ;;
-      *.ts|*.tsx|*.js|*.jsx|*.py) files+=("$file") ;;
-    esac
-  done
-  ((${#files[@]})) || exit 0
-  forbidden='parseFloat[[:space:]]*\(|\bfloat[[:space:]]*\([^)]*(amount|valor|fine|multa|interest|juros|total|price|cent|boleto)|\.toFixed[[:space:]]*\(|\b(datetime\.(now|today|utcnow)|date\.today)[[:space:]]*\([[:space:]]*\)|\bnew[[:space:]]+Date[[:space:]]*\([[:space:]]*\)|\bassert[[:space:]]+True\b|expect[[:space:]]*\([[:space:]]*true[[:space:]]*\)[[:space:]]*\.toBe[[:space:]]*\([[:space:]]*true[[:space:]]*\)|toBeCloseTo[[:space:]]*\('
-  if matches -nHE "$forbidden" -- "${files[@]}" >&2; then
-    echo 'FAIL financial invariants' >&2
+  git diff --no-renames --name-only --diff-filter=d -z HEAD -- "${paths[@]}" &&
+    git ls-files -z --others --exclude-standard -- "${paths[@]}"
+fi | xargs -0 sh -c '
+  if grep -nHE -- "$@" /dev/null >&2; then
+    echo "FAIL financial invariants" >&2
     exit 1
+  else
+    test "$?" = 1
   fi
-)
+' grep "$forbidden"
 
 .venv/bin/ruff check payables tests
 .venv/bin/ruff format --check payables tests
@@ -72,7 +65,11 @@ for dir in . backend frontend web api app server client apps/* packages/*; do
         (cd "$dir" && bun x tsc --noEmit)
       fi
     fi
-    if matches '"test"' "$dir/package.json" >/dev/null; then (cd "$dir" && "${test_cmd[@]}"); fi
+    if grep '"test"' "$dir/package.json" >/dev/null; then
+      (cd "$dir" && "${test_cmd[@]}")
+    else
+      [[ $? == 1 ]]
+    fi
   fi
   if [[ $dir != . ]]; then run_python "$dir"; fi
 done
