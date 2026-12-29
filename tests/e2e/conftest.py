@@ -5,7 +5,7 @@ import pytest
 from flask import request, request_started
 from werkzeug.serving import make_server
 
-from payables.app import create_app
+from payables.app import _build_app, create_app
 from payables.calendar import SP
 from payables.safety_checks import checks
 from payables.seed import seed
@@ -59,6 +59,21 @@ def site(browser, database_url, db):
             assert not errors
         finally:
             context.close()
+            server.shutdown()
+            thread.join()
+
+
+@pytest.fixture
+def mobile_server(request, site, database_url):
+    """Share only the disposable database and provider clock with the web operator."""
+    app = _build_app(database_url, mobile=True)
+    app.config["QUOTE_CLOCK"] = lambda: site.now
+    with make_server("127.0.0.1", getattr(request, "param", 0), app) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield app, f"http://127.0.0.1:{server.server_port}"
+        finally:
             server.shutdown()
             thread.join()
 
