@@ -16,7 +16,7 @@ echo "$tool $*" >> "$HOME/calls"
 status=0
 if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then status=17; fi
 case $tool in
-  npm|uv) exit "$status" ;;
+  npm) exit "$status" ;;
   npx)
     [[ $PWD == */mobile && -n $MOBILE_WEB_EXPORT && " $* " == *" --output-dir $MOBILE_WEB_EXPORT "* ]]
     exit "$status" ;;
@@ -37,13 +37,13 @@ function run(t, suite, options = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'clara-job-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ['scripts', 'mobile', '.venv/bin']) mkdirSync(join(cwd, dir), { recursive: true });
-  for (const tool of ['npm', 'npx', 'uv', '.venv/bin/pytest', 'scripts/verify.sh']) {
+  for (const tool of ['npm', 'npx', '.venv/bin/pytest', 'scripts/verify.sh']) {
     writeFileSync(join(cwd, tool), recorder, { mode: 0o700 });
   }
   symlinkSync(python, join(cwd, '.venv/bin/python'));
   const env = {
     HOME: cwd, PATH: `${cwd}:/usr/bin:/bin`, RUNNER_TEMP: cwd,
-    SUITE: suite, SHARDS: '', FULL: '', ...options,
+    SUITE: suite, ...options,
   };
   const result = spawnSync('bash', [runner], { cwd, env, encoding: 'utf8' });
   assert.ifError(result.error);
@@ -57,9 +57,7 @@ const typecheck = 'run typecheck';
 const jest = platform => `test -- --ci --preset jest-expo/${platform}`;
 const exportedApp = 'tests/e2e/mobile_export.py';
 for (const [suite, steps] of [
-  ['ios', [typecheck, jest('ios')]],
-  ['android', [jest('android')]],
-  ['mobile', ['--platform all', exportedApp]],
+  ['mobile', [typecheck, jest('ios'), jest('android'), '--platform all', exportedApp]],
   ['handoff', ['--platform web', exportedApp]],
 ]) {
   test(`${suite} runs only its required checks in order`, t => {
@@ -75,39 +73,43 @@ for (const [suite, steps] of [
     }
   });
 
-  for (const step of steps) test(`${suite} fails when ${step} fails`, t => {
+  for (const step of ['--prefix mobile ci', ...steps]) test(`${suite} fails when ${step} fails`, t => {
     const { status, calls } = run(t, suite, { FAIL: step });
     assert.ok(calls.at(-1).includes(step), calls.join('\n'));
     assert.notEqual(status, 0);
   });
 }
 
-test('only full matrices enable optional end-to-end hooks on shard zero', t => {
-  for (const [full, mode] of [['', '--ci'], ['true', '--full']]) {
-    const { status, stderr, calls } = run(t, '0', { FULL: full, SHARDS: '10' });
-    assert.equal(status, 0, stderr);
-    assert.ok(calls.at(-1).startsWith(`verify.sh ${mode} `));
-    assert.match(calls.at(-1), /--shard-id=0 --num-shards=10/);
-  }
-});
-
-const preflight = '-m preflight';
+const rehearsal = 'tests/batches/test_rehearsal.py';
 const archives = ['tests/test_archive_publication.py', 'tests/test_archive_rollback.py', 'tests/test_session_export.py'];
+const backend = mode => [`verify.sh ${mode} --ignore=tests/e2e --ignore=${rehearsal}`, `pytest -q ${rehearsal}`];
 
-test('smoke selects preflight and each archive file with separate reports', t => {
-  const { status, stderr, calls } = run(t, 'smoke');
-  assert.equal(status, 0, stderr);
-  const reports = calls.map(call => call.match(/--junitxml=(\S+)/)[1]);
-  assert.equal(new Set(reports).size, 4);
-  assert.deepEqual(calls.map(call => call.replace(/ --junitxml=\S+/, '')), [
-    `verify.sh --ci ${preflight}`, ...archives.map(path => `pytest -q ${path}`),
-  ]);
-});
-
-for (const group of [preflight, ...archives]) {
-  test(`smoke rejects a missing report for ${group}`, t => {
-    assert.notEqual(run(t, 'smoke', { GROUP: group }).status, 0);
+for (const [suite, expected] of [
+  ['backend', backend('--ci')],
+  ['full', backend('--full')],
+  ['web', ['pytest -q tests/e2e']],
+  ['smoke', ['verify.sh --ci -m preflight', ...archives.map(path => `pytest -q ${path}`)]],
+]) {
+  test(`${suite} selects the required checks with separate reports`, t => {
+    const { status, stderr, calls } = run(t, suite);
+    assert.equal(status, 0, stderr);
+    const reports = calls.map(call => call.match(/--junitxml=(\S+)/)[1]);
+    assert.equal(new Set(reports).size, expected.length);
+    assert.deepEqual(calls.map(call => call.replace(/ --junitxml=\S+/, '')), expected);
   });
+
+  for (const [i, call] of expected.entries()) {
+    // Match a positional test path, not the same path inside --ignore.
+    const group = call.startsWith('pytest') ? call.slice('pytest -q'.length) : call.split(' ')[1];
+    test(`${suite} rejects a missing report for ${call}`, t => {
+      assert.notEqual(run(t, suite, { GROUP: group }).status, 0);
+    });
+    test(`${suite} stops when ${call} fails`, t => {
+      const { status, calls } = run(t, suite, { FAIL: group });
+      assert.equal(status, 17);
+      assert.equal(calls.length, i + 1);
+    });
+  }
 }
 
 for (const [problem, xml] of [

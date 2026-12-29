@@ -1,13 +1,6 @@
 import { changedFiles } from './classify-risk.mjs';
 
-const shards = 10;
-const backend = [
-  ...Array.from({ length: shards }, (_, index) => ({ suite: String(index), shards })),
-  { suite: 'tests/batches/test_rehearsal.py' },
-];
-const web = { suite: 'tests/e2e' };
-const mobile = [{ suite: 'ios' }, { suite: 'android' }, { suite: 'mobile' }];
-const full = [{ ...backend[0], full: true }, ...backend.slice(1), web, ...mobile];
+const full = { application: 'full', web: true, mobile: 'mobile' };
 
 const document = /^(docs|artifacts)\/(?:[\w -]+\/)*[\w -]+\.(md|html|pdf)$/;
 const mobileTest = /^tests\/(batches\/)?test_mobile_\w+\.py$/;
@@ -36,18 +29,18 @@ function select({ GITHUB_EVENT_NAME, BASE_SHA, HEAD_SHA }) {
   }
 
   if (needsWeb && needsMobile) return full;
-  const include = needsBackend ? [...backend] : [{ suite: 'smoke' }];
-  if (needsWeb) include.push(web);
-  if (needsMobile) include.push(...mobile);
-  else if (needsHandoff) include.push({ suite: 'handoff' });
-  return include;
+  return {
+    application: needsBackend ? 'backend' : 'smoke',
+    web: needsWeb,
+    mobile: needsMobile ? 'mobile' : needsHandoff ? 'handoff' : 'none',
+  };
 }
 
-let include;
+let plan;
 try {
-  include = select(process.env);
+  plan = select(process.env);
 } catch (error) {
   console.error('Running all application suites:', JSON.stringify(error.message));
-  include = full;
+  plan = full;
 }
-console.log(JSON.stringify({ include }));
+console.log(JSON.stringify(plan));
