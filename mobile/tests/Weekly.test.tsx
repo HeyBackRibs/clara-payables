@@ -106,7 +106,7 @@ test('only an ID and opaque fingerprint persist before posting; a lost response 
   expect(post.mock.calls).toEqual([[props.token, { request_id: id, week_start: today, requested_date: '2026-12-30', bill_id: ['b'] }]]);
   expect(stored).toEqual([[key, expect.stringMatching(new RegExp(`^${id}:[a-f0-9]{64}$`))]]);
   expect(lookup).toHaveBeenCalledWith(id);
-  expect(saved.has(key)).toBe(false);
+  expect(saved.get(key)).toBe(stored[0][1]);
   expect(props.onOpen).not.toHaveBeenCalled();
 });
 
@@ -195,11 +195,12 @@ test('a retry past cutoff keeps the original ID until its stale review is recove
   expect(post.mock.calls.map(([, request]) => request.request_id)).toEqual([id, id, id]);
   expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
   expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
-  expect(saved.has(key)).toBe(false);
+  expect(saved.get(key)).toBe(original);
 
   await screen.unmount();
-  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, stale: true } }} recovered />);
+  await render(<Weekly {...props} data={{ ...reviewed, review: { ...review, stale: true } }} deliveredId={id} recovered />);
   expect(await screen.findByText(/Review out of date/)).toBeVisible();
+  expect(saved.has(key)).toBe(false);
   expect(screen.queryByText('View batch')).toBeNull();
   expect(screen.queryByText(/Reviewed amount/)).toBeNull();
   expect(screen.getByRole('button', { name: 'Review' })).toBeEnabled();
@@ -323,9 +324,9 @@ test('a payload conflict recovers the original review, never reports the edited 
   await press('Review');
   expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
   await screen.unmount();
-  await render(<Weekly {...props} data={reviewed} recovered />);
+  await render(<Weekly {...props} data={reviewed} deliveredId={id} recovered />);
   expect(await screen.findByText(/Recovered the original review. Later edits were not applied/)).toBeVisible();
-  expect(screen.getByRole('checkbox', { name: 'Atlas · a' })).toBeChecked();
+  expect(await screen.findByRole('checkbox', { name: 'Atlas · a' })).toBeChecked();
   expect(screen.getByRole('checkbox', { name: 'Solar · b' })).not.toBeChecked();
 });
 

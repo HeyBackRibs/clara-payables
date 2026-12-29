@@ -16,6 +16,7 @@ type Props = ScreenProps & {
   onWeek: (day: string) => void;
   onOpen: (target: api.ApprovalRef) => void;
   onAccessDenied: () => void;
+  deliveredId?: string;
   recovered?: boolean;
   onReviewed: (receipt: api.WeeklyReceipt, recovered: boolean) => void;
 };
@@ -77,7 +78,7 @@ function Bill({ bill, quote, selected, toggle }: {
   );
 }
 
-function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, recovery }: Props) {
+function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, recovery, deliveredId }: Props) {
   const { review, week_start, week_end, eligible, excluded } = data;
   const key = pendingKey('review', data.workspace_id, user.user_id);
   const [week, setWeek] = useState(week_start);
@@ -106,6 +107,12 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
         (saved !== null && !api.isRequestId(original)) || extra.length ||
         (fingerprint !== undefined && !/^[a-f0-9]{64}$/.test(fingerprint))) {
       throw new Error('Invalid saved review request');
+    }
+    // Only the loaded destination (or an acknowledged replacement) can consume the receipt.
+    if (action === 'check' && saved && original === deliveredId) {
+      await store.deleteItemAsync(key);
+      if (active()) setStatus('ready');
+      return;
     }
     const post = action === 'send' && saved === pending.current;
     if (!post && !saved) {
@@ -182,8 +189,6 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
         return;
       }
     }
-    if (!active()) return;
-    await store.deleteItemAsync(key);
     if (active()) onReviewed(receipt, recovered);
   }
 

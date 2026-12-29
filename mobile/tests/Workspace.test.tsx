@@ -798,11 +798,51 @@ test('the week and saved review belong to the authenticated operator, not anothe
   expect(screen.queryByText(/Papelaria/)).toBeNull();
 });
 
+test('resuming while the receipt week loads recovers the original batch without replaying review', async () => {
+  const saved = mockPendingStore();
+  const key = pendingKey('review', run.workspace_id, signedIn.user.user_id);
+  saved.set(key, requestId);
+  const original = {
+    ...run, week_start: '2026-12-14', week_end: '2026-12-20', previous_week: '2026-12-07', next_week: run.week_start,
+    eligible: [{ ...run.eligible[0], due_date: '2026-12-14' }],
+  };
+  const current = { ...run, review: null, selected: [], eligible: [] };
+  const destination = Promise.withResolvers<api.WeeklyData>();
+  const weekly = jest.spyOn(api, 'getWeekly').mockResolvedValueOnce(current).mockReturnValueOnce(destination.promise);
+  const receipt = {
+    action: 'review', applied: true, request_id: requestId, batch_id: target.id, week_start: original.week_start,
+  } as const;
+  jest.spyOn(api, 'weeklyReceipt').mockResolvedValue(receipt);
+  const post = jest.spyOn(api, 'reviewWeekly').mockResolvedValue(receipt);
+  const { changeState } = await openRun(current, saved);
+  await waitFor(() => expect(weekly).toHaveBeenCalledWith(original.week_start, expect.anything()));
+  expect(api.weeklyReceipt).toHaveBeenCalledWith(requestId);
+  expect(saved.get(key)).toBe(requestId);
+
+  await changeState('background');
+  await act(async () => destination.resolve(original));
+  expect(saved.get(key)).toBe(requestId);
+  weekly.mockImplementation(async week => week === original.week_start ? original : current);
+  await changeState('active');
+  expect(await screen.findByRole('button', { name: 'View batch' })).toBeEnabled();
+  expect(screen.getByText('Due 14/12/2026 – 20/12/2026')).toBeVisible();
+  expect(screen.getByText('Total R$ 102,10')).toBeVisible();
+  expect(screen.getByText(/Recovered the original review/)).toBeVisible();
+  await waitFor(() => expect(saved.has(key)).toBe(false));
+  await press('View batch');
+  expect(await screen.findByText('Batch ID: run-1')).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+  expect(api.requestApprovalCode).not.toHaveBeenCalled();
+  expect(api.confirmApproval).not.toHaveBeenCalled();
+});
+
 test('a replaced review cannot silently substitute another batch after saving', async () => {
-  await openRun({ ...run, selected: [], review: null });
-  jest.spyOn(api, 'reviewWeekly').mockResolvedValue({
+  const { saved } = await openRun({ ...run, selected: [], review: null });
+  const replaced = {
     action: 'review', applied: true, request_id: requestId, batch_id: 'prior-run', week_start: run.week_start,
-  });
+  } as const;
+  jest.spyOn(api, 'reviewWeekly').mockResolvedValue(replaced);
+  jest.spyOn(api, 'weeklyReceipt').mockResolvedValue(replaced);
   jest.mocked(api.getWeekly).mockResolvedValue(run);
   await fireEvent.press(await screen.findByRole('checkbox', { name: 'Select all eligible boletos' }));
   await press('Review');
@@ -811,6 +851,8 @@ test('a replaced review cannot silently substitute another batch after saving', 
   expect(api.requestApprovalCode).not.toHaveBeenCalled();
   await press('Try again');
   expect(await screen.findByRole('button', { name: 'View batch' })).toBeEnabled();
+  expect(saved.has(pendingKey('review', run.workspace_id, signedIn.user.user_id))).toBe(false);
+  expect(api.reviewWeekly).toHaveBeenCalledTimes(1);
 });
 
 async function interruptSubmission() {

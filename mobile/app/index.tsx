@@ -71,7 +71,7 @@ export default function Workspace() {
   const [accessBlocked, setAccessBlocked] = useState(false);
   const [tab, setTab] = useState<Tab>('Home');
   const [filters, setFilters] = useState(allPayments);
-  const [week, setWeek] = useState<{ week_start?: string; batch_id?: string; recovered?: boolean }>({});
+  const [week, setWeek] = useState<{ week_start?: string; batch_id?: string; request_id?: string; recovered?: boolean }>({});
   const [editor, setEditor] = useState<(PaymentTarget & { token: string }) | null>(null);
   const [decision, setDecision] = useState<{ target: ApprovalRef; workspaceId: string; token: string } | null>(null);
   const picking = useRef(false);
@@ -271,9 +271,9 @@ export default function Workspace() {
     return <Notice message="Your session changed. Check access again." retry={retryAccount} logout={logout} />;
   }
   if (!expected?.user_id) return <Notice message="Loading account…" />;
-  function showReview({ week_start, batch_id }: { week_start: string; batch_id: string }, recovered = false) {
+  function showReview({ week_start, batch_id, request_id }: { week_start: string; batch_id: string; request_id?: string }, recovered = false) {
     cache.removeQueries({ queryKey: privateKey });
-    setWeek({ week_start, batch_id, recovered });
+    setWeek({ week_start, batch_id, request_id, recovered });
     setTab('Weekly');
     setDecision(null);
   }
@@ -305,10 +305,10 @@ export default function Workspace() {
     };
     screen = week.batch_id && week.batch_id !== data.review?.batch_id
       ? <Notice message="That review is no longer current. Reload the week or check Payments."
-          retry={() => chooseWeek(data.week_start)} logout={logout} />
+          retry={() => setWeek({ week_start: data.week_start, request_id: week.request_id })} logout={logout} />
       : <Weekly key={`${data.workspace_id}:${data.week_start}:${data.review?.batch_id ?? ''}`}
           {...props} data={data} token={current.csrf_token} recovery={recovery} onWeek={chooseWeek}
-          recovered={week.recovered} onRefresh={() => chooseWeek(data.week_start)}
+          deliveredId={week.request_id} recovered={week.recovered} onRefresh={() => chooseWeek(data.week_start)}
           onReviewed={showReview} onOpen={target => openApproval(target, data.workspace_id)} onAccessDenied={blockAccess} />;
   } else if (view.data?.tab === 'Tasks' && current.user.role === 'approver') {
     const { data, recovery } = view.data;

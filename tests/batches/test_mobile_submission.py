@@ -10,7 +10,7 @@ from payables.seed import DEMO_USERS
 from tests.batches.test_approval import _unreserved
 from tests.batches.test_atomicity import FIRST, _compete, _individual
 from tests.batches.test_outcomes import _blocked, _completed, _member
-from tests.batches.test_review_guards import _assert_no_dispatch
+from tests.batches.test_review_guards import _assert_no_dispatch, _refused
 from tests.mobile_helpers import API, login
 
 WEEK = "2026-12-21"
@@ -332,6 +332,48 @@ def test_change_after_mobile_submission_code_blocks_confirmation(
     ).fetchall() == [("demo-001", False, error)]
     assert not db.execute("SELECT 1 FROM authorization_receipts").fetchone()
     _assert_no_dispatch(db)
+    assert not sends
+
+
+@pytest.mark.parametrize("op", ["code", "confirm"])
+def test_future_mobile_submission_requires_scheduling(run, post, db, sends, op):
+    run.now = run.now.replace(day=23)
+    scheduled = op == "confirm"
+    if scheduled:
+        db.execute("""
+            UPDATE global_flags SET ap_scheduled_payments_enabled=true;
+            UPDATE companies SET ap_scheduled_payments_enabled=true;
+        """)
+    run.policy("none")
+    before = balance(db, "clara-demo")
+    bid = _review(post)
+    form = {"action": "submit"}
+    if scheduled:
+        form = _code(post, bid)
+        db.execute("UPDATE global_flags SET ap_scheduled_payments_enabled=false")
+        db.commit()
+
+    response = post(f"{API}/batches/{bid}/{op}", json=form)
+    _refused(db, response, "SCHEDULING_DISABLED", [(bid, "DRAFT", True)])
+    assert db.execute(
+        """SELECT actor_user_id, accepted, rejection_code FROM boundary_audit_logs
+           WHERE batch_id=%s AND action=%s""",
+        (bid, f"batch_submit_{op}"),
+    ).fetchall() == [("demo-001", False, "SCHEDULING_DISABLED")]
+    assert db.execute(
+        """SELECT is_scheduled, submitted_at_sp, dispatched_at_sp
+           FROM payment_batches WHERE batch_id=%s""",
+        (bid,),
+    ).fetchone() == (scheduled, None, None)
+    assert db.execute(
+        "SELECT challenge_id, code_digest FROM payment_otp WHERE batch_id=%s", (bid,)
+    ).fetchall() == ([(None, None)] if scheduled else [])
+    assert not db.execute("""
+        SELECT 1 FROM authorization_receipts
+        UNION ALL SELECT 1 FROM outbox_events
+        WHERE event_name LIKE 'ap_payment_%' OR event_name = 'ap_batch_approved'
+    """).fetchone()
+    assert balance(db, "clara-demo") == before
     assert not sends
 
 
