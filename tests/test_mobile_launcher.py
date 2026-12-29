@@ -82,6 +82,7 @@ def test_mobile_demo_provisions_only_fresh_local_workspaces(
     existing = os.environ["DATABASE_URL"]
     foreign = "postgresql://user:secret@192.0.2.1/foreign"
     names = set()
+    workspace_ids = set()
     for url, enabled, scheduling, port in (
         (foreign, False, False, 8003),
         (existing, True, False, 8012),
@@ -111,6 +112,9 @@ def test_mobile_demo_provisions_only_fresh_local_workspaces(
                 headers = login(client)
                 search = client.post(f"{API}/payments/search", headers=headers, json={})
                 assert search.json["schedule_enabled"] is scheduling
+                workspace_id = search.json["workspace_id"]
+                assert workspace_id not in workspace_ids
+                workspace_ids.add(workspace_id)
             demo.execute("UPDATE users SET active=false WHERE role='operator'")
             demo.commit()
             assert client.get(f"{API}/session").get_json()["user"] is None

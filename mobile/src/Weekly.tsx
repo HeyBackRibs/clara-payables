@@ -1,4 +1,4 @@
-import { randomUUID } from 'expo-crypto';
+import { CryptoDigestAlgorithm, digestStringAsync, randomUUID } from 'expo-crypto';
 import Check from 'lucide-react-native/icons/check';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -16,10 +16,12 @@ type Props = ScreenProps & {
   onWeek: (day: string) => void;
   onOpen: (target: api.ApprovalRef) => void;
   onAccessDenied: () => void;
-  onReviewed: (receipt: api.WeeklyReceipt) => void;
+  recovered?: boolean;
+  onReviewed: (receipt: api.WeeklyReceipt, recovered: boolean) => void;
 };
 
 type Status = 'checking' | 'ready' | 'sending' | 'unknown' | 'storage';
+type Action = 'check' | 'send' | 'forget';
 // A returning screen must wait for the original write before checking its receipt.
 const inFlight = new Map<string, Promise<void>>();
 
@@ -91,36 +93,50 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
 
   useLayoutEffect(() => {
     mounted.current = true;
-    void (inFlight.get(key) ?? Promise.resolve()).then(() => run(false));
+    void (inFlight.get(key) ?? Promise.resolve()).then(() => run('check'));
     return () => { mounted.current = false; };
   }, []);
 
-  async function request(send: boolean) {
-    let id = await store.getItemAsync(key);
+  async function request(action: Action) {
+    const saved = await store.getItemAsync(key);
     if (!active()) return;
-    if ((pending.current !== null && pending.current !== id) || (id !== null && !api.isRequestId(id))) {
-      throw new Error('Invalid saved review ID');
+    // Legacy IDs without a fingerprint can be looked up but never replayed.
+    const [original, fingerprint, ...extra] = saved?.split(':') ?? [];
+    if ((pending.current !== null && pending.current !== saved) ||
+        (saved !== null && !api.isRequestId(original)) || extra.length ||
+        (fingerprint !== undefined && !/^[a-f0-9]{64}$/.test(fingerprint))) {
+      throw new Error('Invalid saved review request');
     }
-    const post = send && id === pending.current;
-    if (!id) {
-      if (!post) {
-        pending.current = null;
-        setStatus('ready');
-        return;
-      }
-      id = randomUUID().toLowerCase();
-      if (!api.isRequestId(id)) throw new Error('Invalid review ID');
-      await store.setItemAsync(key, id);
-      if (!active()) return;
+    const post = action === 'send' && saved === pending.current;
+    if (!post && !saved) {
+      setStatus('ready');
+      return;
     }
-    pending.current = id;
+    pending.current = saved;
+    let id = original;
     let receipt: api.WeeklyReceipt | undefined;
     if (post) {
+      const instructions: Omit<api.WeeklyRequest, 'request_id'> = {
+        week_start, requested_date: date, bill_id: [...selection].sort(),
+        ...(review && { prior_batch_id: review.batch_id }), ...(separate && { new_run: 'yes' }),
+      };
+      const digest = await digestStringAsync(CryptoDigestAlgorithm.SHA256, JSON.stringify(instructions));
+      if (!active()) return;
+      if (saved && fingerprint !== digest) {
+        setError('Cannot verify the original instructions. Restore the same week, boletos, date and run, or check the original review.');
+        setStatus('unknown');
+        return;
+      }
+      if (!saved) {
+        id = randomUUID().toLowerCase();
+        if (!api.isRequestId(id)) throw new Error('Invalid review ID');
+        const record = `${id}:${digest}`;
+        await store.setItemAsync(key, record);
+        if (!active()) return;
+        pending.current = record;
+      }
       try {
-        receipt = await api.reviewWeekly(token, {
-          request_id: id, week_start, requested_date: date, bill_id: [...selection],
-          ...(review && { prior_batch_id: review.batch_id }), ...(separate && { new_run: 'yes' }),
-        });
+        receipt = await api.reviewWeekly(token, { request_id: id, ...instructions });
       } catch (problem) {
         if (problem instanceof api.ApiError) {
           if ([401, 403].includes(problem.status)) return onAccessDenied();
@@ -136,28 +152,36 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
       }
     }
     if (!active()) return;
+    const recovered = saved !== null || !receipt;
     if (!receipt) {
       setStatus('checking');
       try {
         receipt = await api.weeklyReceipt(id);
       } catch (problem) {
         if (problem instanceof api.ApiError && [401, 403].includes(problem.status)) return onAccessDenied();
-        // Even a missing receipt can race a delayed commit. Only a tap can retry this ID.
-        if (active()) setStatus('unknown');
+        if (!active()) return;
+        if (action === 'forget' && problem instanceof api.ApiError && problem.status === 404) {
+          await store.deleteItemAsync(key);
+          if (!active()) return;
+          pending.current = null;
+          onWeek(week_start);
+          return;
+        }
+        setStatus('unknown');
         return;
       }
     }
     if (!active()) return;
     await store.deleteItemAsync(key);
-    if (active()) onReviewed(receipt);
+    if (active()) onReviewed(receipt, recovered);
   }
 
-  function run(send: boolean) {
+  function run(action: Action) {
     if (!active() || inFlight.has(key)) return;
-    setStatus(send ? 'sending' : 'checking');
+    setStatus(action === 'send' ? 'sending' : 'checking');
     setError('');
-    if (send) setEdited(true);
-    const work = request(send).catch(() => {
+    if (action === 'send') setEdited(true);
+    const work = request(action).catch(() => {
       if (active()) setStatus('storage');
     }).finally(() => { inFlight.delete(key); });
     inFlight.set(key, work);
@@ -166,7 +190,7 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
   if (status === 'storage') return (
     <View>
       <Text accessibilityRole="alert" style={styles.problem}>Could not access the saved review request.</Text>
-      {button('Try again', () => run(false))}
+      {button('Try again', () => run('check'))}
     </View>
   );
   if (status === 'checking' || status === 'sending') return (
@@ -199,7 +223,9 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
       {status === 'unknown' && (
         <>
           <Text accessibilityRole="alert" style={styles.problem}>Review status unknown. Check again or select the original week, boletos and date to retry the same request.</Text>
-          {button('Check status', () => run(false))}
+          {button('Check status', () => run('check'))}
+          <Text style={styles.note}>Can’t restore the original run? Check once more and forget this request only if no receipt is found. The draft may still appear later. Reload and inspect the week before reviewing again.</Text>
+          {button('Check and forget if missing', () => run('forget'))}
         </>
       )}
       {!choosingWeek && (
@@ -243,7 +269,7 @@ function Run({ data, user, token, onWeek, onOpen, onReviewed, onAccessDenied, re
             selection.size === scopeSize || (selection.size > 0 && 'mixed'),
             () => select(selection.size === scopeSize ? new Set() : failed ?? new Set(eligible.map(bill => bill.bill_id))))}
           <Text accessibilityLiveRegion="polite" style={styles.note}>{selection.size} selected</Text>
-          {button(status === 'unknown' ? 'Retry same request' : 'Review', () => run(true), !selection.size || !validDate, !current?.total_centavos)}
+          {button(status === 'unknown' ? 'Retry same request' : 'Review', () => run('send'), !selection.size || !validDate, !current?.total_centavos)}
           {!eligible.length && <Text style={styles.note}>No eligible boletos are due this week.</Text>}
           {eligible.map(bill => {
             const id = bill.bill_id;
@@ -280,6 +306,7 @@ export function Weekly(props: Props) {
       {operator && !refreshing && (
         <>
           {recovery && button('Recover submission', () => onOpen(recovery), false, true)}
+          {props.recovered && <Text accessibilityRole="alert" style={styles.note}>Recovered the original review. Later edits were not applied.</Text>}
           <Run {...props} />
         </>
       )}

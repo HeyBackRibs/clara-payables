@@ -10,7 +10,12 @@ import Workspace from '../app/index';
 import * as api from '../src/api';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
-jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
+jest.mock('expo-crypto', () => ({
+  randomUUID: jest.fn(),
+  CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
+  digestStringAsync: async (_algorithm: string, value: string) =>
+    jest.requireActual('node:crypto').createHash('sha256').update(value).digest('hex'),
+}));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: jest.fn(), deleteItemAsync: jest.fn() }));
 
@@ -830,6 +835,42 @@ test('an interrupted submission recovers the operator result without replaying o
   await press('Done');
   expect(await screen.findByText('No eligible boletos are due this week.')).toBeVisible();
   expect(saved.size).toBe(0);
+});
+
+test('a lost draft submission does not block stopping another schedule or lose the original recovery', async () => {
+  const { saved } = await openRun();
+  await press('View batch');
+  await press('Submit batch');
+  await press('Use mock code');
+  jest.mocked(api.confirmApproval).mockRejectedValueOnce(new Error('interrupted'));
+  await press('Confirm');
+  await screen.findByText(/Decision not confirmed/);
+  await press('Close');
+  await screen.findByText('Recover submission');
+  const other = { ...batchDraft, id: 'earlier', is_scheduled: true, status: 'SCHEDULED' };
+  jest.spyOn(api, 'searchPayments').mockResolvedValue({ ...searchData, payments: [{
+    ...draft, batch_id: other.id, draft_id: 'member', requester_user_id: signedIn.user.user_id,
+    payee_document: '123', designated_approver_id: signer.user.user_id, is_scheduled: true, has_quote: true,
+    source: 'typed', entry_channel: 'web', status: 'SCHEDULED', rejection_code: null,
+    effective_settlement_date: other.effective_settlement_date,
+  }] });
+  const cancel = jest.spyOn(api, 'cancelBatch').mockResolvedValue(undefined);
+  jest.mocked(api.getApproval).mockResolvedValueOnce(other).mockResolvedValueOnce({ ...other, status: 'CANCELED',
+    items: [{ ...other.items[0], status: 'CANCELED' }] });
+  await fireEvent.press(screen.getByRole('tab', { name: 'Payments' }));
+  await fireEvent.press(await screen.findByRole('button', { name: /^Previous recipient,/ }));
+  await press('View batch');
+  await press('Cancel batch');
+  await press('Confirm cancellation');
+  expect(cancel.mock.calls).toEqual([[signedIn.csrf_token, other.id]]);
+  await press('Done');
+  await screen.findByTestId('payment-search');
+  expect([...saved.values()]).toEqual(['batch:run-1']);
+  await fireEvent.press(screen.getByRole('tab', { name: 'Weekly' }));
+  await press('Recover submission');
+  expect(await screen.findByText('Batch ID: run-1')).toBeVisible();
+  expect(api.confirmApproval).toHaveBeenCalledTimes(1);
+  expect(api.getApproval).toHaveBeenLastCalledWith(target);
 });
 
 test('a requester must confirm cancellation separately and cannot cancel by closing the dialog', async () => {

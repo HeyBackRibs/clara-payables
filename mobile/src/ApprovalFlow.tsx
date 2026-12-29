@@ -45,7 +45,7 @@ async function withRecovery<T extends api.Inbox | api.WeeklyData>(user: api.User
   const saved = await store.getItemAsync(key);
   let recovery: api.ApprovalRef | null = null;
   if (saved) {
-    const match = /^(batch|payment|cancel):([\w-][\w.:-]*)$/.exec(saved);
+    const match = /^(batch|payment):([\w-][\w.:-]*)$/.exec(saved);
     if (!match || (user.role === 'operator' && match[1] === 'payment')) throw new TypeError('Invalid saved decision');
     recovery = { kind: match[1] === 'payment' ? 'payment' : 'batch', id: match[2] };
   }
@@ -68,7 +68,8 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
   const operator = user.role === 'operator';
   const key = decisionKey(user, workspaceId);
   const reference = `${target.kind}:${target.id}`;
-  const cancellation = `cancel:${target.id}`;
+  // A lost submission must never prevent stopping a different scheduled batch.
+  const cancelKey = pendingKey('cancel', workspaceId, user.user_id, target.id);
   const [detail, setDetail] = useState<api.ApprovalDetail | null>(null);
   const [step, setStep] = useState<Step>({ kind: 'review' });
   const [busy, setBusy] = useState(true);
@@ -97,9 +98,13 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     return () => { mounted.current = false; };
   }, []);
 
-  async function forgetMatching() {
-    const saved = await store.getItemAsync(key);
-    if (saved === reference || (operator && saved === cancellation)) await store.deleteItemAsync(key);
+  async function forgetMatching(storageKey = key) {
+    if (await store.getItemAsync(storageKey) === reference) await store.deleteItemAsync(storageKey);
+  }
+
+  async function acknowledge() {
+    await forgetMatching();
+    if (operator) await forgetMatching(cancelKey);
   }
 
   async function reload() {
@@ -110,10 +115,11 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
       const expected = operator ? fresh.requester_email : fresh.approver_email;
       if (fresh.viewer_role !== user.role || fresh.viewer_user_id !== user.user_id ||
           fresh.viewer_email !== user.email || expected !== user.email) throw new api.ApiError(403);
-      const saved = await store.getItemAsync(key);
-      const uncertain = saved === cancellation
-        ? ['PENDING_APPROVAL', 'SCHEDULED'].includes(fresh.status) || fresh.items.some(item => item.status === 'RETRY_SCHEDULED')
-        : saved === reference && fresh.status === (operator ? 'DRAFT' : 'PENDING_APPROVAL');
+      const cancelable = operator && (['PENDING_APPROVAL', 'SCHEDULED'].includes(fresh.status) ||
+        fresh.items.some(item => item.status === 'RETRY_SCHEDULED'));
+      const undecided = fresh.status === (operator ? 'DRAFT' : 'PENDING_APPROVAL');
+      const uncertain = (cancelable && await store.getItemAsync(cancelKey) === reference) ||
+        (undecided && await store.getItemAsync(key) === reference);
       if (active()) {
         setUnresolved(uncertain);
         setDetail(fresh);
@@ -125,7 +131,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
         // A different browser session can also receive 403 for the original signer's target.
         const session = await api.getSession(new AbortController().signal);
         if (session.csrf_token === token && session.user?.user_id === user.user_id && session.user.email === user.email) {
-          await forgetMatching();
+          await acknowledge();
         }
         return;
       }
@@ -145,18 +151,17 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
   }
 
   async function decide(send: () => Promise<void>) {
-    const saved = await store.getItemAsync(key);
-    const next = step.kind === 'cancel' ? cancellation : reference;
-    if (saved && saved !== next && !(next === cancellation && saved === reference)) {
+    const storageKey = step.kind === 'cancel' ? cancelKey : key;
+    const saved = await store.getItemAsync(storageKey);
+    if (saved && saved !== reference) {
       setError(operator ? 'Use Recover submission in Weekly before deciding another batch.'
         : 'Use Recover decision in Tasks before deciding another request.');
       return;
     }
     if (!active()) return;
-    const newlySaved = saved !== next;
-    if (newlySaved) await store.setItemAsync(key, next);
+    if (!saved) await store.setItemAsync(storageKey, reference);
     if (!active()) {
-      if (newlySaved) await forgetMatching();
+      if (!saved) await forgetMatching(storageKey);
       return;
     }
     try {
@@ -164,12 +169,12 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     } catch (problem) {
       if (denied(problem)) {
         onAccessDenied();
-        if (newlySaved && problem instanceof api.ApiError && problem.code === 'DECISION_NOT_STARTED') await forgetMatching();
+        if (!saved && problem instanceof api.ApiError && problem.code === 'DECISION_NOT_STARTED') await forgetMatching(storageKey);
         return;
       }
       if (problem instanceof api.ApiError && problem.code && [400, 404, 409, 423].includes(problem.status)) {
         // Only a definitive denial of this attempt can release its own reference.
-        if (newlySaved) await forgetMatching();
+        if (!saved) await forgetMatching(storageKey);
         if (problem.code === 'INVALID_OTP') throw problem;
         setError(problem.message);
       }
@@ -183,7 +188,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
     const review = await api.retryBatch(token, target.id);
     if (review.week_start !== detail.week_start) throw new TypeError('Unexpected retry week');
     if (!active()) return;
-    if (!unresolved) await forgetMatching();
+    if (!unresolved) await acknowledge();
     if (active()) onRetry(review);
   }
 
@@ -231,7 +236,7 @@ export function ApprovalFlow({ target, workspaceId, user, token, onAccessDenied,
         {step.kind !== 'review' ? button('Back to review', back) : button(done ? 'Done' : 'Close', async () => {
           try {
             // A pending read can overtake a disconnected decision before it acquires the lock.
-            if (done) await forgetMatching();
+            if (done) await acknowledge();
           } finally {
             if (active()) onClose();
           }

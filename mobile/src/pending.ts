@@ -15,7 +15,9 @@ function keyPart(value: string) {
 }
 
 export function pendingKey(
-  action: 'fund' | 'ingest' | 'start' | 'submit' | 'decision' | 'review' | 'batch', workspaceId: string, userId: string,
+  action: 'fund' | 'ingest' | 'start' | 'submit' | 'decision' | 'review' | 'batch' | 'cancel',
+  workspaceId: string, userId: string, target?: string,
 ) {
-  return `${action}.${keyPart(origin)}.${workspaceId}.${keyPart(userId)}`;
+  const scope = `${action}.${keyPart(origin)}.${workspaceId}.${keyPart(userId)}`;
+  return target ? `${scope}.${keyPart(target)}` : scope;
 }

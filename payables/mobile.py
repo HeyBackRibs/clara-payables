@@ -3,7 +3,7 @@
 import json
 from contextlib import contextmanager
 from http import HTTPStatus
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from flask import Blueprint, abort, g, request, session
 from psycopg.rows import dict_row
@@ -170,7 +170,12 @@ def _weekly_data(page):
 
 def register(app, dsn, batch, draft, approval):
     api = Blueprint("mobile", __name__, url_prefix=_PREFIX)
-    workspace_id = uuid4().hex
+    # Receipts belong to the provisioned database, not the Flask process.
+    with connect(dsn) as conn:
+        name, oid = conn.execute(
+            "SELECT datname, oid FROM pg_database WHERE datname = current_database()"
+        ).fetchone()
+    workspace_id = uuid5(NAMESPACE_URL, f"payables:mobile:{name}:{oid}").hex
 
     @app.errorhandler(HTTPException)
     def http_error(exc):

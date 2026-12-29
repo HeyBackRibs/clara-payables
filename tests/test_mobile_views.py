@@ -1,11 +1,13 @@
+from datetime import UTC, datetime
 from pathlib import Path
+from random import Random
 from uuid import UUID
 
 import pytest
 from flask.testing import FlaskClient
 from psycopg import Connection
 
-from payables import balances
+from payables import balances, boletos, demo
 from payables.app import _build_app
 from payables.seed import seed
 from tests.mobile_helpers import API, login
@@ -55,7 +57,7 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
     payload = account.get_json()
     workspace_id = payload.pop("workspace_id")
     parsed = UUID(workspace_id)
-    assert parsed.hex == workspace_id and parsed.version == 4
+    assert parsed.hex == workspace_id and parsed.version == 5
     assert payload == {
         "posted_balance_centavos": "9007199254760993",
         "active_holds_centavos": "10210",
@@ -163,18 +165,33 @@ def test_workspace_views_and_decision_access(client: FlaskClient, role: str) -> 
         ) == (None, None, None)
 
 
-def test_workspace_id_survives_relogin_but_not_relaunch(
-    client: FlaskClient, database_url: str
+def test_workspace_and_ingest_receipt_survive_relogin_and_app_rebuild(
+    client: FlaskClient, database_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    now = datetime(2026, 12, 24, 15, tzinfo=UTC)
+    client.application.config["QUOTE_CLOCK"] = lambda: now
+    monkeypatch.setattr(demo, "randbelow", lambda _: 0)
+    monkeypatch.setattr(boletos, "randbelow", Random(0).randrange)
     headers = login(client)
     workspace_id = client.get(f"{API}/account").json["workspace_id"]
+    request_id = "e12a507b-3c57-47e3-95aa-9acedb2ca3ca"
+    ingest = client.post(
+        f"{API}/demo/ingest", json={"request_id": request_id}, headers=headers
+    )
+    assert ingest.status_code == 200
+    assert ingest.json["draft_count"] == 5
     assert client.post(f"{API}/logout", headers=headers, json={}).status_code == 200
     login(client)
     assert client.get(f"{API}/account").json["workspace_id"] == workspace_id
 
     relaunched = _build_app(database_url, mobile=True).test_client()
     login(relaunched)
-    assert relaunched.get(f"{API}/account").json["workspace_id"] != workspace_id
+    assert relaunched.get(f"{API}/account").json["workspace_id"] == workspace_id
+    assert relaunched.get(f"{API}/requests/{request_id}").json == {
+        "request_id": request_id,
+        "action": "ingest",
+        "applied": True,
+    }
 
 
 def test_search_preserves_rejection_and_missing_settlement_date(

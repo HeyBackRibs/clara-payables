@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 
+from payables.balances import balance
 from payables.seed import DEMO_USERS
 from tests.batches.test_approval import _unreserved
 from tests.batches.test_atomicity import FIRST, _compete, _individual
@@ -167,6 +168,67 @@ def test_independent_sessions_replay_review_and_submit_once(
     }
     _unreserved(db)
     assert not sends
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_concurrent_mobile_submission_without_approval_dispatches_once(
+    run, post, db, sends, wait_for_blocked, timeout
+):
+    run.policy("none")
+    peer = run.app.test_client()
+    other = partial(peer.post, headers=login(peer))
+    bid = _review(post)
+    form = _code(post, bid)
+    if timeout:
+        run.fault("bill-2", "REGISTRY_TIMEOUT")
+    path = f"{API}/batches/{bid}/confirm"
+    results = _compete(
+        db,
+        wait_for_blocked,
+        partial(post, path, json=form),
+        partial(other, path, json=form),
+    )
+    assert all(response.status_code == 200 for response in results)
+    # A replay can see the reservation before the winning request finishes sending.
+    statuses = {response.json["status"] for response in results}
+    final = "PROCESSING" if timeout else "SETTLED"
+    assert final in statuses and statuses <= {"PROCESSING", final}
+    assert db.execute(
+        """SELECT batch_id, action, user_id, challenge_id::text
+           FROM authorization_receipts"""
+    ).fetchall() == [(bid, "submit", DEMO_USERS["operator"][0], form["challenge_id"])]
+    assert sends == [10210, 9790]
+    _member(db, bid, "bill-1", 10210, "PAID")
+    _member(
+        db, bid, "bill-2", 9790, "PROCESSING" if timeout else "PAID", timeout=timeout
+    )
+    assert balance(db, "clara-demo")["active_holds_centavos"] == (
+        9790 if timeout else 0
+    )
+    if timeout:
+        assert db.execute(
+            "SELECT status, completed_at_sp FROM payment_batches WHERE batch_id=%s",
+            (bid,),
+        ).fetchone() == ("PROCESSING", None)
+    else:
+        _completed(db, bid, "SETTLED", 2, 20000)
+    assert dict(
+        db.execute(
+            """SELECT event_name, count(*) FROM outbox_events
+               WHERE batch_id=%s AND event_name <> 'ap_registry_quote_fetched'
+               GROUP BY event_name""",
+            (bid,),
+        )
+    ) == {
+        "ap_batch_created": 1,
+        "ap_batch_approved": 1,
+        "ap_batch_dispatched": 1,
+        "ap_payment_submitted": 2,
+        "ap_payment_execution_attempted": 2,
+        "ap_payment_settled": 1 if timeout else 2,
+        "ap_reconciliation_logged": 6,
+        ("ap_payment_timeout_observed" if timeout else "ap_batch_completed"): 1,
+    }
 
 
 @pytest.mark.parametrize(

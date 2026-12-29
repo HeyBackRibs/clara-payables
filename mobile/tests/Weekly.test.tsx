@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { randomUUID } from 'expo-crypto';
+import { digestStringAsync, randomUUID } from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, Platform } from 'react-native';
 
@@ -8,7 +8,12 @@ import { pendingKey } from '../src/pending';
 import { Weekly } from '../src/Weekly';
 
 jest.mock('@react-native-community/datetimepicker', () => jest.requireActual('react-native').View);
-jest.mock('expo-crypto', () => ({ randomUUID: jest.fn() }));
+jest.mock('expo-crypto', () => ({
+  randomUUID: jest.fn(),
+  CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
+  digestStringAsync: jest.fn(async (algorithm, value) =>
+    jest.requireActual('crypto').createHash(algorithm).update(value).digest('hex')),
+}));
 jest.mock('expo-secure-store', () => ({ getItemAsync: jest.fn(), setItemAsync: jest.fn(), deleteItemAsync: jest.fn() }));
 
 const user = { user_id: 'demo-001', role: 'operator', email: 'operator@clara.test', company_name: 'Atlas Comércio' } as const;
@@ -81,7 +86,7 @@ test('week navigation uses server boundaries and the São Paulo day; excludes ar
   expect(props.onWeek.mock.calls).toEqual([['2026-12-21'], ['2027-01-04'], ['2027-01-19']]);
 });
 
-test('one explicit dated review persists only its ID before posting; a lost response recovers without opening submission', async () => {
+test('only an ID and opaque fingerprint persist before posting; a lost response recovers without opening submission', async () => {
   let stored: [string, string][] = [];
   const post = jest.spyOn(api, 'reviewWeekly').mockImplementation(async () => {
     stored = [...saved];
@@ -96,9 +101,9 @@ test('one explicit dated review persists only its ID before posting; a lost resp
   expect(screen.getByRole('button', { name: 'Review' })).toBeDisabled();
   await pick('Payment date', '2026-12-31T01:30:00Z');
   await press('Review');
-  await waitFor(() => expect(props.onReviewed).toHaveBeenCalledWith(receipt));
+  await waitFor(() => expect(props.onReviewed).toHaveBeenCalledWith(receipt, true));
   expect(post.mock.calls).toEqual([[props.token, { request_id: id, week_start: today, requested_date: '2026-12-30', bill_id: ['b'] }]]);
-  expect(stored).toEqual([[key, id]]);
+  expect(stored).toEqual([[key, expect.stringMatching(new RegExp(`^${id}:[a-f0-9]{64}$`))]]);
   expect(lookup).toHaveBeenCalledWith(id);
   expect(saved.has(key)).toBe(false);
   expect(props.onOpen).not.toHaveBeenCalled();
@@ -158,6 +163,7 @@ test('retry only offers failed items; a separate run explicitly opts into the wi
   await press('Review');
   expect(post).toHaveBeenCalledWith(props.token, { request_id: id, week_start: today, requested_date: today,
     bill_id: ['a', 'b'], prior_batch_id: review.batch_id, new_run: 'yes' });
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, false);
 });
 
 test('a definitive stale review response clears the request and does not restore the superseded prices', async () => {
@@ -197,13 +203,128 @@ test('a returning screen waits for an interrupted request; a missing receipt per
   expect(await screen.findByText(/Review status unknown/)).toBeVisible();
   expect(lookup.mock.calls).toEqual([[id], [id]]);
   expect(post).toHaveBeenCalledTimes(1);
-  expect(saved.get(key)).toBe(id);
+  expect(saved.get(key)).toMatch(new RegExp(`^${id}:[a-f0-9]{64}$`));
   await check('Atlas · a');
   await press('Retry same request');
   expect(post).toHaveBeenCalledTimes(2);
   expect(post.mock.calls[1]).toEqual(post.mock.calls[0]);
   expect(randomUUID).toHaveBeenCalledTimes(1);
-  expect(props.onReviewed).toHaveBeenCalledWith(receipt);
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
+});
+
+test('edited bills or date cannot reuse an ambiguous ID; restoring the same set in a different order can', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(receipt);
+  jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  await render(<Weekly {...props} data={data} />);
+  await check('Select all eligible boletos');
+  await press('Review');
+  const original = saved.get(key);
+  await check('Atlas · a');
+  await press('Retry same request');
+  expect(await screen.findByText(/Cannot verify/)).toBeVisible();
+  await check('Atlas · a');
+  await pick('Payment date', '2026-12-30T12:00:00Z');
+  await press('Retry same request');
+  expect(await screen.findByText(/Cannot verify/)).toBeVisible();
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(saved.get(key)).toBe(original);
+  expect(props.onReviewed).not.toHaveBeenCalled();
+  await pick('Payment date', '2026-12-28T12:00:00Z');
+  await press('Retry same request');
+  expect(post.mock.calls[1]).toEqual(post.mock.calls[0]);
+  expect(randomUUID).toHaveBeenCalledTimes(1);
+});
+
+test('a remount looks up first and cannot replay a changed week, replacement guard or separate-run flag', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly').mockRejectedValue(new Error('offline'));
+  const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  const failed = { ...reviewed, review: { ...review, retry_of_batch_id: 'source' } };
+  await render(<Weekly {...props} data={failed} />);
+  await press('Review');
+  const original = saved.get(key);
+  for (const changed of [
+    { ...failed, week_start: '2027-01-04', week_end: '2027-01-10' },
+    { ...failed, review: { ...failed.review, batch_id: 'replacement' } },
+    failed,
+  ]) {
+    await screen.unmount();
+    await render(<Weekly {...props} data={changed} />);
+    expect(await screen.findByText(/Review status unknown/)).toBeVisible();
+    if (changed === failed) {
+      await check('Start a separate run');
+      await check('Atlas · a');
+    }
+    await press('Retry same request');
+    expect(await screen.findByText(/Cannot verify/)).toBeVisible();
+    expect(saved.get(key)).toBe(original);
+  }
+  expect(lookup.mock.calls).toEqual([[id], [id], [id], [id]]);
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(randomUUID).toHaveBeenCalledTimes(1);
+  lookup.mockResolvedValue(receipt);
+  await press('Check status');
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
+});
+
+test('a payload conflict recovers the original review, never reports the edited selection as accepted', async () => {
+  jest.spyOn(api, 'reviewWeekly').mockRejectedValue(new api.ApiError(409, 'IDEMPOTENCY_PAYLOAD_CONFLICT'));
+  jest.spyOn(api, 'weeklyReceipt').mockResolvedValue(receipt);
+  await render(<Weekly {...props} data={data} />);
+  await check('Solar · b');
+  await press('Review');
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
+  await screen.unmount();
+  await render(<Weekly {...props} data={reviewed} recovered />);
+  expect(await screen.findByText(/Recovered the original review. Later edits were not applied/)).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Atlas · a' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'Solar · b' })).not.toBeChecked();
+});
+
+test('a request discovered on Review must be checked first; a late receipt prevents forgetting it', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly');
+  const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValueOnce(new api.ApiError(404)).mockResolvedValue(receipt);
+  await render(<Weekly {...props} data={reviewed} />);
+  await screen.findByRole('button', { name: 'Review' });
+  saved.set(key, id);
+  await press('Review');
+  expect(lookup).toHaveBeenCalledWith(id);
+  await check('Solar · b');
+  await press('Check and forget if missing');
+  expect(props.onReviewed).toHaveBeenCalledWith(receipt, true);
+  expect(props.onWeek).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
+  expect(randomUUID).not.toHaveBeenCalled();
+});
+
+test('a legacy ID is lookup-only; forgetting requires a fresh 404 and reloads without posting', async () => {
+  saved.set(key, id);
+  const post = jest.spyOn(api, 'reviewWeekly');
+  const lookup = jest.spyOn(api, 'weeklyReceipt').mockRejectedValue(new api.ApiError(404));
+  await render(<Weekly {...props} data={reviewed} />);
+  await press('Retry same request');
+  expect(await screen.findByText(/Cannot verify/)).toBeVisible();
+  lookup.mockRejectedValueOnce(new Error('offline'));
+  await press('Check and forget if missing');
+  expect(saved.get(key)).toBe(id);
+  expect(props.onWeek).not.toHaveBeenCalled();
+  await press('Check and forget if missing');
+  expect(lookup.mock.calls).toEqual([[id], [id], [id]]);
+  expect(saved.has(key)).toBe(false);
+  expect(props.onWeek).toHaveBeenCalledWith(today);
+  expect(post).not.toHaveBeenCalled();
+  expect(randomUUID).not.toHaveBeenCalled();
+});
+
+test('backgrounding during fingerprinting prevents both persistence and dispatch', async () => {
+  const post = jest.spyOn(api, 'reviewWeekly');
+  jest.mocked(digestStringAsync).mockImplementationOnce(async () => {
+    AppState.currentState = 'background';
+    return 'f'.repeat(64);
+  });
+  await render(<Weekly {...props} data={reviewed} />);
+  await press('Review');
+  expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+  expect(post).not.toHaveBeenCalled();
 });
 
 test('backgrounding during persistence suppresses the write; a later access denial retains the ID', async () => {
@@ -220,7 +341,7 @@ test('backgrounding during persistence suppresses the write; a later access deni
   AppState.currentState = 'active';
   await render(<Weekly {...props} data={reviewed} />);
   await waitFor(() => expect(props.onAccessDenied).toHaveBeenCalledTimes(1));
-  expect(saved.get(key)).toBe(id);
+  expect(saved.get(key)).toMatch(new RegExp(`^${id}:[a-f0-9]{64}$`));
   expect(post).not.toHaveBeenCalled();
 });
 

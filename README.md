@@ -165,7 +165,10 @@ records, not login sessions. Pull down or tap **Refresh** to see changes.
 - **Weekly** is for operators. Choose the week, check exclusions, select
   eligible boletos and set one payment date. **Review** saves the itemized
   quotes, not an authorization. If a quote is missing, remove or correct the
-  affected item and review again. Future dates are previews unless scheduling
+  affected item and review again. After an interruption, **Check status**
+  looks up the original review. **Retry same request** requires the same week,
+  selection, payment date and prior review. A recovered draft does not apply
+  later edits. Future dates are previews unless scheduling
   is enabled. With execution enabled, use **View batch → Submit batch → Use
   mock code → Confirm**. Under the default policy the batch goes to Tasks;
   automatic approval can release it immediately. **Recover submission**
