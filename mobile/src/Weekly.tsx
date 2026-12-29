@@ -1,12 +1,11 @@
 import { CryptoDigestAlgorithm, digestStringAsync, randomUUID } from 'expo-crypto';
-import Check from 'lucide-react-native/icons/check';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { AppState, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import * as api from './api';
 import { DueDate } from './DueDate';
 import { pendingKey, store } from './pending';
-import { PageHeader, type ScreenProps } from './Screen';
+import { checkbox, PageHeader, type ScreenProps } from './Screen';
 import { brl, colors, space } from './theme';
 
 type Props = ScreenProps & {
@@ -40,17 +39,6 @@ function button(label: string, press: () => void, disabled = false, primary = fa
     <Pressable accessibilityRole="button" disabled={disabled} onPress={press}
       style={({ pressed }) => [styles.button, primary && styles.primary, (pressed || disabled) && styles.dim]}>
       <Text style={[styles.action, primary && styles.light]}>{label}</Text>
-    </Pressable>
-  );
-}
-
-function checkbox(label: string, checked: boolean | 'mixed', toggle: () => void) {
-  return (
-    <Pressable accessibilityRole="checkbox" accessibilityLabel={label} aria-checked={checked} onPress={toggle} style={styles.checkRow}>
-      <View style={[styles.box, !!checked && styles.checked]}>
-        {checked === 'mixed' ? <View style={styles.dash} /> : checked && <Check size={17} color={colors.white} />}
-      </View>
-      <Text style={styles.choice}>{label}</Text>
     </Pressable>
   );
 }
@@ -345,9 +333,4 @@ const styles = StyleSheet.create({
   problem: { fontSize: 15, color: colors.error },
   summary: { backgroundColor: colors.blueWash, borderRadius: 12, padding: space.md, gap: space.sm },
   bill: { paddingVertical: space.sm, gap: space.xs, borderTopWidth: 1, borderTopColor: colors.rule },
-  checkRow: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: space.sm },
-  choice: { flex: 1, color: colors.ink, fontWeight: '600', fontSize: 16 },
-  box: { width: 22, height: 22, borderWidth: 1, borderColor: colors.border, borderRadius: 5, alignItems: 'center', justifyContent: 'center' },
-  checked: { backgroundColor: colors.accent, borderColor: colors.accent },
-  dash: { width: 12, height: 2, backgroundColor: colors.white },
 });

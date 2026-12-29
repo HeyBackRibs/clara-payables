@@ -21,9 +21,10 @@ appId: dev.clarapayables.demo
     centerElement: true
 - tapOn: "Auto-fill"
 - scrollUntilVisible:
-    element: "Save & review"
+    element: "Pay now"
     centerElement: true
-- tapOn: "Save & review"
+- tapOn: "Pay now"
+- assertVisible: "Review payment"
 - scrollUntilVisible:
     element: "Continue to confirmation"
     centerElement: true

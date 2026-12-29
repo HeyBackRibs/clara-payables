@@ -271,8 +271,10 @@ one successful `/lookup` in the API log and no `/save` or `/confirm`.
 The iOS Simulator does not supply camera frames. Do not expose the demo
 API on a public network to test a camera.
 
-For a payment, choose **Pay now** or **Schedule** and a future São Paulo
-date. **Save & review** locks the details and requests updated charges.
+Tap **Pay now** to save the draft and review the updated total for the next
+eligible settlement date. To pay on a future date, check **Schedule for later**,
+choose a São Paulo date and tap **Review schedule**. Both actions lock the
+details and request a quote without submitting the payment.
 Check the requested and effective dates and total before **Continue to
 confirmation**. **Use mock code** only fills the field; select **Confirm**
 to submit. Under the default policy, sign in separately as Approver on web
