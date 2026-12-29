@@ -423,7 +423,11 @@ test.each([true, false])('camera permission returning from the OS requires the s
     return;
   }
   const camera = await screen.findByTestId('boleto-camera');
-  await fireEvent(camera, 'barcodeScanned', { type: 'itf14', data: barcode });
+  // A single rendered sample can produce several native detections before the modal closes.
+  const deliver = camera.props.onBarcodeScanned;
+  await act(() => {
+    for (let i = 0; i < 10; i++) deliver({ type: 'itf14', data: barcode });
+  });
   expect(await screen.findByText('Papelaria Demo')).toBeVisible();
   expect(screen.getByLabelText('Boleto code')).toHaveDisplayValue(scannedLine);
   expect(screen.getByText('Principal · R$ 100,01')).toBeVisible();

@@ -32,6 +32,7 @@ export function BarcodeScanner({ onRead, onClose }: Props) {
     return () => subscription.remove();
   }, [close]);
 
+  // Expo maps both AVFoundation .interleaved2of5 and .itf14 to "itf14", like Android FORMAT_ITF.
   function read({ type, data }: BarcodeScanningResult) {
     if (status.current !== 'scanning' || AppState.currentState !== 'active') return;
     const line = type === 'itf14' && typeof data === 'string' ? barcodeLine(data) : null;

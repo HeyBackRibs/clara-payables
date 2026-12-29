@@ -74,6 +74,8 @@ Payment search also returns `workspace_id` and the combined `schedule_enabled` p
 
 Only the unsaved operator form offers **Scan barcode**. Request camera access on demand, not at sign-in. Read Interleaved 2 of 5 locally; do not capture photos, audio or video files. Reject invalid check digits, currency, date factors and utility codes. Convert the 44 digits to a 47-digit cobrança line without changing the bank, amount, date factor or free field. Send only the line to the existing typed lookup and verify the response matches. The server still rejects raw barcodes. Never infer a due-date cycle or payee from the barcode. Manual entry remains available after denial, cancellation or camera failure.
 
+`expo-camera` 58.0.15 calls the format `itf14` on both platforms. This is not a 14-digit filter. On iOS, `BarcodeScanner.setSettings` calls `BarcodeScannerUtils.augmentedBarcodeTypes` to add AVFoundation’s variable-length `interleaved2of5`. `BarcodeType.toBarcodeType` maps both native types back to `itf14`. Android uses ML Kit `FORMAT_ITF`. Recheck this mapping when upgrading Expo; the [sample](../../mobile/maestro/papelaria.svg) must yield a single lookup even if the decoder reports the same code more than once.
+
 Settings, safety actions, reassignment, reset and the Finance CSV stay web-only.
 
 ## Denials, recovery and origin
