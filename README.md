@@ -981,9 +981,9 @@ The full suite includes Playwright against a disposable PostgreSQL database
 and a loopback server. Install Google Chrome, then run
 `uv run pytest -q tests/e2e` to exercise the browser journeys alone.
 
-**Application checks** requires all six parallel Linux jobs to pass on every
-pull request to `main` and every push to `main`. Four jobs share the Python
-tests. Two run the native mobile checks and test the exported companion.
+**Application checks** requires every Linux job to pass on pull requests to
+`main` and pushes to `main`. CI distributes Python tests by test ID and
+runs iOS, Android and the exported companion in separate jobs.
 To run the application suite locally, put Node.js and the PostgreSQL 16
 server and client binaries on `PATH`, then run:
 
