@@ -981,9 +981,11 @@ The full suite includes Playwright against a disposable PostgreSQL database
 and a loopback server. Install Google Chrome, then run
 `uv run pytest -q tests/e2e` to exercise the browser journeys alone.
 
-The **Application checks** job runs on GitHub-hosted Linux for every pull request
-to `main` and every push to `main`. To run the same checks locally, put
-Node.js and the PostgreSQL 16 server and client binaries on `PATH`, then run:
+**Application checks** requires all six parallel Linux jobs to pass on every
+pull request to `main` and every push to `main`. Four jobs share the Python
+tests. Two run the native mobile checks and test the exported companion.
+To run the application suite locally, put Node.js and the PostgreSQL 16
+server and client binaries on `PATH`, then run:
 
 ```sh
 uv sync --locked --python 3.12
@@ -995,8 +997,8 @@ uv sync --locked --python 3.12
   invariants and runs the `preflight` payment tests, even on a clean checkout.
   Also run the tests for the specific feature you changed.
 - **Before review**, `--full` scans all tracked application code and runs
-  every application test. CI runs this mode once and rejects missing, empty
-  or skipped test results.
+  every application test. CI rejects missing or empty pytest reports and
+  skipped tests in each job that runs pytest.
 
 Both modes run Ruff and JavaScript syntax checks. Tests run with a UTC host
 to expose accidental use of local time instead of `America/Sao_Paulo`.

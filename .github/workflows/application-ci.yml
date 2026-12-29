@@ -1,76 +1,81 @@
 name: Application CI
-
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-
+  pull_request: {branches: [main]}
+  push: {branches: [main]}
+permissions: {contents: read}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  checks:
-    name: Application checks
+  test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: {suite: [application, batches, batch-flows, browser, native, export]}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: '0.11.2'
-          enable-cache: false
-      - run: uv sync --locked --python 3.12
-      - name: Expose PostgreSQL 16 tools
-        run: |
-          pg_bin=/usr/lib/postgresql/16/bin
-          for tool in postgres psql pg_ctl initdb; do
-            "$pg_bin/$tool" --version
-          done
-          echo "$pg_bin" >> "$GITHUB_PATH"
-      - name: Set up Node for the mobile demo
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24
-          cache: npm
+          cache: ${{ (matrix.suite == 'native' || matrix.suite == 'export') && 'npm' || '' }}
           cache-dependency-path: mobile/package-lock.json
-      - name: Check the React Native demo
+      - if: matrix.suite == 'native' || matrix.suite == 'export'
+        working-directory: mobile
+        run: npm ci --ignore-scripts --no-fund --no-audit --prefer-offline
+      - if: matrix.suite == 'native'
         working-directory: mobile
         run: |
-          npm ci --ignore-scripts --no-fund --no-audit
           npm run typecheck
           npm test -- --ci --preset jest-expo/ios
           npm test -- --ci --preset jest-expo/android
-      - name: Bundle all platforms and exercise the exported companion
+      - if: matrix.suite != 'native'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {version: '0.11.2', enable-cache: false}
+      - if: matrix.suite != 'native'
         env:
+          SUITE: ${{ matrix.suite }}
           MOBILE_WEB_EXPORT: ${{ runner.temp }}/mobile-export
           EXPO_NO_TELEMETRY: '1'
+          TZ: UTC
         run: |
-          (cd mobile && npx --no-install expo export --platform all --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
-          .venv/bin/pytest -q tests/e2e/mobile_export.py
-      - name: Check Python, JavaScript, financial invariants and all application tests
-        env:
-          PAYABLES_PYTEST_ADDOPTS: --junitxml=${{ runner.temp }}/pytest.xml
-        run: |
-          ./scripts/verify.sh --full
+          uv sync --locked --python 3.12
+          pg=/usr/lib/postgresql/16/bin
+          for tool in postgres psql pg_ctl initdb; do "$pg/$tool" --version; done
+          export PATH="$pg:$PATH"
+          report="--junitxml=$RUNNER_TEMP/pytest.xml"
+          # Complementary selectors cover every batch test, including new ones.
+          focus='mobile or schedule or rehearsal or charge'
+          case "$SUITE" in
+            application) PAYABLES_PYTEST_ADDOPTS="$report --ignore=tests/batches --ignore=tests/e2e" ./scripts/verify.sh --full ;;
+            batches) .venv/bin/pytest -q "$report" tests/batches -k "not ($focus)" ;;
+            batch-flows) .venv/bin/pytest -q "$report" tests/batches -k "$focus" ;;
+            browser) .venv/bin/pytest -q "$report" tests/e2e ;;
+            export)
+              (cd mobile && npx --no-install expo export --platform all --max-workers 2 --output-dir "$MOBILE_WEB_EXPORT")
+              .venv/bin/pytest -q "$report" tests/e2e/mobile_export.py ;;
+            *) exit 1 ;;
+          esac
           .venv/bin/python - "$RUNNER_TEMP/pytest.xml" <<'PY'
-          import sys
-          import xml.etree.ElementTree as ET
-
+          import sys, xml.etree.ElementTree as ET
           try:
-              report = ET.parse(sys.argv[1])
+              cases = ET.parse(sys.argv[1]).findall('.//testcase')
           except (OSError, ET.ParseError) as exc:
-              sys.exit(f"::error::Cannot read pytest report: {exc}")
-          cases = list(report.iter("testcase"))
+              sys.exit(f'::error::Cannot read pytest report: {exc}')
           if not cases:
-              sys.exit("::error::Pytest report contains no tests.")
+              sys.exit('::error::Pytest report contains no tests.')
           for case in cases:
-              if case.find("skipped") is not None:
+              if case.find('skipped') is not None:
                   sys.exit(f"::error::Required application test skipped: {case.get('classname')}.{case.get('name')}")
           PY
+
+  checks:
+    name: Application checks
+    needs: test
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: test '${{ needs.test.result }}' = success
